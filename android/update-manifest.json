@@ -4,7 +4,7 @@
   "versionName": "1.1.1",
   "minSdk": 29,
   "publishedAtIso": "2026-12-20T10:11:31Z",
-  "releaseNotes": "fix(android): make system API authoritative for lock status and release v1.1.1\n\nCredits: issue identified and verified by community user @wanna-eric.\n\n- Short-circuit checkLockStatus() when KeyguardManager/PowerManager returns screenOn to skip 3 redundant dumpsys calls and avoid false trust_device_locked verdicts on OEM ROMs or dual-app/work-profile setups.\n- Restrict dumpsys trust parsing in both Android DeviceController.kt and Python src/ui_auto/device.py to the current/primary user ((current) or id=0) and ignore trailing deviceLocked= entries.\n- Add JVM and Python unit tests covering system API precedence and secondary-user filtering.\n- Bump Android versionCode to 7 and versionName to 1.1.1.",
+  "releaseNotes": "Android v1.1.1 正式版（Release 签名 · 修复 OEM 机型与双开环境锁屏误判）\n\n核心修复：\n1. 修复 Shizuku 控屏模式在部分 OEM ROM、应用双开或工作资料环境下，因 dumpsys trust 残留或副用户 deviceLocked=1 导致亮屏解锁态仍被误判为锁屏（reason=trust_device_locked）的问题，避免解锁复检误触发 PIN 跨天安全熔断（感谢社区用户 @wanna-eric 反馈与实测验证）。\n2. checkLockStatus() 改为优先直接采信系统 API（KeyguardManager + PowerManager，天然按当前用户隔离），系统 API 可用时直接返回，减少 3 次 Shizuku dumpsys 跨进程调用。\n3. 同步收紧 Android dumpsys 兜底路径及 Python/Termux 端 dumpsys trust 解析逻辑，仅采信当前/主用户（(current) 或 id=0）状态，过滤副用户与历史日志干扰。\n\n升级说明：\n- 已安装 v1.1.0（Release 永久签名）的用户可直接在应用内「检查在线更新」一键无损 OTA 覆盖升级，保留全部配置与凭据。\n- 若仍在使用 v1.0.0–v1.0.4（Debug 签名），首次升级需先卸载旧版后再安装本版。",
   "apkFile": "lynkco-shizuku-auto-v1.1.1-arm64.apk",
   "sha256": "f7c6eb99874d12501c9120cfa7b9b4114db55a06eaeb2a61d46bf095fd288889",
   "bytes": 17590669,

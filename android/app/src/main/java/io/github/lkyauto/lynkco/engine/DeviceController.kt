@@ -28,20 +28,30 @@ open class DeviceController(
 
     open suspend fun checkLockStatus(): LockStatus {
         val sys = runCatching { systemLockReader() }.getOrNull()
+        if (sys != null && sys.screenOn != null) {
+            val locked = sys.isLocked || (sys.screenOn == false)
+            val reason = when {
+                sys.screenOn == false -> "screen_off"
+                locked -> sys.reason.ifBlank { "keyguard_locked" }
+                else -> "unlocked"
+            }
+            return LockStatus(screenOn = sys.screenOn, isLocked = locked, reason = reason)
+        }
+
         val powerOut = shell.exec("dumpsys power | grep -E 'mWakefulness|Display Power'", 5_000L).stdout
         val windowOut = shell.exec("dumpsys window policy | grep -E 'mShowingLockscreen|isStatusBarKeyguard|mDreamingLockscreen|KeyguardServiceDelegate|showing='", 5_000L).stdout
-        val trustOut = shell.exec("dumpsys trust | grep -E 'deviceLocked='", 5_000L).stdout
+        val trustOut = shell.exec("dumpsys trust | grep -E 'User |deviceLocked='", 5_000L).stdout
         val parsed = parseLockStatusFromDumpsys(powerOut, windowOut, trustOut)
 
         if (sys != null) {
-            val screenOn = sys.screenOn ?: parsed.screenOn
-            val isLocked = sys.isLocked || parsed.isLocked || (screenOn == false)
+            val screenOn = parsed.screenOn
+            val locked = sys.isLocked || (screenOn == false)
             val reason = when {
-                isLocked && sys.isLocked -> sys.reason
-                isLocked -> parsed.reason
+                screenOn == false -> "screen_off"
+                sys.isLocked -> sys.reason.ifBlank { "keyguard_locked" }
                 else -> "unlocked"
             }
-            return LockStatus(screenOn = screenOn, isLocked = isLocked, reason = reason)
+            return LockStatus(screenOn = screenOn, isLocked = locked, reason = reason)
         }
         return parsed
     }
@@ -165,6 +175,8 @@ open class DeviceController(
         private val CURRENT_FOCUS_REGEX = Regex("""mCurrentFocus=Window\{[^\s]+\s+u\d+\s+([^\s/}]+/[^\s}]+)\}""")
         private val FOCUSED_APP_REGEX = Regex("""mFocusedApp=ActivityRecord\{[^\s]+\s+u\d+\s+([^\s/}]+/[^\s}]+)""")
         private val RESUMED_ACTIVITY_REGEX = Regex("""(?:topResumedActivity|mResumedActivity)=ActivityRecord\{[^\s]+\s+u\d+\s+([^\s/}]+/[^\s}]+)""")
+        private val TRUST_USER_HEADER_REGEX = Regex("""\b(?:User\b[^\r\n]*?\bid\s*=\s*(\d+)|User\s+(\d+)|user\s*=\s*(\d+))""", RegexOption.IGNORE_CASE)
+        private val TRUST_DEVICE_LOCKED_REGEX = Regex("""\bdeviceLocked\s*=\s*([01])\b""", RegexOption.IGNORE_CASE)
 
         fun createSystemLockReader(context: Context): () -> LockStatus? = {
             val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -201,7 +213,7 @@ open class DeviceController(
                 windowPolicyOut.contains("isStatusBarKeyguard=true", ignoreCase = true) ||
                 windowPolicyOut.contains("mDreamingLockscreen=true", ignoreCase = true) ||
                 keyguardDelegateShowing
-            val trustLocked = trustOut.contains("deviceLocked=1", ignoreCase = true)
+            val trustLocked = isPrimaryUserTrustLocked(trustOut)
             val isLocked = (screenOn == false) || keyguardShown || trustLocked
             val reason = when {
                 screenOn == false -> "screen_off"
@@ -210,6 +222,36 @@ open class DeviceController(
                 else -> "unlocked"
             }
             return LockStatus(screenOn = screenOn, isLocked = isLocked, reason = reason)
+        }
+
+        internal fun isPrimaryUserTrustLocked(trustOut: String): Boolean {
+            val hasCurrentMarker = trustOut.contains("(current)", ignoreCase = true)
+            var seenUserHeader = false
+            var inTargetUser = false
+            for (rawLine in trustOut.lines()) {
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+                val headerMatch = TRUST_USER_HEADER_REGEX.find(line)
+                if (headerMatch != null) {
+                    seenUserHeader = true
+                    val uid = headerMatch.groupValues.drop(1).firstOrNull { it.isNotEmpty() }.orEmpty()
+                    inTargetUser = if (hasCurrentMarker) {
+                        line.contains("(current)", ignoreCase = true)
+                    } else {
+                        uid == "0"
+                    }
+                }
+                val lockMatch = TRUST_DEVICE_LOCKED_REGEX.find(line)
+                if (lockMatch != null) {
+                    val locked = lockMatch.groupValues[1] == "1"
+                    if (seenUserHeader) {
+                        if (inTargetUser) return locked
+                    } else {
+                        return locked
+                    }
+                }
+            }
+            return false
         }
 
         private fun isKeyguardServiceDelegateShowing(windowPolicyOut: String): Boolean {

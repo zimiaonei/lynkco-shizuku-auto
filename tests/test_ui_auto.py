@@ -204,6 +204,42 @@ class TestLockScreenSafetyGuard(unittest.TestCase):
             )["is_locked"]
         )
 
+    def test_parse_lock_status_ignores_secondary_user_and_trailing_trust_locked(self) -> None:
+        self.assertFalse(
+            device.parse_lock_status(
+                screen_on=True,
+                trust_output=(
+                    'User "Owner" (id=0, flags=0x13): (current)\n'
+                    "  deviceLocked=0\n"
+                    'User "DualApp" (id=999):\n'
+                    "  deviceLocked=1"
+                ),
+            )["is_locked"]
+        )
+        primary_locked = device.parse_lock_status(
+            screen_on=True,
+            trust_output=(
+                'User "Owner" (id=0): (current)\n'
+                "  deviceLocked=1\n"
+                'User "DualApp" (id=999):\n'
+                "  deviceLocked=0"
+            ),
+        )
+        self.assertTrue(primary_locked["is_locked"])
+        self.assertEqual(primary_locked["reason"], "trust_device_locked")
+        self.assertFalse(
+            device.parse_lock_status(
+                screen_on=True,
+                trust_output="User 999: deviceLocked=1",
+            )["is_locked"]
+        )
+        self.assertFalse(
+            device.parse_lock_status(
+                screen_on=True,
+                trust_output="deviceLocked=0\ndeviceLocked=1",
+            )["is_locked"]
+        )
+
     def test_workflow_aborts_safely_on_locked_device_with_zero_clicks(self) -> None:
         raw = _make_mock_raw_device(
             screen_on=True,

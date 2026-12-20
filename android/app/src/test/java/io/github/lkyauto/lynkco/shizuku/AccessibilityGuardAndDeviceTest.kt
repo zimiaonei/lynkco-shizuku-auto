@@ -246,9 +246,7 @@ class AccessibilityGuardAndDeviceTest {
             """.trimIndent()
             dumpsysTrust = "  deviceLocked=0"
         }
-        val device = DeviceController(shell, FakeA11y()) {
-            io.github.lkyauto.lynkco.engine.LockStatus(screenOn = true, isLocked = false, reason = "unlocked")
-        }
+        val device = DeviceController(shell, FakeA11y())
         val status = device.checkLockStatus()
         assertFalse("Unrelated StatusBar showing=true must NOT mark unlocked phone as locked", status.isLocked)
 
@@ -259,6 +257,55 @@ class AccessibilityGuardAndDeviceTest {
             trustOut = "deviceLocked=0"
         )
         assertTrue("KeyguardServiceDelegate showing=true must mark locked", kgLocked.isLocked)
+    }
+
+    @Test
+    fun checkLockStatusTrustsSystemApiOverStaleDumpsysTrustAndSkipsShellCalls() = runTest {
+        val shell = FakeShell().apply {
+            dumpsysTrust = "User \"Owner\" (id=0): (current)\n  deviceLocked=1"
+        }
+        val device = DeviceController(shell, FakeA11y()) {
+            io.github.lkyauto.lynkco.engine.LockStatus(screenOn = true, isLocked = false, reason = "unlocked")
+        }
+
+        val status = device.checkLockStatus()
+        assertEquals(true, status.screenOn)
+        assertFalse(status.isLocked)
+        assertEquals("unlocked", status.reason)
+        assertTrue("System API short-circuit must skip dumpsys shell calls", shell.executedCommands.isEmpty())
+    }
+
+    @Test
+    fun parseLockStatusFromDumpsysIgnoresSecondaryUserAndTrailingDeviceLocked() {
+        val dualAppStatus = DeviceController.parseLockStatusFromDumpsys(
+            powerOut = "mWakefulness=Awake",
+            windowPolicyOut = "mShowingLockscreen=false",
+            trustOut = """
+                User "Owner" (id=0, flags=0x13): (current)
+                  trusted=0, deviceLocked=0
+                User "DualApp" (id=999, flags=0x0):
+                  trusted=0, deviceLocked=1
+            """.trimIndent()
+        )
+        assertFalse(dualAppStatus.isLocked)
+
+        val primaryLockedStatus = DeviceController.parseLockStatusFromDumpsys(
+            powerOut = "mWakefulness=Awake",
+            windowPolicyOut = "mShowingLockscreen=false",
+            trustOut = """
+                User "Owner" (id=0): (current)
+                  deviceLocked=1
+            """.trimIndent()
+        )
+        assertTrue(primaryLockedStatus.isLocked)
+        assertEquals("trust_device_locked", primaryLockedStatus.reason)
+
+        val trailingLogStatus = DeviceController.parseLockStatusFromDumpsys(
+            powerOut = "mWakefulness=Awake",
+            windowPolicyOut = "mShowingLockscreen=false",
+            trustOut = "deviceLocked=0\ndeviceLocked=1"
+        )
+        assertFalse(trailingLogStatus.isLocked)
     }
 
     @Test

@@ -38,7 +38,40 @@ _KEYGUARD_TRUE_PATTERNS = (
     re.compile(r"\bKeyguardServiceDelegate\b.*?\bshowing\s*=\s*true\b", re.IGNORECASE | re.DOTALL),
 )
 _TRUST_LOCKED_RE = re.compile(r"\bdeviceLocked\s*=\s*1\b", re.IGNORECASE)
+_TRUST_USER_HEADER_RE = re.compile(
+    r"\b(?:User\b[^\r\n]*?\bid\s*=\s*(\d+)|User\s+(\d+)|user\s*=\s*(\d+))",
+    re.IGNORECASE,
+)
+_TRUST_LOCKED_VALUE_RE = re.compile(r"\bdeviceLocked\s*=\s*([01])\b", re.IGNORECASE)
 _WAKEFULNESS_RE = re.compile(r"\bmWakefulness\s*=\s*([A-Za-z]+)\b")
+
+
+def is_primary_user_trust_locked(trust_output: str) -> bool:
+    """仅采信当前/主用户（(current) 或 id=0）的 deviceLocked 状态，过滤副用户与历史日志干扰。"""
+    text = trust_output or ""
+    has_current_marker = "(current)" in text.lower()
+    seen_user_header = False
+    in_target_user = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        header_match = _TRUST_USER_HEADER_RE.search(line)
+        if header_match:
+            seen_user_header = True
+            uid = next((g for g in header_match.groups() if g), "")
+            in_target_user = (
+                ("(current)" in line.lower()) if has_current_marker else (uid == "0")
+            )
+        lock_match = _TRUST_LOCKED_VALUE_RE.search(line)
+        if lock_match:
+            locked = lock_match.group(1) == "1"
+            if seen_user_header:
+                if in_target_user:
+                    return locked
+            else:
+                return locked
+    return False
 
 
 def parse_wakefulness(power_output: str) -> bool | None:
@@ -166,7 +199,7 @@ def parse_lock_status(
         if pattern.search(window_policy_output or ""):
             return {"screen_on": screen_on, "is_locked": True, "reason": "keyguard_showing"}
 
-    if _TRUST_LOCKED_RE.search(trust_output or ""):
+    if is_primary_user_trust_locked(trust_output or ""):
         return {"screen_on": screen_on, "is_locked": True, "reason": "trust_device_locked"}
 
     app = current_app or {}

@@ -1,22 +1,28 @@
 {
   "schemaVersion": 1,
   "target": "server",
-  "version": "1.1.1",
-  "tag": "server-v1.1.1",
-  "publishedAtIso": "2026-12-24T11:15:00Z",
-  "releaseNotes": "轻云签 CloudCheck Web 服务端 server-v1.1.1 基线清单（多镜像在线 OTA、SQLite 升级前热备份、安全回滚与宿主机 CLI 升级支持）。",
-  "artifactFile": "cloudcheck-server-server-v1.1.1.tar.gz",
-  "sha256": "1e73bc31a5b1178598ddc36ef191f3ec9207869b4cc59bab87f952b3a2f99abf",
-  "bytes": 224656,
+  "version": "1.1.2",
+  "tag": "server-v1.1.2",
+  "publishedAtIso": "2026-12-24T11:59:11Z",
+  "releaseNotes": "feat(cloudcheck): add multi-mirror online OTA and periodic after-sales service voucher auto-claim (v1.1.2)\n\n- Add unified version metadata, 7-mirror manifest checking, SHA-256 verification, SQLite hot backup, rollback, and admin OTA UI/API for CloudCheck Server and Windows Desktop.\n- Add release-server.yml workflow, server bundle packager, CNB asset publisher, and host upgrade CLIs/scripts.\n- Add fixed-entry Lynk & Co coupon center after-sales free voucher read-only check and auto-claim across CLI, Web Server, scheduler, and dashboard UI (free-only, zero Co-point/paid claims, quiet no-new runs, auth/risk halt).",
+  "artifactFile": "cloudcheck-server-server-v1.1.2.tar.gz",
+  "sha256": "96616667e0cbc52c709a8fc5a70ef43e3361f202401bfef9c62dafeb7f27c3a7",
+  "bytes": 248904,
   "mirrors": [
+    {
+      "id": "cnb-release",
+      "name": "腾讯 CNB Release（国内骨干直连）",
+      "region": "cn",
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.2/cloudcheck-server-server-v1.1.2.tar.gz"
+    },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.1/cloudcheck-server-server-v1.1.1.tar.gz"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.2/cloudcheck-server-server-v1.1.2.tar.gz"
     }
   ],
   "minPython": "3.12",
-  "packageFile": "cloudcheck-server-server-v1.1.1.tar.gz",
-  "requirementsSha256": "ee12563b1ce1056c5768ad16d93fe41381e109cc3ea44d7e1a73b3b156dbadeb"
+  "packageFile": "cloudcheck-server-server-v1.1.2.tar.gz",
+  "requirementsSha256": "89ef41593087776d7994548dc6f8bba8f275b9f1b2abe813a5dc82b42b2d1f52"
 }

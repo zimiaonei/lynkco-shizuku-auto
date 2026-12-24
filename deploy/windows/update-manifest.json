@@ -1,27 +1,27 @@
 {
   "schemaVersion": 1,
   "target": "windows_desktop",
-  "version": "1.1.2",
-  "tag": "win-v1.1.2",
-  "publishedAtIso": "2026-12-24T12:08:24Z",
-  "releaseNotes": "轻云签 CloudCheck Windows win-v1.1.2\n\n核心更新：\n- 新增 Windows 独立桌面版应用内 7 路作者可控多镜像在线 OTA（腾讯 CNB → GitCode → jsDelivr 4 节点 → GitHub Raw，零第三方 ghproxy）：支持检测更新、流式下载校验 SHA-256、无黑框 PowerShell 原地备份替换与失败自动回滚重启，托盘菜单与 /admin 双入口；\n- 新增领券中心「售后服务」固定入口常驻免费券定期只读巡检与自动领取：严禁消耗 Co 积分或触发付费券领取、默认低频巡检且无新券零推送与零日志打扰、单次领取防重与 30 天资格缓存、遇鉴权失效或风控/验证码立即安全中止。",
-  "artifactFile": "CloudCheck-win-v1.1.2-win64.exe",
-  "sha256": "438db5ed40df332bfcc2557f4b4169c210a6ead2235ccc5f03eed73c5651f7d9",
-  "bytes": 32367316,
+  "version": "1.1.3",
+  "tag": "win-v1.1.3",
+  "publishedAtIso": "2026-12-24T12:51:22Z",
+  "releaseNotes": "轻云签 CloudCheck Windows win-v1.1.3\n\n核心更新：\n- 同步新增只读车辆档案与账户扩展参数采集（零额外密钥，现有领克 Token 直接可用）：展示车主认证、脱敏 VIN、车型外观配置、SIM 实名状态、会员等级、即将过期能量与卡券/勋章计数，严格剥离敏感隐私字段；\n- 同步新增吉利 GRIC 实时车联只读链路（零硬编码密钥，零新增依赖）：在 /admin 面板或环境变量配置 gricSecret 即可解锁实时电量/油量、续航、里程、胎压、门窗锁态与车联未读消息，7 天 JWT 加密缓存且自动剥离原始 GPS 坐标；\n- 支持应用内 7 路多镜像在线 OTA 原地备份升级与失败自动回滚。",
+  "artifactFile": "CloudCheck-win-v1.1.3-win64.exe",
+  "sha256": "454e2ec95d597e5fb9ef3429c02dd5042e51a000f425fb93e7835d2e71a9bea9",
+  "bytes": 32413152,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.2/CloudCheck-win-v1.1.2-win64.exe"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.3/CloudCheck-win-v1.1.3-win64.exe"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.2/CloudCheck-win-v1.1.2-win64.exe"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.3/CloudCheck-win-v1.1.3-win64.exe"
     }
   ],
   "minOs": "Windows 10 x64",
-  "exeFile": "CloudCheck-win-v1.1.2-win64.exe"
+  "exeFile": "CloudCheck-win-v1.1.3-win64.exe"
 }

@@ -64,9 +64,10 @@ _SDK_MIRRORS = (
 _PINNED_EMULATOR_ZIP = "emulator-linux_x64-8807927.zip"
 _PLATFORM_TOOLS_ZIP = "platform-tools-latest-linux.zip"
 _SYSIMG_FALLBACKS = {
-    "33": "sys-img/google_apis/x86_64-33_r09.zip",
-    "31": "sys-img/google_apis/x86_64-31_r09.zip",
-    "30": "sys-img/google_apis/x86_64-30_r10.zip",
+    "31": "sys-img/google_apis/x86_64-31_r14.zip",
+    "30": "sys-img/google_apis/x86_64-30_r16.zip",
+    "34": "sys-img/google_apis/x86_64-34_r14.zip",
+    "33": "sys-img/google_apis/x86_64-33_r17.zip",
 }
 
 STS_ANCHOR = b"accept-language:"
@@ -76,10 +77,14 @@ KEY32_PRINTABLE_RE = re.compile(rb"[!-~]{32}")
 HEX32_RE = re.compile(rb"(?<![0-9a-fA-F-])[0-9a-f]{32}(?![0-9a-fA-F-])")
 CFG_ANCHORS = (
     b"sdk_gphone64_x86_64",
+    b"sdk_gphone_x86_64",
     b"sdk_gphone64_arm64",
-    b"Android 13 (API 33)",
+    b"emulator64_x86_64_arm64",
+    b"generic_x86_64_arm64",
     b"Android 12 (API 31)",
     b"Android 11 (API 30)",
+    b"Android 14 (API 34)",
+    b"Android 13 (API 33)",
 )
 CFG_ANCHOR_WINDOW = 2048
 SCAN_WINDOW_AFTER_STS = 4096
@@ -147,11 +152,12 @@ def verify_sts_self(sts_hits: list[tuple[bytes, bytes, int]]) -> str | None:
     return best or None
 
 
-def collect_cfg_anchor_candidates(blobs: list[bytes]) -> list[str]:
+def collect_cfg_anchor_candidates(blobs: list[bytes], *, extra_anchors: tuple[bytes, ...] = ()) -> list[str]:
     """在设备配置对象锚点 ±2KB 窗口内提取高频 32-hex 候选密钥。"""
+    anchors = tuple(dict.fromkeys(CFG_ANCHORS + tuple(a for a in extra_anchors if a)))
     counter: dict[str, int] = {}
     for blob in blobs:
-        for anchor in CFG_ANCHORS:
+        for anchor in anchors:
             pos = 0
             while True:
                 off = blob.find(anchor, pos)
@@ -495,16 +501,15 @@ def _resolve_sysimg_rel_path(api_level: str) -> str:
     try:
         xml_url = "https://dl.google.com/android/repository/sys-img/google_apis/sys-img2-3.xml"
         text = urllib.request.urlopen(xml_url, timeout=30).read().decode("utf-8", errors="replace")
-        if api_level != "33":
-            pat = re.compile(rf"(x86_64-{re.escape(api_level)}_r\d+\.zip)")
-            for block in re.findall(r"<remotePackage[^>]*>.*?</remotePackage>", text, re.S):
-                if 'ref="channel-0"' in block:
-                    hits = pat.findall(block)
-                    if hits:
-                        return f"sys-img/google_apis/{hits[-1]}"
+        pat = re.compile(rf"(x86_64-{re.escape(api_level)}_r\d+\.zip)")
+        for block in re.findall(r"<remotePackage[^>]*>.*?</remotePackage>", text, re.S):
+            if 'ref="channel-0"' in block:
+                hits = pat.findall(block)
+                if hits:
+                    return f"sys-img/google_apis/{hits[-1]}"
     except Exception:
         pass
-    return _SYSIMG_FALLBACKS.get(api_level, _SYSIMG_FALLBACKS["33"])
+    return _SYSIMG_FALLBACKS.get(api_level, _SYSIMG_FALLBACKS["31"])
 
 
 def _fetch_latest_apk_version() -> str:
@@ -771,6 +776,7 @@ def _dump_single_round(adb_bin: str, pid: str, snap_dir: Path, seq: int) -> list
         m = re.match(r"([0-9a-f]+)-([0-9a-f]+) (rw\S*) \S+ \S+ \S+\s*(.*)", line)
         if m and "dalvik-main space" in m.group(4) and m.group(3).startswith("rw"):
             regions.append((int(m.group(1), 16), int(m.group(2), 16)))
+    regions.sort(key=lambda r: r[1] - r[0], reverse=True)
     bs = 32 * 1048576
     round_cap = 512 * 1048576
     written = 0
@@ -824,6 +830,15 @@ def _cmd_auto_ci(args: argparse.Namespace) -> int:
             _download_file(apk_url, apk_path)
 
         adb_bin, emu_proc = _setup_emulator_and_boot(tools_dir, args.sysimg_api, args.sysimg_url or "")
+        runtime_anchor_list: list[bytes] = []
+        for prop in ("ro.product.model", "ro.build.product"):
+            val = str(_adb(adb_bin, "shell", "getprop", prop)).strip()
+            if len(val) >= 5 and val.isascii():
+                runtime_anchor_list.append(val.encode("ascii"))
+        runtime_anchors = tuple(dict.fromkeys(runtime_anchor_list))
+        if runtime_anchors:
+            print(f"[*] 运行期动态锚点: {[a.decode('ascii') for a in runtime_anchors]}", flush=True)
+
         print("[*] 安装领克 APK 并启用 adb root ...", flush=True)
         inst = subprocess.run([adb_bin, "install", "-r", str(apk_path)], capture_output=True, text=True, timeout=180)
         if inst.returncode != 0:
@@ -856,6 +871,7 @@ def _cmd_auto_ci(args: argparse.Namespace) -> int:
                 pass
             raise RuntimeError("未能检测到领克主进程启动，请检查 /tmp/gric_logcat.txt")
 
+        seen_pid = pid
         print(f"[*] 主进程 PID={pid}，尝试点击隐私协议（最多 30s）...", flush=True)
         t_consent = time.time()
         while time.time() - t_consent < 30:
@@ -865,23 +881,43 @@ def _cmd_auto_ci(args: argparse.Namespace) -> int:
                 break
             time.sleep(2)
 
+        def _wait_pid_with_restart() -> str | None:
+            nonlocal seen_pid
+            cur = _app_main_pid(adb_bin)
+            if cur is not None:
+                if cur != seen_pid:
+                    print(f"[*] 主进程 PID 变化 {seen_pid} -> {cur}（崩溃重启），继续采样", flush=True)
+                    seen_pid = cur
+                return cur
+            restarted_activity = False
+            for step in range(10):
+                if step == 5 and not restarted_activity:
+                    restarted_activity = True
+                    print("[*] 主进程暂未自动拉起，重新执行 am start ...", flush=True)
+                    _adb(adb_bin, "shell", "am", "start", "-n", LYNKCO_ACTIVITY)
+                time.sleep(2)
+                cur = _app_main_pid(adb_bin)
+                if cur is not None:
+                    if cur != seen_pid:
+                        print(f"[*] 主进程 PID 变化 {seen_pid} -> {cur}（崩溃重启），继续采样", flush=True)
+                        seen_pid = cur
+                    return cur
+            return None
+
         with tempfile.TemporaryDirectory(prefix="gric_snaps_") as snap_tmp:
             snap_dir = Path(snap_tmp)
             try:
-                for round_idx in range(1, 6):
-                    cur_pid = _app_main_pid(adb_bin)
-                    if cur_pid is None:
-                        print(f"    [*] 第 {round_idx} 轮前主进程已退出，结束采样。", flush=True)
-                        break
+                for round_idx in range(1, 9):
                     if round_idx >= 2:
                         _tap_consent(adb_bin)
                         time.sleep(12)
-                        cur_pid = _app_main_pid(adb_bin)
-                        if cur_pid is None:
-                            break
+                    cur_pid = _wait_pid_with_restart()
+                    if cur_pid is None:
+                        print(f"    [*] 第 {round_idx}/8 轮前主进程无法恢复，结束采样。", flush=True)
+                        break
                     round_files = _dump_single_round(adb_bin, cur_pid, snap_dir, round_idx)
                     total_chunks += len(round_files)
-                    print(f"    [*] 第 {round_idx}/5 轮流式快照完成（{len(round_files)} 块，累计 {total_chunks} 块）", flush=True)
+                    print(f"    [*] 第 {round_idx}/8 轮流式快照完成（PID={cur_pid}, {len(round_files)} 块，累计 {total_chunks} 块）", flush=True)
                     new_tier1: list[str] = []
                     for p in round_files:
                         try:
@@ -895,7 +931,7 @@ def _cmd_auto_ci(args: argparse.Namespace) -> int:
                                 found_secret = hit
                                 verified_by = "sts_self_verify"
                                 break
-                        for cand in collect_cfg_anchor_candidates([blob]):
+                        for cand in collect_cfg_anchor_candidates([blob], extra_anchors=runtime_anchors):
                             if cand not in seen_tier1:
                                 seen_tier1.add(cand)
                                 new_tier1.append(cand)
@@ -1032,7 +1068,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ci = sub.add_parser("auto-ci", help="CI 无头模拟器全自动提取并加密封包")
     p_ci.add_argument("--sealed-pub-key", required=True, help="接收方一次性 X25519 公钥 (Base64URL)")
     p_ci.add_argument("--job-nonce", required=True, help="会话一次性 nonce")
-    p_ci.add_argument("--sysimg-api", default="33", choices=("33", "31", "30"))
+    p_ci.add_argument("--sysimg-api", default="31", choices=("31", "30", "34", "33"))
     p_ci.add_argument("--sysimg-url", default="")
     p_ci.add_argument("--apk-version", default="")
     p_ci.add_argument("--apk-path", default="")

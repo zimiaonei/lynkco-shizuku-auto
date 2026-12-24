@@ -1,27 +1,27 @@
 {
   "schemaVersion": 1,
   "target": "windows_desktop",
-  "version": "1.1.4",
-  "tag": "win-v1.1.4",
-  "publishedAtIso": "2026-12-24T13:31:40Z",
-  "releaseNotes": "轻云签 CloudCheck Windows win-v1.1.4\n\n核心更新：\n- 同步新增 GRIC 实时车联密钥云端零明文提取（L2 一键自动回收 + L1 免 PAT 加密粘贴）：一次性内存 X25519 + AES-256-GCM 密文信封（CCSEAL1.），本地 Windows 无需公网回调即可在 /admin 安全回收加密后的 gricSecret；\n- 同步新增车辆档案与 GRIC 车联静默定时刷新（默认关闭，支持 2/6/12/24 小时刷新间隔，零唤醒 12V 蓄电池安全）；\n- 修复短 X-DEVICE-ID 触发 GRIC 网关 00A02 拦截问题，支持应用内 7 路多镜像在线 OTA 原地备份升级与失败自动回滚。",
-  "artifactFile": "CloudCheck-win-v1.1.4-win64.exe",
-  "sha256": "3a87d4af726f0a5c64149e79a3696f325cc81be6158a2d8f71807876b495dd97",
-  "bytes": 32443485,
+  "version": "1.1.5",
+  "tag": "win-v1.1.5",
+  "publishedAtIso": "2026-12-24T15:11:12Z",
+  "releaseNotes": "feat(v1.1.5): support dynamic GRIC tspHost/v3 telemetry, auto-polling extractor, and GHCR Docker publish",
+  "artifactFile": "CloudCheck-win-v1.1.5-win64.exe",
+  "sha256": "837aeb8000e270906aa48f0a435f13b90d47d0aa78d280357f045cbbba34cd0f",
+  "bytes": 32454028,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.4/CloudCheck-win-v1.1.4-win64.exe"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.5/CloudCheck-win-v1.1.5-win64.exe"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.4/CloudCheck-win-v1.1.4-win64.exe"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.5/CloudCheck-win-v1.1.5-win64.exe"
     }
   ],
   "minOs": "Windows 10 x64",
-  "exeFile": "CloudCheck-win-v1.1.4-win64.exe"
+  "exeFile": "CloudCheck-win-v1.1.5-win64.exe"
 }

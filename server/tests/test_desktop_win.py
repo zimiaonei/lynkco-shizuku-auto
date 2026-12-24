@@ -95,6 +95,7 @@ class TestDesktopWin(unittest.TestCase):
         self.assertEqual(env1["DESKTOP_LAN_ACCESS"], "false")
         self.assertEqual(env1["DESKTOP_START_SILENT"], "false")
         self.assertEqual(env1["DESKTOP_MINIMIZE_TO_TRAY"], "true")
+        self.assertEqual(env1["DESKTOP_AUTO_CHECK_UPDATE"], "true")
         self.assertEqual(len(base64.b64decode(env1["SERVER_MASTER_KEY"])), 32)
         self.assertGreaterEqual(len(env1["SERVER_ADMIN_TOKEN"]), 48)
 
@@ -159,6 +160,9 @@ class TestDesktopWin(unittest.TestCase):
         self.assertTrue(server_main._resolve_static_dir().is_dir())
 
     def test_version_flag_and_icon_generator(self) -> None:
+        from server.version import DESKTOP_VERSION as VER_DESKTOP
+
+        self.assertEqual(desktop_win.DESKTOP_VERSION, VER_DESKTOP)
         with patch("builtins.print") as mock_print:
             rc = desktop_win.main(["--version"])
         self.assertEqual(rc, 0)

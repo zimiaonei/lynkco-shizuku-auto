@@ -5,6 +5,9 @@
   let latestPublicKeyPem = "";
   let allAdminAccounts = [];
   let accountFilter = "all";
+  let currentOtaState = null;
+  let otaPollTimer = null;
+  let otaRestartTimer = null;
 
   const PLAN_DEFAULT_DAYS = {
     monthly: 31,
@@ -90,6 +93,7 @@
     "#invites": "tab-adm-invites",
     "#accounts": "tab-adm-accounts",
     "#system": "tab-adm-system",
+    "#ota": "tab-adm-system",
   };
   const TAB_TO_HASH = {
     "tab-adm-invites": "#invites",
@@ -119,6 +123,10 @@
     const targetTab = HASH_TO_TAB[h];
     if (targetTab) {
       activateAdminTab(targetTab, { syncHash: false });
+      if (h === "#ota") {
+        const card = document.getElementById("ota-update-card");
+        if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
     }
   }
 
@@ -186,6 +194,345 @@
       : "注册要求邀请码";
 
     renderAdminAlertStatus(ov.admin_alert || {});
+    if (ov.ota) {
+      renderOtaState(ov.ota);
+    }
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (!n || n <= 0) return "--";
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${n} B`;
+  }
+
+  function stopOtaPolling() {
+    if (otaPollTimer) {
+      clearInterval(otaPollTimer);
+      otaPollTimer = null;
+    }
+  }
+
+  function startOtaRestartReconnect(expectedVersion) {
+    stopOtaPolling();
+    if (otaRestartTimer) return;
+    let attempts = 0;
+    otaRestartTimer = setInterval(async () => {
+      attempts += 1;
+      try {
+        const resp = await fetch("/api/health", { cache: "no-store" });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data && data.ok && (!expectedVersion || data.version === expectedVersion || attempts >= 4)) {
+            clearInterval(otaRestartTimer);
+            otaRestartTimer = null;
+            showToast(`服务已恢复（当前 v${data.version || ""}），正在刷新页面…`, "success");
+            setTimeout(() => window.location.reload(), 900);
+          }
+        }
+      } catch {
+        // 服务正在重启中，静默等待下次轮询
+      }
+      if (attempts >= 40) {
+        clearInterval(otaRestartTimer);
+        otaRestartTimer = null;
+        showToast("等待服务自动重启超时，请手动刷新或检查宿主机进程状态", "warning");
+      }
+    }, 1500);
+  }
+
+  function startOtaPolling() {
+    if (otaPollTimer) return;
+    otaPollTimer = setInterval(async () => {
+      try {
+        const st = await apiFetch("/api/admin/ota/status");
+        renderOtaState(st);
+      } catch (err) {
+        if (err && err.status === 401) stopOtaPolling();
+      }
+    }, 500);
+  }
+
+  function renderOtaState(st) {
+    if (!st) return;
+    currentOtaState = st;
+    const modeLabels = {
+      windows_exe: "Windows 桌面版",
+      docker: "Docker 只读容器",
+      linux_systemd: "Linux 服务端",
+      source: "源码部署模式",
+    };
+    const metaLine = document.getElementById("ota-meta-line");
+    const modePill = document.getElementById("ota-mode-pill");
+    const statusPill = document.getElementById("ota-status-pill");
+    const banner = document.getElementById("ota-update-banner");
+    const bannerVer = document.getElementById("ota-banner-version");
+    const bannerNotes = document.getElementById("ota-banner-notes");
+    const latestBox = document.getElementById("ota-latest-box");
+    const latestTitle = document.getElementById("ota-latest-title");
+    const latestMeta = document.getElementById("ota-latest-meta");
+    const notesPre = document.getElementById("ota-notes-pre");
+    const shaLine = document.getElementById("ota-sha-line");
+    const guidanceLine = document.getElementById("ota-guidance-line");
+    const cmdBox = document.getElementById("ota-cmd-box");
+    const cmdPre = document.getElementById("ota-cmd-pre");
+    const progressWrap = document.getElementById("ota-progress-wrap");
+    const progressText = document.getElementById("ota-progress-text");
+    const progressPct = document.getElementById("ota-progress-pct");
+    const progressBar = document.getElementById("ota-progress-bar");
+    const applyBtn = document.getElementById("btn-ota-apply");
+    const predownloadBtn = document.getElementById("btn-ota-predownload");
+    const cancelBtn = document.getElementById("btn-ota-cancel");
+    const autoCheckEl = document.getElementById("ota-auto-check");
+    const notifyAdminEl = document.getElementById("ota-notify-admin");
+    const releasesLink = document.getElementById("ota-releases-link");
+
+    if (!metaLine || !modePill || !statusPill) return;
+
+    const manifest = st.manifest || null;
+    const latestVer = st.latest_version || (manifest && manifest.version) || "";
+    const notes = st.release_notes || (manifest && manifest.releaseNotes) || "";
+    const pubAt = st.published_at || (manifest && manifest.publishedAtIso) || "";
+    const sha = st.sha256 || (manifest && manifest.sha256) || "";
+    const bytes = st.bytes || (manifest && manifest.bytes) || 0;
+    const srcMirror = st.source_mirror || "";
+    const hasUpdate = Boolean(st.update_available && latestVer);
+    const task = st.task || {};
+    const phase = task.phase || "idle";
+    const busy = Boolean(st.busy || ["downloading", "verified", "applying", "cancelling"].includes(phase));
+
+    modePill.textContent = modeLabels[st.runtime_mode] || st.runtime_mode || "--";
+    metaLine.textContent = `当前版本：v${st.current_version || "--"} · 上次检查：${st.last_check_at ? st.last_check_at.replace("T", " ").slice(0, 19) : "尚未检查"}${srcMirror ? `（${srcMirror}）` : ""}`;
+
+    if (st.releases_page_url && releasesLink) releasesLink.href = st.releases_page_url;
+    if (st.settings) {
+      if (autoCheckEl) autoCheckEl.checked = Boolean(st.settings.auto_check_enabled);
+      if (notifyAdminEl) notifyAdminEl.checked = Boolean(st.settings.notify_admin_on_update);
+    }
+
+    if (phase === "restarting") {
+      statusPill.textContent = "正在重启升级";
+      statusPill.className = "pill pill-warning";
+    } else if (busy) {
+      statusPill.textContent = phase === "applying" ? "正在应用" : "下载中";
+      statusPill.className = "pill pill-warning";
+    } else if (phase === "failed" || st.last_error) {
+      statusPill.textContent = "异常";
+      statusPill.className = "pill pill-danger";
+    } else if (hasUpdate) {
+      statusPill.textContent = `发现新版 v${latestVer}`;
+      statusPill.className = "pill pill-success";
+    } else if (st.last_check_at) {
+      statusPill.textContent = "已是最新";
+      statusPill.className = "pill";
+    } else {
+      statusPill.textContent = "待检查";
+      statusPill.className = "pill";
+    }
+
+    if (banner) {
+      banner.hidden = !hasUpdate;
+      if (hasUpdate) {
+        bannerVer.textContent = `v${latestVer}`;
+        bannerNotes.textContent = notes ? notes.split("\n")[0].slice(0, 140) : "点击右侧按钮查看完整更新说明与升级方式。";
+      }
+    }
+
+    if (latestBox) {
+      latestBox.hidden = !latestVer;
+      if (latestVer) {
+        latestTitle.textContent = hasUpdate ? `最新可用版本：v${latestVer}` : `远程清单版本：v${latestVer}（当前已是最新）`;
+        latestMeta.textContent = `${pubAt ? pubAt.slice(0, 10) : "--"} · ${formatBytes(bytes)}`;
+        notesPre.textContent = notes || "无更新说明";
+        shaLine.textContent = sha ? `SHA-256: ${sha}` : "";
+      }
+    }
+
+    if (guidanceLine) {
+      guidanceLine.textContent = st.last_error ? `最近检查失败：${st.last_error}` : st.apply_guidance || "";
+    }
+
+    if (cmdBox && cmdPre) {
+      const showCmd = Boolean(!st.can_self_apply && st.cli_upgrade_command);
+      cmdBox.hidden = !showCmd;
+      if (showCmd) cmdPre.textContent = st.cli_upgrade_command;
+    }
+
+    if (applyBtn) {
+      applyBtn.hidden = !(hasUpdate && st.can_self_apply);
+      applyBtn.disabled = busy;
+    }
+    if (predownloadBtn) {
+      predownloadBtn.hidden = !(hasUpdate && !st.can_self_apply && st.can_predownload);
+      predownloadBtn.disabled = busy;
+    }
+    if (cancelBtn) {
+      cancelBtn.hidden = !(phase === "downloading" || phase === "cancelling");
+    }
+
+    if (progressWrap && progressText && progressPct && progressBar) {
+      const showProgress = phase !== "idle";
+      progressWrap.hidden = !showProgress;
+      if (showProgress) {
+        const pct = Math.max(0, Math.min(100, Number(task.progress_percent || 0)));
+        progressBar.value = pct;
+        progressPct.textContent = `${pct}%`;
+        progressText.textContent = task.message || (task.error ? `失败：${task.error}` : phase);
+      }
+    }
+
+    if (busy) {
+      startOtaPolling();
+    } else if (phase === "restarting") {
+      startOtaRestartReconnect(task.target_version || latestVer);
+    } else {
+      stopOtaPolling();
+    }
+  }
+
+  function bindOtaControls() {
+    const gotoBtn = document.getElementById("btn-goto-ota");
+    const checkBtn = document.getElementById("btn-ota-check");
+    const applyBtn = document.getElementById("btn-ota-apply");
+    const predownloadBtn = document.getElementById("btn-ota-predownload");
+    const cancelBtn = document.getElementById("btn-ota-cancel");
+    const copyCmdBtn = document.getElementById("btn-copy-ota-cmd");
+    const autoCheckEl = document.getElementById("ota-auto-check");
+    const notifyAdminEl = document.getElementById("ota-notify-admin");
+
+    if (gotoBtn) {
+      gotoBtn.addEventListener("click", () => {
+        activateAdminTab("tab-adm-system", { syncHash: false });
+        try {
+          window.history.replaceState(null, "", "#ota");
+        } catch {
+          // ignore
+        }
+        const card = document.getElementById("ota-update-card");
+        if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    }
+
+    if (checkBtn) {
+      checkBtn.addEventListener("click", async () => {
+        const orig = checkBtn.textContent;
+        checkBtn.disabled = true;
+        checkBtn.textContent = "检查中…";
+        try {
+          const st = await apiFetch("/api/admin/ota/check", {
+            method: "POST",
+            body: JSON.stringify({ channel: "auto" }),
+          });
+          renderOtaState(st);
+          if (st.update_available) {
+            showToast(`发现新版本 v${st.latest_version}（来源：${st.source_mirror || "多镜像"}）`, "success");
+          } else {
+            showToast(`当前已是最新版本（v${st.current_version}）`, "success");
+          }
+        } catch (err) {
+          showToast(err.message, "danger");
+          try {
+            const st = await apiFetch("/api/admin/ota/status");
+            renderOtaState(st);
+          } catch {
+            // ignore
+          }
+        } finally {
+          checkBtn.disabled = false;
+          checkBtn.textContent = orig;
+        }
+      });
+    }
+
+    if (applyBtn) {
+      applyBtn.addEventListener("click", () => {
+        const targetVer = (currentOtaState && currentOtaState.latest_version) || "";
+        openConfirm(
+          `确认在线升级至 v${targetVer}`,
+          "升级前将自动校验 SHA-256 并备份旧版（服务端同步执行 SQLite 在线热备份），完成后会自动短暂重启服务（约 3–10 秒）。确定继续吗？",
+          async () => {
+            const st = await apiFetch("/api/admin/ota/apply", {
+              method: "POST",
+              body: JSON.stringify({
+                auto_restart: true,
+                download_only: false,
+                expected_version: targetVer,
+              }),
+            });
+            renderOtaState(st);
+            startOtaPolling();
+            showToast(`已启动下载并升级至 v${targetVer}`, "success");
+          },
+          { confirmLabel: "立即下载并升级", danger: false }
+        );
+      });
+    }
+
+    if (predownloadBtn) {
+      predownloadBtn.addEventListener("click", async () => {
+        const targetVer = (currentOtaState && currentOtaState.latest_version) || "";
+        try {
+          const st = await apiFetch("/api/admin/ota/apply", {
+            method: "POST",
+            body: JSON.stringify({
+              auto_restart: false,
+              download_only: true,
+              expected_version: targetVer,
+            }),
+          });
+          renderOtaState(st);
+          startOtaPolling();
+          showToast("已开始预下载并校验升级包", "info");
+        } catch (err) {
+          showToast(err.message, "danger");
+        }
+      });
+    }
+
+    if (cancelBtn) {
+      cancelBtn.addEventListener("click", async () => {
+        try {
+          const st = await apiFetch("/api/admin/ota/cancel", { method: "POST" });
+          renderOtaState(st);
+          showToast("已发送取消下载请求", "info");
+        } catch (err) {
+          showToast(err.message, "danger");
+        }
+      });
+    }
+
+    if (copyCmdBtn) {
+      copyCmdBtn.addEventListener("click", async () => {
+        const cmd = (document.getElementById("ota-cmd-pre") || {}).textContent || "";
+        if (!cmd) return;
+        try {
+          await navigator.clipboard.writeText(cmd);
+          showToast("已复制宿主机升级命令", "success");
+        } catch {
+          showToast("复制失败，请手动选中复制", "warning");
+        }
+      });
+    }
+
+    async function saveOtaPrefs() {
+      try {
+        const res = await apiFetch("/api/admin/ota/settings", {
+          method: "PUT",
+          body: JSON.stringify({
+            auto_check_enabled: Boolean(autoCheckEl && autoCheckEl.checked),
+            notify_admin_on_update: Boolean(notifyAdminEl && notifyAdminEl.checked),
+          }),
+        });
+        if (res.ota) renderOtaState(res.ota);
+        showToast("在线更新偏好已保存", "success");
+      } catch (err) {
+        showToast(err.message, "danger");
+      }
+    }
+
+    if (autoCheckEl) autoCheckEl.addEventListener("change", saveOtaPrefs);
+    if (notifyAdminEl) notifyAdminEl.addEventListener("change", saveOtaPrefs);
   }
 
   function renderInvites(invites) {
@@ -552,6 +899,7 @@
   function bindEvents() {
     bindPasswordToggles();
     bindAdminAlertControls();
+    bindOtaControls();
 
     // Theme controls
     syncThemeButtons();

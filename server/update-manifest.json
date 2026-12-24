@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "target": "server",
+  "version": "1.1.1",
+  "tag": "server-v1.1.1",
+  "publishedAtIso": "2026-12-24T11:15:00Z",
+  "releaseNotes": "轻云签 CloudCheck Web 服务端 server-v1.1.1 基线清单（多镜像在线 OTA、SQLite 升级前热备份、安全回滚与宿主机 CLI 升级支持）。",
+  "artifactFile": "cloudcheck-server-server-v1.1.1.tar.gz",
+  "sha256": "1e73bc31a5b1178598ddc36ef191f3ec9207869b4cc59bab87f952b3a2f99abf",
+  "bytes": 224656,
+  "mirrors": [
+    {
+      "id": "github-release",
+      "name": "GitHub Releases（全球官方源）",
+      "region": "global",
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.1/cloudcheck-server-server-v1.1.1.tar.gz"
+    }
+  ],
+  "minPython": "3.12",
+  "packageFile": "cloudcheck-server-server-v1.1.1.tar.gz",
+  "requirementsSha256": "ee12563b1ce1056c5768ad16d93fe41381e109cc3ea44d7e1a73b3b156dbadeb"
+}

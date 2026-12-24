@@ -32,6 +32,8 @@
       status_check: { deadline: 0, totalSec: 180 },
       run_now: { deadline: 0, totalSec: 180 },
       test_notify: { deadline: 0, totalSec: 180 },
+      coupon_check: { deadline: 0, totalSec: 180 },
+      coupon_claim: { deadline: 0, totalSec: 180 },
     },
     cooldownBannerAction: "",
     cooldownBannerPrefix: "",
@@ -360,17 +362,24 @@
         slot.deadline = 0;
         const announcer = document.getElementById("live-announcer");
         if (announcer) {
-          const nameMap = { status_check: "只读检查", run_now: "立即签到", test_notify: "测试推送" };
+          const nameMap = {
+            status_check: "只读检查",
+            run_now: "立即签到",
+            test_notify: "测试推送",
+            coupon_check: "售后券检查",
+            coupon_claim: "售后券领取",
+          };
           announcer.textContent = `${nameMap[action] || "操作"}冷却已结束，可重新触发`;
         }
       }
       const lockedByStatus =
         state.account &&
-        ((action === "run_now" &&
+        (((action === "run_now" || action === "coupon_claim") &&
           (state.account.status === "auth_invalid" ||
             state.account.status === "lynkco_logged_out" ||
             state.account.status === "disabled_by_admin")) ||
-          (action === "status_check" && state.account.status === "lynkco_logged_out"));
+          ((action === "status_check" || action === "coupon_check") &&
+            state.account.status === "lynkco_logged_out"));
       if (!btn.dataset.busy) {
         btn.disabled = Boolean(lockedByStatus);
       }
@@ -477,10 +486,12 @@
       }
     }
 
-    // 3. 三个手动操作按钮的实时跳秒冷却
+    // 3. 手动操作按钮的实时跳秒冷却
     const remRun = renderActionCooldownButton("run_now", "btn-run-now", "cd-badge-run-now");
     const remStatus = renderActionCooldownButton("status_check", "btn-status-check", "cd-badge-status-check");
     const remNotify = renderActionCooldownButton("test_notify", "btn-test-notify", "cd-badge-test-notify");
+    const remCouponCheck = renderActionCooldownButton("coupon_check", "btn-coupon-check", "cd-badge-coupon-check");
+    const remCouponClaim = renderActionCooldownButton("coupon_claim", "btn-coupon-claim", "cd-badge-coupon-claim");
 
     // 4. 429 限流提示条本身同步跳秒，绝不静态卡死
     const cdBanner = document.getElementById("cooldown-live-banner");
@@ -490,6 +501,8 @@
         run_now: remRun,
         status_check: remStatus,
         test_notify: remNotify,
+        coupon_check: remCouponCheck,
+        coupon_claim: remCouponClaim,
       };
       const curRem = mapRem[state.cooldownBannerAction] ?? 0;
       if (curRem > 0) {
@@ -719,6 +732,10 @@
       failed: "执行失败",
       auth_invalid: "登录态失效",
       skipped: "已跳过",
+      coupon_claimed: "售后券已领",
+      coupon_no_new: "无新售后券",
+      coupon_partial: "售后券部分失败",
+      coupon_risk_stopped: "售后券风控中止",
     };
     return map[status] || status || "暂无";
   }
@@ -728,8 +745,24 @@
       scheduled: "定时调度",
       manual: "手动触发",
       retry: "自动重试",
+      coupon_scheduled: "售后券巡检",
+      coupon_manual: "售后券手动",
     };
     return map[source] || source || "--";
+  }
+
+  function formatCouponDecisionLabel(decision) {
+    const map = {
+      claimable_free: ["可免费领取", "pill-success"],
+      already_claimed: ["已领取", "pill-brand"],
+      skipped_paid: ["非免费跳过", "pill-warning"],
+      ineligible_cached: ["资格不符(缓存)", ""],
+      sold_out: ["已抢光", ""],
+      not_started: ["未开始", ""],
+      ended: ["已结束", ""],
+      unavailable: ["暂不可领", ""],
+    };
+    return map[decision] || [decision || "未知", ""];
   }
 
   function formatTokenSourceLabel(source) {
@@ -859,12 +892,26 @@
 
     const mode = payload.mode || "status_check";
     const isRun = mode === "run_now";
-    modePill.textContent = isRun ? "立即签到执行" : mode === "test_notify" ? "推送通道测试" : "只读状态检查";
+    const isCoupon = mode === "coupon_check" || mode === "coupon_claim";
+    const isCouponClaim = mode === "coupon_claim";
+    modePill.textContent = isRun
+      ? "立即签到执行"
+      : mode === "test_notify"
+        ? "推送通道测试"
+        : isCouponClaim
+          ? "售后服务券领取"
+          : mode === "coupon_check"
+            ? "售后服务券体检"
+            : "只读状态检查";
     titleEl.textContent = isRun
       ? "签到与分享全链路诊断"
       : mode === "test_notify"
         ? "多渠道推送诊断结果"
-        : "账户状态只读体检报告";
+        : isCouponClaim
+          ? "售后服务券扫描与领取报告"
+          : mode === "coupon_check"
+            ? "售后服务券只读体检报告"
+            : "账户状态只读体检报告";
     durPill.textContent = `${payload.duration_ms ?? 0} ms`;
     timeLabel.textContent = (payload.executed_at || payload.checked_at || "").replace("T", " ").slice(0, 19);
 
@@ -877,6 +924,23 @@
           : "✓ 执行成功"
         : `⚠ ${payload.outcome_kind || "异常"}`;
       statusPill.classList.add(ok ? "pill-success" : "pill-warning");
+    } else if (isCoupon) {
+      if (isCouponClaim) {
+        const ok = payload.outcome_kind === "claimed" || payload.outcome_kind === "no_new";
+        statusPill.textContent =
+          payload.outcome_kind === "claimed"
+            ? `✓ 已领 ${(payload.claimed || []).length} 张`
+            : payload.outcome_kind === "no_new"
+              ? "○ 无新可领券"
+              : payload.outcome_kind === "risk_stopped"
+                ? "⚠ 风控中止"
+                : "⚠ 部分失败";
+        statusPill.classList.add(ok ? (payload.outcome_kind === "claimed" ? "pill-success" : "pill-brand") : "pill-warning");
+      } else {
+        const claimableCnt = Number(payload.counts?.claimable_free ?? 0);
+        statusPill.textContent = claimableCnt > 0 ? `✓ 可领 ${claimableCnt} 张` : "○ 暂无新可领券";
+        statusPill.classList.add(claimableCnt > 0 ? "pill-success" : "pill-brand");
+      }
     } else if (mode === "test_notify") {
       statusPill.textContent = payload.any_sent ? "✓ 推送已发出" : "⚠ 未配置渠道";
       statusPill.classList.add(payload.any_sent ? "pill-success" : "pill-warning");
@@ -886,11 +950,11 @@
     }
 
     if (payload.summary) {
-      summaryAlert.className = `alert ${
-        payload.outcome_kind === "success" || payload.outcome_kind === "already_done"
-          ? "alert-success"
-          : "alert-brand"
-      }`;
+      const okSummary =
+        payload.outcome_kind === "success" ||
+        payload.outcome_kind === "already_done" ||
+        payload.outcome_kind === "claimed";
+      summaryAlert.className = `alert ${okSummary ? "alert-success" : "alert-brand"}`;
       summaryAlert.textContent = payload.summary;
       summaryAlert.hidden = false;
     } else {
@@ -908,6 +972,71 @@
       stepsWrap.hidden = true;
       return;
     }
+
+    if (isCoupon) {
+      const cts = payload.counts || {};
+      const cats = Array.isArray(payload.categories)
+        ? payload.categories.map((c) => `${c.categoryName}(${c.couponCount ?? 0})`).join(" / ")
+        : "--";
+      paramsGrid.append(
+        createParamCell("巡检分类", cats || "售后服务"),
+        createParamCell("在架售后券总数", `${cts.total ?? 0} 张`),
+        createParamCell("免费可领新券", `${cts.claimable_free ?? 0} 张`),
+        createParamCell("已领跳过", `${cts.already_claimed ?? 0} 张`),
+        createParamCell("非免费/积分跳过", `${cts.skipped_paid ?? 0} 张`),
+        createParamCell("提交领取次数", `${payload.write_calls ?? 0} 次`),
+        createParamCell("Token 来源", formatTokenSourceLabel(tok.source)),
+        createParamCell("Token 剩余寿命", formatDurationHuman(tok.token_expires_in_sec)),
+        createParamCell("设备标识（脱敏）", tok.device_id_masked || "--", "mono")
+      );
+      if (isCouponClaim) {
+        paramsGrid.append(
+          createParamCell("本次新领成功", `${(payload.claimed || []).length} 张`),
+          createParamCell("资格不符", `${(payload.ineligible || []).length} 张`),
+          createParamCell("累计已领总数", `${payload.total_claimed_count ?? 0} 张`)
+        );
+      }
+
+      const couponItems = Array.isArray(payload.items) ? payload.items : [];
+      if (couponItems.length > 0) {
+        tasksWrap.hidden = false;
+        const tasksHeading = tasksWrap.querySelector("h4");
+        if (tasksHeading) tasksHeading.textContent = "售后服务券明细（免费判定与资格状态）";
+        for (const item of couponItems) {
+          const [decLabel, decCls] = formatCouponDecisionLabel(item.decision);
+          const chip = document.createElement("div");
+          chip.className = `task-chip${item.decision === "claimable_free" || item.decision === "already_claimed" ? " done" : ""}`;
+          const left = document.createElement("div");
+          const title = document.createElement("strong");
+          const titleText = item.value ? `${item.name || "售后券"}（${item.value}）` : (item.name || "售后券");
+          title.textContent = titleText;
+          left.append(title);
+          const meta = document.createElement("div");
+          meta.className = "hint";
+          const validity = item.validity || "长期有效";
+          meta.textContent = `${validity}${item.reason ? ` · ${item.reason}` : ""}`;
+          left.append(meta);
+          const badge = document.createElement("span");
+          badge.className = `pill tnum ${decCls}`.trim();
+          badge.textContent = decLabel;
+          chip.append(left, badge);
+          tasksGrid.append(chip);
+        }
+      } else {
+        tasksWrap.hidden = true;
+      }
+
+      if (Array.isArray(payload.steps) && payload.steps.length > 0) {
+        stepsWrap.hidden = false;
+        renderStepsInto(stepsList, payload.steps);
+      } else {
+        stepsWrap.hidden = true;
+      }
+      return;
+    }
+
+    const tasksHeadingReset = tasksWrap.querySelector("h4");
+    if (tasksHeadingReset) tasksHeadingReset.textContent = "签到任务进度明细";
 
     if (isRun) {
       const deltaStr =
@@ -1211,6 +1340,8 @@
       setActionCooldown("status_check", cds.status_check_retry_after, cds.manual_cooldown_sec);
       setActionCooldown("run_now", cds.run_now_retry_after, cds.manual_cooldown_sec);
       setActionCooldown("test_notify", cds.test_notify_retry_after, cds.manual_cooldown_sec);
+      setActionCooldown("coupon_check", cds.coupon_check_retry_after, cds.manual_cooldown_sec);
+      setActionCooldown("coupon_claim", cds.coupon_claim_retry_after, cds.manual_cooldown_sec);
       const remDaily = Math.max(0, (cds.manual_daily_limit ?? 5) - (cds.manual_daily_used ?? 0));
       document.getElementById("manual-quota-pill").textContent =
         `今日手动余量 ${remDaily} / ${cds.manual_daily_limit ?? 5}`;
@@ -1231,6 +1362,33 @@
     }
     document.getElementById("set-do-share").checked = Boolean(acc.do_share);
     document.getElementById("set-energy-delay").value = String(acc.energy_delay_sec ?? 5);
+    const autoCouponBox = document.getElementById("set-auto-coupon");
+    if (autoCouponBox) autoCouponBox.checked = Boolean(acc.auto_claim_aftersale_coupon);
+    const couponIntervalSel = document.getElementById("set-coupon-interval");
+    if (couponIntervalSel) couponIntervalSel.value = String(acc.aftersale_coupon_interval_hours ?? 24);
+
+    const couponPill = document.getElementById("coupon-auto-pill");
+    if (couponPill) {
+      couponPill.className = "pill";
+      if (acc.auto_claim_aftersale_coupon) {
+        const hrs = Number(acc.aftersale_coupon_interval_hours ?? 24);
+        couponPill.textContent = hrs >= 24 && hrs % 24 === 0 ? `每 ${hrs / 24} 天自动巡检` : `每 ${hrs} 小时自动巡检`;
+        couponPill.classList.add("pill-success");
+      } else {
+        couponPill.textContent = "未开启自动领取";
+      }
+    }
+    const couponTotalEl = document.getElementById("coupon-total-claimed");
+    if (couponTotalEl) couponTotalEl.textContent = `累计已领 ${acc.aftersale_coupon_total_claimed ?? 0} 张`;
+    const couponSummaryEl = document.getElementById("coupon-last-summary");
+    if (couponSummaryEl) {
+      if (acc.last_coupon_check_at) {
+        const tsShort = formatIsoShort(acc.last_coupon_check_at);
+        couponSummaryEl.textContent = `最近巡检 ${tsShort} · ${acc.last_coupon_check_summary || formatRunStatusLabel(acc.last_coupon_check_status)}`;
+      } else {
+        couponSummaryEl.textContent = "仅巡检「领券中心 · 售后服务」固定入口的免费券，严禁消耗 Co客积分或触碰付费券；可在「调度、推送与外观」开启定期巡检。";
+      }
+    }
 
     const ch = acc.notify_channels || {};
     const channelLabels = [
@@ -1303,13 +1461,32 @@
     const filtered = state.allLogs.filter((item) => {
       if (state.logFilter === "all") return true;
       if (state.logFilter === "success") {
-        return item.status === "success" || item.status === "already_done";
+        return (
+          item.status === "success" ||
+          item.status === "already_done" ||
+          item.status === "coupon_claimed" ||
+          item.status === "coupon_no_new"
+        );
       }
       if (state.logFilter === "failed") {
-        return item.status === "failed" || item.status === "partial_failed" || item.status === "auth_invalid";
+        return (
+          item.status === "failed" ||
+          item.status === "partial_failed" ||
+          item.status === "auth_invalid" ||
+          item.status === "coupon_partial" ||
+          item.status === "coupon_risk_stopped"
+        );
       }
-      if (state.logFilter === "manual") return item.trigger_source === "manual";
-      if (state.logFilter === "scheduled") return item.trigger_source === "scheduled" || item.trigger_source === "retry";
+      if (state.logFilter === "manual") {
+        return item.trigger_source === "manual" || item.trigger_source === "coupon_manual";
+      }
+      if (state.logFilter === "scheduled") {
+        return (
+          item.trigger_source === "scheduled" ||
+          item.trigger_source === "retry" ||
+          item.trigger_source === "coupon_scheduled"
+        );
+      }
       return true;
     });
 
@@ -1331,10 +1508,11 @@
       th.textContent = item.biz_date || "--";
       tr.append(th);
 
+      const isCouponRow = String(item.status || "").startsWith("coupon_") || String(item.trigger_source || "").startsWith("coupon_");
       const cells = [
         ["来源", formatTriggerSourceLabel(item.trigger_source)],
         ["结果", formatRunStatusLabel(item.status)],
-        ["签到/分享", `${item.sign_ok ? "签✓" : "签✗"} / ${item.share_ok ? "享✓" : "享-"}`],
+        ["签到/分享", isCouponRow ? "-- / --" : `${item.sign_ok ? "签✓" : "签✗"} / ${item.share_ok ? "享✓" : "享-"}`],
         ["Co客积分变化", `${item.point_before || "?"} → ${item.point_after || "?"}`],
         ["连签", item.continue_days !== null && item.continue_days !== undefined ? `${item.continue_days} 天` : "--"],
         ["摘要", item.summary || ""],
@@ -2416,6 +2594,76 @@
       }
     });
 
+    // 售后服务券：只读检查
+    document.getElementById("btn-coupon-check").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-coupon-check");
+      btn.dataset.busy = "1";
+      btn.disabled = true;
+      showToast("正在只读巡检「售后服务」分类在架卡券…", "info");
+      try {
+        const res = await apiFetch("/api/account/coupons/aftersale/check", { method: "POST" });
+        if (res.cooldown) {
+          if (res.cooldown.server_now_ts) syncServerClock(res.cooldown.server_now_ts);
+          setActionCooldown("coupon_check", res.cooldown.retry_after_sec, res.cooldown.cooldown_sec);
+        }
+        renderTelemetryConsole(res);
+        showToast(res.summary || "售后券只读检查完成", "success");
+      } catch (err) {
+        if (err.status === 429 && err.detail?.retry_after) {
+          if (err.detail.server_now_ts) syncServerClock(err.detail.server_now_ts);
+          showLiveCooldownBanner("coupon_check", "售后券查询冷却中", err.detail.retry_after);
+        }
+        showToast(err.message, "danger");
+        if (err.code === "auth_invalid" || err.code === "lynkco_logged_out") {
+          openLynkcoAuthModal({
+            fromLogin: false,
+            title: err.code === "auth_invalid" ? "领克登录态已失效 · 请重新登录" : "登录领克 App",
+            reason: err.message,
+            level: err.code === "auth_invalid" ? "danger" : "warning",
+          });
+        }
+      } finally {
+        delete btn.dataset.busy;
+        renderLiveTimers();
+      }
+    });
+
+    // 售后服务券：立即检查并领取免费券
+    document.getElementById("btn-coupon-claim").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-coupon-claim");
+      btn.dataset.busy = "1";
+      btn.disabled = true;
+      showToast("正在检查并领取「售后服务」免费新券（跳过积分/付费券）…", "info");
+      try {
+        const res = await apiFetch("/api/account/coupons/aftersale/claim", { method: "POST" });
+        if (res.cooldown) {
+          if (res.cooldown.server_now_ts) syncServerClock(res.cooldown.server_now_ts);
+          setActionCooldown("coupon_claim", res.cooldown.retry_after_sec, res.cooldown.cooldown_sec);
+        }
+        renderTelemetryConsole(res);
+        const okLevel = res.outcome_kind === "claimed" ? "success" : (res.outcome_kind === "no_new" ? "info" : "warning");
+        showToast(res.summary || "售后券领取完成", okLevel);
+        await refreshSessionAndPublic();
+      } catch (err) {
+        if (err.status === 429 && err.detail?.retry_after) {
+          if (err.detail.server_now_ts) syncServerClock(err.detail.server_now_ts);
+          showLiveCooldownBanner("coupon_claim", "售后券领取冷却中", err.detail.retry_after);
+        }
+        showToast(err.message, "danger");
+        if (err.code === "auth_invalid" || err.code === "lynkco_logged_out") {
+          openLynkcoAuthModal({
+            fromLogin: false,
+            title: err.code === "auth_invalid" ? "领克登录态已失效 · 请重新登录" : "登录领克 App",
+            reason: err.message,
+            level: err.code === "auth_invalid" ? "danger" : "warning",
+          });
+        }
+      } finally {
+        delete btn.dataset.busy;
+        renderLiveTimers();
+      }
+    });
+
     // 复制脱敏诊断报告
     document.getElementById("btn-copy-telemetry").addEventListener("click", async () => {
       if (!state.lastTelemetry) return;
@@ -2471,9 +2719,12 @@
       if (!form.reportValidity()) return;
       const win = document.getElementById("set-window").value;
       const delayParsed = Number.parseInt(document.getElementById("set-energy-delay").value, 10);
+      const intervalParsed = Number.parseInt(document.getElementById("set-coupon-interval").value, 10);
       const payload = {
         do_share: document.getElementById("set-do-share").checked,
         energy_delay_sec: Number.isNaN(delayParsed) ? 5 : delayParsed,
+        auto_claim_aftersale_coupon: document.getElementById("set-auto-coupon").checked,
+        aftersale_coupon_interval_hours: Number.isNaN(intervalParsed) ? 24 : intervalParsed,
         schedule_window: win,
       };
       if (win === "custom") payload.custom_hhmm = document.getElementById("set-custom-hhmm").value.trim();

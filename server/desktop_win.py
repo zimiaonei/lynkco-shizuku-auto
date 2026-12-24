@@ -29,7 +29,8 @@ import webbrowser
 from dotenv import dotenv_values
 from loguru import logger
 
-DESKTOP_VERSION = "1.1.1"
+from server.version import DESKTOP_VERSION
+
 APP_NAME = "轻云签 · CloudCheck"
 DEFAULT_PORT = 8100
 PORT_SCAN_SPAN = 20
@@ -162,6 +163,7 @@ def ensure_env_file(
             f"DESKTOP_LAN_ACCESS={'true' if lan_access else 'false'}",
             "DESKTOP_START_SILENT=false",
             "DESKTOP_MINIMIZE_TO_TRAY=true",
+            "DESKTOP_AUTO_CHECK_UPDATE=true",
             "",
         ]
     )
@@ -530,6 +532,8 @@ class EmbeddedServerController:
         lan_enabled: bool,
         start_silent: bool = False,
         minimize_to_tray: bool = True,
+        auto_check_update: bool = True,
+        launch_args: list[str] | None = None,
     ) -> None:
         self.base_dir = base_dir
         self.env_path = base_dir / ENV_FILENAME
@@ -540,6 +544,8 @@ class EmbeddedServerController:
         self.lan_enabled = bool(lan_enabled)
         self.start_silent = bool(start_silent)
         self.minimize_to_tray = bool(minimize_to_tray)
+        self.auto_check_update = bool(auto_check_update)
+        self.launch_args = list(launch_args or [])
 
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -548,6 +554,7 @@ class EmbeddedServerController:
         self._last_error: str = ""
         self._started_event = threading.Event()
         self.on_notify: Callable[[str], None] | None = None
+        self.on_request_restart: Callable[[], None] | None = None
 
     @property
     def bind_host(self) -> str:
@@ -591,7 +598,64 @@ class EmbeddedServerController:
         if not merged_env.get("PUBLIC_BASE_URL"):
             merged_env["PUBLIC_BASE_URL"] = f"http://127.0.0.1:{self.port}"
         cfg = load_server_config(merged_env)
-        return create_app(cfg, start_scheduler=True)
+        app = create_app(cfg, start_scheduler=True)
+        ota_svc = getattr(app.state, "ota_svc", None)
+        if ota_svc is not None:
+            ota_svc.set_launch_args(self.launch_args)
+            if self.on_request_restart is not None:
+                ota_svc.set_restart_callback(self.on_request_restart)
+        return app
+
+    def set_restart_callback(self, callback: Callable[[], None] | None) -> None:
+        self.on_request_restart = callback
+        with self._lock:
+            app = self._app
+        if app is not None and getattr(app.state, "ota_svc", None) is not None:
+            app.state.ota_svc.set_restart_callback(callback)
+
+    def check_ota_update_async(
+        self,
+        *,
+        interactive: bool = False,
+        delay_sec: float = 0.0,
+        on_update_available: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        def _worker() -> None:
+            if delay_sec > 0:
+                time.sleep(delay_sec)
+            with self._lock:
+                app = self._app
+            if app is None:
+                return
+            ota_svc = getattr(app.state, "ota_svc", None)
+            if ota_svc is None:
+                return
+            try:
+                if interactive:
+                    status = ota_svc.check_for_update(channel="auto", trigger="manual")
+                    if status.get("update_available"):
+                        ver = status.get("latest_version") or ""
+                        if self.on_notify is not None:
+                            self.on_notify(f"发现新版本 v{ver}，已打开在线更新页面")
+                        if on_update_available is not None:
+                            on_update_available(status)
+                    else:
+                        if self.on_notify is not None:
+                            self.on_notify(f"当前已是最新版本（v{DESKTOP_VERSION}）")
+                else:
+                    if not ota_svc.maybe_run_scheduled_check():
+                        return
+                    status = ota_svc.get_status()
+                    if status.get("update_available") and self.on_notify is not None:
+                        ver = status.get("latest_version") or ""
+                        self.on_notify(f"发现新版本 v{ver}，右键托盘或前往 /admin#ota 一键升级")
+            except Exception as exc:
+                if interactive and self.on_notify is not None:
+                    self.on_notify(f"检查在线更新失败：{exc}")
+                else:
+                    logger.warning("桌面端静默检查更新失败（已忽略）: {}", exc)
+
+        threading.Thread(target=_worker, name="cloudcheck-ota-check", daemon=True).start()
 
     def _serve_thread(self, host: str, port: int) -> None:
         import uvicorn
@@ -848,6 +912,13 @@ def _build_common_tray_items(controller: EmbeddedServerController, pystray_mod: 
         _safe_notify(icon, "正在后台从官方 CDN 提取应用签名密钥…")
         controller.ensure_app_secrets_async(force=True)
 
+    def _check_update(icon, _item=None, on_update_available=None) -> None:
+        _safe_notify(icon, f"正在检查在线更新（当前 v{DESKTOP_VERSION}）…")
+        controller.check_ota_update_async(
+            interactive=True,
+            on_update_available=on_update_available,
+        )
+
     def _open_data_dir(_icon=None, _item=None) -> None:
         _open_path_in_shell(controller.base_dir)
 
@@ -862,6 +933,7 @@ def _build_common_tray_items(controller: EmbeddedServerController, pystray_mod: 
         "toggle_start_silent": _toggle_start_silent,
         "toggle_min_to_tray": _toggle_min_to_tray,
         "refresh_secrets": _refresh_secrets,
+        "check_update": _check_update,
         "open_data_dir": _open_data_dir,
         "open_log_dir": _open_log_dir,
         "is_window_mode": is_window_mode,
@@ -880,6 +952,13 @@ def run_tray(controller: EmbeddedServerController, *, open_browser: bool = True)
 
     def _open_admin(_icon=None, _item=None) -> None:
         webbrowser.open(controller.admin_url)
+
+    def _open_ota(_icon=None, _item=None) -> None:
+        actions["check_update"](
+            _icon,
+            _item,
+            on_update_available=lambda _st: webbrowser.open(f"{controller.admin_url}#ota"),
+        )
 
     def _quit(icon, _item=None) -> None:
         controller.stop()
@@ -911,6 +990,7 @@ def run_tray(controller: EmbeddedServerController, *, open_browser: bool = True)
             checked=lambda _item: controller.start_silent,
         ),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem(f"检查在线更新（v{DESKTOP_VERSION}）", _open_ota),
         pystray.MenuItem("刷新应用签名密钥（官方 CDN）", actions["refresh_secrets"]),
         pystray.MenuItem("打开数据与配置目录", actions["open_data_dir"]),
         pystray.MenuItem("查看运行日志", actions["open_log_dir"]),
@@ -925,10 +1005,13 @@ def run_tray(controller: EmbeddedServerController, *, open_browser: bool = True)
         menu,
     )
     controller.on_notify = lambda msg: _safe_notify(icon, msg)
+    controller.set_restart_callback(lambda: _quit(icon))
 
     def _setup(tray_obj) -> None:
         tray_obj.visible = True
         controller.ensure_app_secrets_async(force=False)
+        if controller.auto_check_update:
+            controller.check_ota_update_async(interactive=False, delay_sec=8.0)
         if open_browser:
             webbrowser.open(controller.local_url)
         else:
@@ -1005,6 +1088,15 @@ def run_desktop_window(
     def _toggle_min(icon, _item=None) -> None:
         actions["toggle_min_to_tray"](icon, _item, state_ref=win_state)
 
+    def _check_update_win(icon_obj, _item=None) -> None:
+        actions["check_update"](
+            icon_obj,
+            _item,
+            on_update_available=lambda _st: show_and_focus_window(
+                window, url=f"{controller.admin_url}#ota"
+            ),
+        )
+
     def _quit(icon, _item=None) -> None:
         win_state["exiting"] = True
         try:
@@ -1048,6 +1140,7 @@ def run_desktop_window(
             checked=lambda _item: bool(win_state["minimize_to_tray"]),
         ),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem(f"检查在线更新（v{DESKTOP_VERSION}）", _check_update_win),
         pystray.MenuItem("刷新应用签名密钥（官方 CDN）", actions["refresh_secrets"]),
         pystray.MenuItem("打开数据与配置目录", actions["open_data_dir"]),
         pystray.MenuItem("查看运行日志", actions["open_log_dir"]),
@@ -1063,6 +1156,7 @@ def run_desktop_window(
     )
     tray_ref["icon"] = icon
     controller.on_notify = _notify
+    controller.set_restart_callback(lambda: _quit(icon))
 
     window.events.closing += create_window_closing_handler(
         window,
@@ -1084,6 +1178,8 @@ def run_desktop_window(
     icon.run_detached(setup=_setup_tray)
     wake_listener.start()
     controller.ensure_app_secrets_async(force=False)
+    if controller.auto_check_update:
+        controller.check_ota_update_async(interactive=False, delay_sec=8.0)
 
     try:
         webview.start(
@@ -1140,7 +1236,17 @@ def check_runtime_dependencies() -> tuple[bool, list[str]]:
     import importlib
 
     issues: list[str] = []
-    required_modules = ("fastapi", "uvicorn", "cryptography", "pystray", "PIL", "webview")
+    required_modules = (
+        "fastapi",
+        "uvicorn",
+        "cryptography",
+        "pystray",
+        "PIL",
+        "webview",
+        "src.lynkco.coupon",
+        "server.version",
+        "server.services.ota_service",
+    )
     if os.name == "nt":
         required_modules = (*required_modules, "clr")
     for mod_name in required_modules:
@@ -1221,9 +1327,11 @@ def main(argv: list[str] | None = None) -> int:
         lan_enabled = bool(args.lan) or _parse_bool(env_map.get("DESKTOP_LAN_ACCESS"), False)
         start_silent = bool(args.silent) or _parse_bool(env_map.get("DESKTOP_START_SILENT"), False)
         minimize_to_tray = _parse_bool(env_map.get("DESKTOP_MINIMIZE_TO_TRAY"), True)
+        auto_check_update = _parse_bool(env_map.get("DESKTOP_AUTO_CHECK_UPDATE"), True)
         bind_host = "0.0.0.0" if lan_enabled else "127.0.0.1"
         actual_port = find_available_port(configured_port, host=bind_host)
 
+        raw_launch_args = list(sys.argv[1:] if argv is None else argv)
         controller = EmbeddedServerController(
             base_dir,
             env_map,
@@ -1231,6 +1339,8 @@ def main(argv: list[str] | None = None) -> int:
             lan_enabled=lan_enabled,
             start_silent=start_silent,
             minimize_to_tray=minimize_to_tray,
+            auto_check_update=auto_check_update,
+            launch_args=raw_launch_args,
         )
         controller.start()
 

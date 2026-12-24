@@ -2,7 +2,8 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    SERVER_DATA_DIR=/app/data
+    SERVER_DATA_DIR=/app/data \
+    CLOUDCHECK_DEPLOY_MODE=docker
 
 WORKDIR /app
 

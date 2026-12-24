@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 import inspect
+import json
 import random
 import secrets as std_secrets
 from typing import Any, Awaitable, Callable
@@ -48,6 +49,7 @@ class StaggeredScheduler:
         executor: TaskExecutor,
         admin_alert: AdminAlertService,
         *,
+        ota_svc: Any | None = None,
         clock: Callable[[], datetime | float | int] | None = None,
         sleep_fn: Callable[[float], Awaitable[None] | None] | None = None,
         rng: random.Random | None = None,
@@ -56,6 +58,7 @@ class StaggeredScheduler:
         self.db = db
         self.executor = executor
         self.admin_alert = admin_alert
+        self.ota_svc = ota_svc
         self.clock = clock
         self._sleep_fn = sleep_fn
         self._rng = rng if rng is not None else std_secrets.SystemRandom()
@@ -145,6 +148,13 @@ class StaggeredScheduler:
                 raise
             except Exception as exc:
                 logger.warning("后台调度轮询单次执行异常（将在下周期重试）: {}", redact_text(str(exc)))
+            if self.ota_svc is not None:
+                try:
+                    await asyncio.to_thread(self.ota_svc.maybe_run_scheduled_check)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("后台 OTA 检查异常（已忽略）: {}", redact_text(str(exc)))
             if self._stop_event is not None and self._stop_event.is_set():
                 break
             await self._wait_next_poll(interval_sec)
@@ -212,6 +222,72 @@ class StaggeredScheduler:
 
         return due_items
 
+    def _find_due_coupon_accounts(self, *, now_ts: int) -> list[str]:
+        """查询到达售后服务券定期巡检时间的活跃账号 ID 列表。"""
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, aftersale_coupon_interval_hours, last_coupon_check_at,
+                       aftersale_coupon_state_json, subscription_expires_at
+                FROM accounts
+                WHERE status = 'active'
+                  AND auto_claim_aftersale_coupon = 1
+                ORDER BY created_at ASC
+                """
+            ).fetchall()
+
+        due_ids: list[str] = []
+        enforce_sub = self.config.run_mode == "public"
+        for row in rows:
+            if enforce_sub:
+                raw_sub_exp = row["subscription_expires_at"]
+                if raw_sub_exp:
+                    try:
+                        exp_dt = datetime.fromisoformat(str(raw_sub_exp).strip())
+                        if exp_dt.tzinfo is None:
+                            exp_dt = exp_dt.replace(tzinfo=SHANGHAI_TZ)
+                        if exp_dt.timestamp() <= float(now_ts):
+                            continue
+                    except ValueError:
+                        pass
+
+            raw_state = row["aftersale_coupon_state_json"]
+            retry_after_ts: int | None = None
+            if raw_state:
+                try:
+                    parsed = json.loads(str(raw_state))
+                    if isinstance(parsed, dict) and parsed.get("retry_after_ts") is not None:
+                        retry_after_ts = int(parsed["retry_after_ts"])
+                except (TypeError, ValueError):
+                    retry_after_ts = None
+
+            if retry_after_ts is not None and retry_after_ts > 0:
+                if now_ts >= retry_after_ts:
+                    due_ids.append(str(row["id"]))
+                continue
+
+            raw_last = str(row["last_coupon_check_at"] or "").strip()
+            if not raw_last:
+                due_ids.append(str(row["id"]))
+                continue
+            try:
+                last_dt = datetime.fromisoformat(raw_last)
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=SHANGHAI_TZ)
+            except ValueError:
+                due_ids.append(str(row["id"]))
+                continue
+
+            raw_interval = row["aftersale_coupon_interval_hours"]
+            try:
+                interval_hours = max(6, int(raw_interval)) if raw_interval is not None else 24
+            except (TypeError, ValueError):
+                interval_hours = 24
+            if (float(now_ts) - last_dt.timestamp()) >= float(interval_hours * 3600):
+                due_ids.append(str(row["id"]))
+
+        return due_ids
+
     async def _trip_circuit_breaker(
         self,
         *,
@@ -276,6 +352,8 @@ class StaggeredScheduler:
                     "biz_date": today_cst,
                     "due_count": 0,
                     "executed": 0,
+                    "coupon_due_count": 0,
+                    "coupon_executed": 0,
                     "error_count": 0,
                     "circuit_breaker_tripped": False,
                     "circuit_breaker_reason": "",
@@ -288,12 +366,15 @@ class StaggeredScheduler:
                 now_ts=now_ts,
                 now_minute_cst=now_minute_cst,
             )
-            if not due_items:
+            due_coupon_ids = self._find_due_coupon_accounts(now_ts=now_ts)
+            if not due_items and not due_coupon_ids:
                 return {
                     "paused": False,
                     "biz_date": today_cst,
                     "due_count": 0,
                     "executed": 0,
+                    "coupon_due_count": 0,
+                    "coupon_executed": 0,
                     "error_count": 0,
                     "circuit_breaker_tripped": False,
                     "circuit_breaker_reason": "",
@@ -310,6 +391,7 @@ class StaggeredScheduler:
             tripped = False
             trip_reason = ""
             rolled_back_accounts: list[str] = []
+            coupon_executed = 0
 
             for idx, (account_id, trigger_source) in enumerate(due_items):
                 if self._is_paused() or (
@@ -398,11 +480,103 @@ class StaggeredScheduler:
                         )
                         break
 
+            # 售后服务券定期只读巡检 + 免费券自动领取（与每日签到共享熔断保护）
+            if not tripped and due_coupon_ids:
+                for c_idx, account_id in enumerate(due_coupon_ids):
+                    if self._is_paused() or (
+                        self._stop_event is not None and self._stop_event.is_set()
+                    ):
+                        break
+                    if is_public and (outcomes or c_idx > 0):
+                        await self._sleep(self._rng.uniform(*_PUBLIC_ACCOUNT_GAP_RANGE))
+                        if self._is_paused() or (
+                            self._stop_event is not None and self._stop_event.is_set()
+                        ):
+                            break
+                    try:
+                        c_res = await self.executor.run_aftersale_coupons(
+                            account_id,
+                            dry_run=False,
+                            trigger_source="coupon_scheduled",
+                        )
+                    except Exception as exc:
+                        safe_err = redact_text(str(exc) or exc.__class__.__name__)
+                        logger.warning(
+                            "调度巡检账号 {} 售后服务券异常（已隔离）: {}",
+                            account_id,
+                            safe_err,
+                        )
+                        error_count += 1
+                        continue
+
+                    c_kind = str((c_res or {}).get("outcome_kind") or "")
+                    c_summary = str((c_res or {}).get("summary") or "")
+                    if c_kind == "skipped":
+                        continue
+                    coupon_executed += 1
+
+                    if c_kind == "gateway_error":
+                        if account_id not in self._consecutive_gateway_accounts:
+                            self._consecutive_gateway_accounts.append(account_id)
+                        if len(self._consecutive_gateway_accounts) >= _GATEWAY_CIRCUIT_THRESHOLD:
+                            tripped = True
+                            trip_reason = (
+                                f"全局熔断：连续 {_GATEWAY_CIRCUIT_THRESHOLD} 个不同账号遭遇上游网关/网络异常，"
+                                "已自动暂停后台调度等待管理员排查"
+                            )
+                            await self._trip_circuit_breaker(
+                                pause_reason=trip_reason,
+                                alert_title="轻云签 · 全局熔断告警（网关异常）",
+                                alert_body=(
+                                    f"### 调度器已自动暂停\n"
+                                    f"- 触发原因：{trip_reason}\n"
+                                    f"- 业务日期：{today_cst}\n"
+                                    f"- 最近异常摘要：{c_summary}\n"
+                                    f"- 账号处理：涉及账号均保持 `active`，未被误标失效。"
+                                ),
+                            )
+                            break
+                        continue
+
+                    self._consecutive_gateway_accounts.clear()
+
+                    if c_kind == "auth_invalid":
+                        cur_ts = float(now_shanghai(self.clock).timestamp())
+                        cutoff = cur_ts - _MASS_AUTH_WINDOW_SEC
+                        self._mass_auth_invalid_window = [
+                            (ts, aid) for ts, aid in self._mass_auth_invalid_window if ts >= cutoff
+                        ]
+                        self._mass_auth_invalid_window.append((cur_ts, account_id))
+                        distinct_ids = list(
+                            dict.fromkeys(aid for _, aid in self._mass_auth_invalid_window)
+                        )
+                        if len(distinct_ids) >= _MASS_AUTH_CIRCUIT_THRESHOLD:
+                            tripped = True
+                            trip_reason = (
+                                f"全局熔断：10 分钟内累计 {len(distinct_ids)} 个不同账号返回登录态失效，"
+                                "疑似应用签名密钥更新或网关风控，已暂停调度并回滚误标账号"
+                            )
+                            rolled_back_accounts = await self._trip_circuit_breaker(
+                                pause_reason=trip_reason,
+                                alert_title="轻云签 · 全局熔断告警（群体鉴权失效）",
+                                alert_body=(
+                                    f"### 调度器已自动暂停并回滚\n"
+                                    f"- 触发原因：{trip_reason}\n"
+                                    f"- 业务日期：{today_cst}\n"
+                                    f"- 已安全回滚账号数：{len(distinct_ids)}\n"
+                                    f"- 建议操作：登录 `/admin` 检查应用签名密钥（必要时一键 CDN 刷新）后恢复调度。"
+                                ),
+                                rollback_account_ids=distinct_ids,
+                            )
+                            break
+
             return {
                 "paused": False,
                 "biz_date": today_cst,
                 "due_count": len(due_items),
                 "executed": len(outcomes),
+                "coupon_due_count": len(due_coupon_ids),
+                "coupon_executed": coupon_executed,
                 "error_count": error_count,
                 "circuit_breaker_tripped": tripped,
                 "circuit_breaker_reason": trip_reason,

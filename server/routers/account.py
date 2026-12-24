@@ -61,6 +61,18 @@ def _build_cooldowns(app_state: Any, account_id: str, *, now_ts: float | None = 
             window_sec=cooldown_sec,
             now_ts=ts,
         ),
+        "coupon_check_retry_after": app_state.limiter.get_retry_after(
+            f"manual_cd:coupon_check:{account_id}",
+            limit=1,
+            window_sec=cooldown_sec,
+            now_ts=ts,
+        ),
+        "coupon_claim_retry_after": app_state.limiter.get_retry_after(
+            f"manual_cd:coupon_claim:{account_id}",
+            limit=1,
+            window_sec=cooldown_sec,
+            now_ts=ts,
+        ),
         "manual_cooldown_sec": cooldown_sec,
         "manual_daily_used": daily_used,
         "manual_daily_limit": daily_limit,
@@ -426,6 +438,94 @@ async def run_now(
             "server_now_ts": cds["server_now_ts"],
         },
     }
+
+
+@router.post("/coupons/aftersale/check")
+async def check_aftersale_coupons(
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """只读巡检领券中心「售后服务」分类在架卡券（零领取写操作、零日志、零推送）。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    _enforce_manual_cooldown(
+        st,
+        action="coupon_check",
+        account_id=account_id,
+        message="售后券查询冷却中",
+    )
+    res = await st.executor.run_aftersale_coupons(
+        account_id,
+        dry_run=True,
+        trigger_source="coupon_manual",
+    )
+    cds = _build_cooldowns(st, account_id)
+    res["cooldown"] = {
+        "action": "coupon_check",
+        "cooldown_sec": cds["manual_cooldown_sec"],
+        "retry_after_sec": cds["coupon_check_retry_after"],
+        "server_now_ts": cds["server_now_ts"],
+    }
+    return res
+
+
+@router.post("/coupons/aftersale/claim")
+async def claim_aftersale_coupons(
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """立即扫描并自动领取「售后服务」分类下免费未领新券（严禁消耗积分）。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    acct_status = str(account.get("status") or "")
+    if acct_status == "lynkco_logged_out":
+        raise ServiceError(
+            409,
+            "lynkco_logged_out",
+            "当前已手动登出领克 App，请先点击「登录领克 App」后再领取售后服务券",
+        )
+    if acct_status in ("auth_invalid", "disabled_by_admin"):
+        raise ServiceError(
+            409,
+            "account_not_active",
+            f"账号当前状态为 {acct_status}，无法执行售后服务券领取",
+        )
+
+    now_ts = _enforce_manual_cooldown(
+        st,
+        action="coupon_claim",
+        account_id=account_id,
+        message="售后券领取冷却中",
+    )
+    today_cst = today_shanghai_str(st.clock)
+    daily_limit = int(st.config.manual_daily_limit)
+    allowed_daily, retry_after = st.limiter.check_and_hit(
+        f"manual_daily:coupon_claim:{today_cst}:{account_id}",
+        limit=daily_limit,
+        window_sec=86400,
+        now_ts=now_ts,
+    )
+    if not allowed_daily:
+        raise ServiceError(
+            429,
+            "manual_daily_limit_exceeded",
+            f"今日手动领取售后券次数已达上限（{daily_limit} 次/天），请明日再试",
+            detail={"retry_after": retry_after, "server_now_ts": int(now_ts)},
+        )
+
+    res = await st.executor.run_aftersale_coupons(
+        account_id,
+        dry_run=False,
+        trigger_source="coupon_manual",
+    )
+    cds = _build_cooldowns(st, account_id)
+    res["cooldown"] = {
+        "action": "coupon_claim",
+        "cooldown_sec": cds["manual_cooldown_sec"],
+        "retry_after_sec": cds["coupon_claim_retry_after"],
+        "server_now_ts": cds["server_now_ts"],
+    }
+    return res
 
 
 @router.post("/redeem-code")

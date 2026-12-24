@@ -298,6 +298,15 @@ def validate_custom_hhmm(hhmm: str) -> tuple[int, int]:
     return hour, minute
 
 
+def validate_aftersale_coupon_interval_hours(value: int) -> int:
+    """校验售后服务券定期巡检间隔小时数（仅允许 6 / 12 / 24 / 72 / 168）。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("aftersale_coupon_interval_hours 必须为整数")
+    if value not in (6, 12, 24, 72, 168):
+        raise ValueError("aftersale_coupon_interval_hours 仅支持 6 / 12 / 24 / 72 / 168 小时")
+    return value
+
+
 def _strip_required_str(value: str, *, field_name: str, max_length: int) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{field_name} 必须为字符串")
@@ -559,6 +568,8 @@ class LegalAcceptRequest(BaseModel):
 class AccountSettingsUpdateRequest(BaseModel):
     do_share: bool | None = None
     energy_delay_sec: int | None = Field(default=None, ge=0, le=300)
+    auto_claim_aftersale_coupon: bool | None = None
+    aftersale_coupon_interval_hours: int | None = None
     schedule_window: str | None = None
     custom_hhmm: str | None = None
     paused: bool | None = None
@@ -574,6 +585,11 @@ class AccountSettingsUpdateRequest(BaseModel):
     clear_feishu: bool = False
     clear_dingtalk: bool = False
     clear_wecom: bool = False
+
+    @field_validator("aftersale_coupon_interval_hours")
+    @classmethod
+    def _v_coupon_interval(cls, v: int | None) -> int | None:
+        return validate_aftersale_coupon_interval_hours(v) if v is not None else None
 
     @field_validator("schedule_window")
     @classmethod
@@ -857,3 +873,27 @@ class AdminSecretsManualRequest(BaseModel):
         if len(cleaned) > 512:
             raise ValueError("应用密钥字段长度过长")
         return cleaned
+
+
+class AdminOtaCheckRequest(BaseModel):
+    channel: Literal["auto", "windows_desktop", "server"] = "auto"
+
+
+class AdminOtaApplyRequest(BaseModel):
+    auto_restart: bool = True
+    download_only: bool = False
+    expected_version: str = ""
+
+    @field_validator("expected_version")
+    @classmethod
+    def _v_expected_version(cls, v: str) -> str:
+        _ensure_no_control_chars(v, field_name="expected_version")
+        cleaned = v.strip()
+        if len(cleaned) > 64:
+            raise ValueError("expected_version 长度过长")
+        return cleaned
+
+
+class AdminOtaSettingsRequest(BaseModel):
+    auto_check_enabled: bool | None = None
+    notify_admin_on_update: bool | None = None

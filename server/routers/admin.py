@@ -24,9 +24,13 @@ from server.models import (
     AdminInviteInspectRequest,
     AdminInvitePatchRequest,
     AdminLoginRequest,
+    AdminOtaApplyRequest,
+    AdminOtaCheckRequest,
+    AdminOtaSettingsRequest,
     AdminSecretsManualRequest,
     AdminSettingsUpdateRequest,
 )
+from server.version import APP_VERSION
 from server.routers import (
     clear_admin_session_cookie,
     get_http_session,
@@ -227,7 +231,12 @@ def admin_overview(
         )
 
     pub_info = st.invite_crypto.get_public_key_info()
+    ota_svc = getattr(st, "ota_svc", None)
+    ota_summary = ota_svc.get_status_summary() if ota_svc is not None else None
+    runtime_mode = ota_svc.runtime_mode if ota_svc is not None else "source"
     return {
+        "version": APP_VERSION,
+        "runtime_mode": runtime_mode,
         "today_cst": today_cst,
         "quota": {
             "accounts_count": total_accounts,
@@ -254,6 +263,7 @@ def admin_overview(
         "secrets": st.secrets_svc.get_status(),
         "invite_crypto": pub_info,
         "admin_alert": st.admin_alert.get_status(),
+        "ota": ota_summary,
         "settings": {
             "run_mode": st.config.run_mode,
             "max_accounts": max_accounts,
@@ -725,3 +735,82 @@ def update_admin_settings(
             "allow_custom_time": st.config.run_mode == "self_hosted",
         },
     }
+
+
+@router.get("/ota/status")
+def get_ota_status(
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """查询当前运行形态、版本、最近一次多镜像更新检查与进行中升级任务进度。"""
+    ota_svc = request.app.state.ota_svc
+    return ota_svc.get_status()
+
+
+@router.post("/ota/check")
+async def check_ota_update(
+    request: Request,
+    req: AdminOtaCheckRequest | None = None,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """立即按 7 路国内直连优先镜像检查最新可用版本。"""
+    ota_svc = request.app.state.ota_svc
+    channel = req.channel if req is not None else "auto"
+    http_sess = get_http_session(request)
+    try:
+        return await asyncio.to_thread(
+            ota_svc.check_for_update,
+            channel=channel,
+            trigger="manual",
+            session=http_sess,
+        )
+    except ValueError as exc:
+        raise ServiceError(400, "invalid_ota_channel", redact_text(str(exc))) from None
+    except Exception as exc:
+        raise ServiceError(502, "ota_check_failed", redact_text(str(exc))) from None
+
+
+@router.post("/ota/apply")
+def apply_ota_update(
+    req: AdminOtaApplyRequest,
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """启动后台下载校验与原地升级（或只读环境预下载校验）。"""
+    ota_svc = request.app.state.ota_svc
+    try:
+        return ota_svc.start_apply_async(
+            auto_restart=bool(req.auto_restart),
+            download_only=bool(req.download_only),
+            expected_version=req.expected_version,
+        )
+    except PermissionError as exc:
+        raise ServiceError(403, "ota_apply_forbidden", redact_text(str(exc))) from None
+    except RuntimeError as exc:
+        raise ServiceError(409, "ota_busy", redact_text(str(exc))) from None
+    except ValueError as exc:
+        raise ServiceError(400, "ota_apply_invalid", redact_text(str(exc))) from None
+
+
+@router.post("/ota/cancel")
+def cancel_ota_update(
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """取消正在进行的 OTA 下载任务并清理 `.part` 临时文件。"""
+    return request.app.state.ota_svc.cancel_active_task()
+
+
+@router.put("/ota/settings")
+def update_ota_settings(
+    req: AdminOtaSettingsRequest,
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """保存 24 小时自动检查与管理员新版本告警开关。"""
+    ota_svc = request.app.state.ota_svc
+    updated = ota_svc.update_settings(
+        auto_check_enabled=req.auto_check_enabled,
+        notify_admin_on_update=req.notify_admin_on_update,
+    )
+    return {"ok": True, "settings": updated, "ota": ota_svc.get_status_summary()}

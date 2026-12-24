@@ -18,6 +18,7 @@ PORT="${PORT:-8100}"
 PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.org/simple}"
 INIT_SECRETS="${INIT_SECRETS:-1}"
 SKIP_APT="${SKIP_APT:-0}"
+ENABLE_WEB_OTA="${ENABLE_WEB_OTA:-0}"
 
 if [[ ! -d "${SOURCE_DIR}/server" || ! -d "${SOURCE_DIR}/src/lynkco" || ! -f "${SOURCE_DIR}/requirements-server.txt" ]]; then
     echo "错误：SOURCE_DIR=${SOURCE_DIR} 缺少 server/、src/lynkco/ 或 requirements-server.txt" >&2
@@ -42,11 +43,15 @@ if [[ "${SKIP_APT}" != "1" ]] && command -v apt-get >/dev/null 2>&1; then
 fi
 
 echo "[2/6] 同步项目源码到 ${INSTALL_DIR}..."
-run_priv mkdir -p "${INSTALL_DIR}/src" "${INSTALL_DIR}/server" "${INSTALL_DIR}/data/logs"
+run_priv mkdir -p "${INSTALL_DIR}/src" "${INSTALL_DIR}/server" "${INSTALL_DIR}/scripts/server" "${INSTALL_DIR}/data/logs"
 run_priv chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "${INSTALL_DIR}"
 
 cp -f "${SOURCE_DIR}/src/__init__.py" "${INSTALL_DIR}/src/__init__.py"
 cp -f "${SOURCE_DIR}/requirements-server.txt" "${INSTALL_DIR}/requirements-server.txt"
+if [[ -f "${SOURCE_DIR}/scripts/server/ota_upgrade.py" ]]; then
+    cp -f "${SOURCE_DIR}/scripts/server/ota_upgrade.py" "${INSTALL_DIR}/scripts/server/ota_upgrade.py"
+    chmod 755 "${INSTALL_DIR}/scripts/server/ota_upgrade.py"
+fi
 rsync -a --delete --exclude='__pycache__/' --exclude='*.pyc' --exclude='*.pyo' \
     "${SOURCE_DIR}/src/lynkco/" "${INSTALL_DIR}/src/lynkco/"
 rsync -a --delete --exclude='__pycache__/' --exclude='*.pyc' --exclude='*.pyo' --exclude='tests/' \
@@ -91,6 +96,11 @@ set -euo pipefail
 SRC="\${1:-${SOURCE_DIR}}"
 cp -f "\${SRC}/src/__init__.py" "${INSTALL_DIR}/src/__init__.py"
 cp -f "\${SRC}/requirements-server.txt" "${INSTALL_DIR}/requirements-server.txt"
+if [[ -f "\${SRC}/scripts/server/ota_upgrade.py" ]]; then
+    mkdir -p "${INSTALL_DIR}/scripts/server"
+    cp -f "\${SRC}/scripts/server/ota_upgrade.py" "${INSTALL_DIR}/scripts/server/ota_upgrade.py"
+    chmod 755 "${INSTALL_DIR}/scripts/server/ota_upgrade.py"
+fi
 rsync -a --delete --exclude='__pycache__/' --exclude='*.pyc' --exclude='*.pyo' "\${SRC}/src/lynkco/" "${INSTALL_DIR}/src/lynkco/"
 rsync -a --delete --exclude='__pycache__/' --exclude='*.pyc' --exclude='*.pyo' --exclude='tests/' "\${SRC}/server/" "${INSTALL_DIR}/server/"
 echo "源码同步完成：\${SRC} -> ${INSTALL_DIR}"
@@ -125,6 +135,10 @@ echo "[6/6] 配置 systemd 服务..."
 PID1_COMM="$(ps -p 1 -o comm= 2>/dev/null || true)"
 if [[ "${PID1_COMM}" == "systemd" ]]; then
     UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+    RW_PATHS="${INSTALL_DIR}/data"
+    if [[ "${ENABLE_WEB_OTA}" == "1" ]]; then
+        RW_PATHS="${INSTALL_DIR}"
+    fi
     TMP_UNIT="$(mktemp)"
     cat > "${TMP_UNIT}" <<EOF
 [Unit]
@@ -138,13 +152,14 @@ User=${SERVICE_USER}
 Group=${SERVICE_GROUP}
 WorkingDirectory=${INSTALL_DIR}
 EnvironmentFile=${ENV_FILE}
+Environment=CLOUDCHECK_DEPLOY_MODE=linux_systemd
 ExecStart=${INSTALL_DIR}/.venv/bin/uvicorn server.main:app --host 0.0.0.0 --port ${PORT} --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16 --no-server-header
 Restart=always
 RestartSec=3
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=${INSTALL_DIR}/data
+ReadWritePaths=${RW_PATHS}
 
 [Install]
 WantedBy=multi-user.target
@@ -162,4 +177,6 @@ else
     echo "  cd ${INSTALL_DIR} && set -a && source .env.server && set +a && .venv/bin/uvicorn server.main:app --host 0.0.0.0 --port ${PORT} --workers 1 --no-server-header"
 fi
 
-echo "完成：http://127.0.0.1:${PORT}/ （管理后台：/admin）"
+echo "完成：http://127.0.0.1:${PORT}/ （管理后台：/admin，OTA 升级：/admin#ota）"
+echo "宿主机 CLI OTA 升级命令："
+echo "  sudo ${INSTALL_DIR}/.venv/bin/python ${INSTALL_DIR}/scripts/server/ota_upgrade.py --apply --restart-service ${SERVICE_NAME}"

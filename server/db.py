@@ -65,6 +65,12 @@ CREATE TABLE IF NOT EXISTS accounts (
     notify_config_enc TEXT NOT NULL DEFAULT '',
     do_share INTEGER NOT NULL DEFAULT 1,
     energy_delay_sec INTEGER NOT NULL DEFAULT 5,
+    auto_claim_aftersale_coupon INTEGER NOT NULL DEFAULT 0,
+    aftersale_coupon_interval_hours INTEGER NOT NULL DEFAULT 24,
+    last_coupon_check_at TEXT,
+    last_coupon_check_status TEXT,
+    last_coupon_check_summary TEXT NOT NULL DEFAULT '',
+    aftersale_coupon_state_json TEXT NOT NULL DEFAULT '',
     schedule_window TEXT NOT NULL DEFAULT 'early_morning',
     assigned_minute_of_day INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'active',
@@ -120,6 +126,12 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("invite_codes", "is_encrypted", "INTEGER NOT NULL DEFAULT 0"),
     ("accounts", "plan_type", "TEXT NOT NULL DEFAULT 'legacy'"),
     ("accounts", "subscription_expires_at", "TEXT"),
+    ("accounts", "auto_claim_aftersale_coupon", "INTEGER NOT NULL DEFAULT 0"),
+    ("accounts", "aftersale_coupon_interval_hours", "INTEGER NOT NULL DEFAULT 24"),
+    ("accounts", "last_coupon_check_at", "TEXT"),
+    ("accounts", "last_coupon_check_status", "TEXT"),
+    ("accounts", "last_coupon_check_summary", "TEXT NOT NULL DEFAULT ''"),
+    ("accounts", "aftersale_coupon_state_json", "TEXT NOT NULL DEFAULT ''"),
     ("run_logs", "detail_json", "TEXT NOT NULL DEFAULT ''"),
 )
 
@@ -294,6 +306,7 @@ class Database:
                     refresh_token_enc = '',
                     device_id_enc = '',
                     notify_config_enc = '',
+                    aftersale_coupon_state_json = '',
                     password_hash = ''
                 WHERE id = ?
                 """,

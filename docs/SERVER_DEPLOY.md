@@ -171,7 +171,7 @@ sudo systemctl status cloudcheck.service --no-pager
 
 ## 四、方案三：Windows 独立窗口桌面版（`.exe` · Edge WebView2 + 托盘常驻）
 
-无需安装 Docker、Python 或 WSL2，下载 [GitHub Releases](https://github.com/zimiaonei/lynkco-shizuku-auto/releases) 中的 `CloudCheck-win-v1.1.0-win64.exe` 直接双击即可运行：
+无需安装 Docker、Python 或 WSL2，下载 [GitHub Releases](https://github.com/zimiaonei/lynkco-shizuku-auto/releases) 中的 `CloudCheck-win-v1.1.2-win64.exe` 直接双击即可运行：
 
 - **独立桌面窗口**：基于 Windows 原生 Edge WebView2（`pywebview`），`1180×780` 独立应用窗口并持久化登录 Cookie 到便携目录 `data/webview_data`；若本机缺少 WebView2 Runtime 或传入 `--browser`，自动优雅降级为默认浏览器模式。
 - **便携数据目录**：优先级为 `--data-dir` > `.exe` 同级目录（若可写） > `%LOCALAPPDATA%\CloudCheck`。
@@ -184,9 +184,9 @@ sudo systemctl status cloudcheck.service --no-pager
 - **支持 CLI 参数**：`--silent`（兼容别名 `--minimized`）、`--browser`、`--no-browser`、`--headless`、`--lan`、`--port <N>`、`--data-dir <PATH>`、`--check-runtime`、`--version`。
 - **源码自行打包与烟测**：
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.0 -TagName win-v1.1.0
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.2 -TagName win-v1.1.2
 # 国内网络加速安装依赖：
-powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.0 -TagName win-v1.1.0 -PipIndexUrl https://mirrors.aliyun.com/pypi/simple/
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.2 -TagName win-v1.1.2 -PipIndexUrl https://mirrors.aliyun.com/pypi/simple/
 ```
 
 ---
@@ -247,10 +247,28 @@ rm -f data/lynkco_server.db-wal data/lynkco_server.db-shm
 chown -R 10001:10001 data
 docker compose up -d
 
-# 升级
+# 升级（方式 A：推荐宿主机一键安全升级脚本，自动先热备 SQLite）
+bash scripts/server/docker_ota_upgrade.sh
+
+# 升级（方式 B：手动拉取并重建）
 git pull --ff-only
 docker compose up -d --build
 ```
+
+### 在线 OTA 升级说明（全形态支持）
+
+管理后台 **`/admin#ota`**（及「应用密钥与系统设置」页）已内置 **7 路作者可控多镜像在线 OTA**（腾讯 CNB → GitCode → jsDelivr 4 节点 → GitHub Raw，零第三方 ghproxy），每 24 小时静默检查一次并支持推送新版本通知至管理员告警通道：
+
+- **Windows 独立窗口版（`.exe`）**：右键托盘点击「检查在线更新」或在 `/admin#ota` 点击「一键下载并重启升级」。流式校验 PE 魔数与 SHA-256 后，自动生成无黑框 PowerShell Updater Helper，备份旧版至 `data/ota_backups/` 并原地替换重启（保留快捷方式与开机自启配置）。
+- **Linux `systemd` 部署**：
+  - 默认只读加固（`ReadWritePaths=.../data`）：可在 `/admin#ota` 一键预下载校验升级包至 `data/ota_cache/`，然后在宿主机执行：
+    ```bash
+    sudo /opt/cloudcheck/.venv/bin/python /opt/cloudcheck/scripts/server/ota_upgrade.py --apply --restart-service cloudcheck
+    ```
+    脚本自动执行 SQLite 在线热备份、TarSlip 白名单解压、`compileall` 语法预检、按需 pip 依赖同步、备份旧代码原子切换及健康探活（探活失败自动回滚旧版）。手动回滚命令：附加 `--rollback --restart-service cloudcheck`。
+  - 如需允许 Web 端直接一键重启升级，部署时可设置 `ENABLE_WEB_OTA=1 sudo -E bash scripts/vm/setup_linux_vm.sh`。
+- **Docker 只读容器（`read_only: true`）**：容器内禁止自改代码以维持安全加固，发现新版后通过管理员告警推送提醒，并在 `/admin#ota` 提供宿主机一键升级命令 `bash scripts/server/docker_ota_upgrade.sh`。
+- **自动化发布轨道**：推送 `win-v*` Tag 触发 `.github/workflows/release-windows.yml` 更新 `deploy/windows/update-manifest.json`；推送 `server-v*` Tag 触发 `.github/workflows/release-server.yml` 打包 `cloudcheck-server-<tag>.tar.gz` 并更新 `server/update-manifest.json`。
 
 ---
 

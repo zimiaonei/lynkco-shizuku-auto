@@ -9,6 +9,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from server.legal import get_legal_document
+from server.version import APP_VERSION
 
 router = APIRouter(prefix="/api", tags=["public"])
 
@@ -59,11 +60,15 @@ def get_health(request: Request) -> JSONResponse:
         )
 
     secrets_ready = bool(st.secrets_svc.get_status().get("configured"))
+    ota_svc = getattr(st, "ota_svc", None)
+    runtime_mode = ota_svc.runtime_mode if ota_svc is not None else "source"
     return JSONResponse(
         status_code=200,
         content={
             "ok": True,
             "db_ok": True,
+            "version": APP_VERSION,
+            "runtime_mode": runtime_mode,
             "run_mode": st.config.run_mode,
             "scheduler_running": st.scheduler.is_running(),
             "scheduler_paused": scheduler_paused,

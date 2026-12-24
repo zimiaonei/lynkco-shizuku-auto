@@ -35,11 +35,17 @@ from server.services.errors import (
 )
 from src.lynkco import login as lynkco_login
 from src.lynkco.common import mask_sensitive, redact_text, register_secret_value
+from src.lynkco.coupon import (
+    DEFAULT_CLAIM_INTERVAL_SEC,
+    LynkCoAftersaleCouponClient,
+    scan_and_claim_aftersale_coupons,
+)
 from src.lynkco.daily_tasks import run_daily_tasks, run_status_only
 from src.lynkco.notify import (
     _extract_growth,
     _extract_point,
     _extract_tasks,
+    build_aftersale_coupon_markdown_report,
     build_markdown_report,
     format_task_progress,
     send_notifications_for_account,
@@ -48,6 +54,8 @@ from src.lynkco.sign import LynkCoSignClient
 
 _RUN_LOGS_RETENTION = 30
 _RETRY_DELAY_SEC = 1800
+_COUPON_SEEN_LIMIT = 200
+_COUPON_LAST_CLAIMED_LIMIT = 10
 _NOTIFY_SECRET_KEYS = ("barkKey", "feishuWebhook", "dingtalkWebhook", "wecomWebhook")
 
 _GATEWAY_KEYWORDS = (
@@ -101,6 +109,8 @@ _AUTH_INVALID_CODES = frozenset(
         "10001",
         "10002",
         "40001",
+        "user-not-login",
+        "user-login-invalid-expired",
         "token_invalid",
         "token_expired",
         "unauthorized",
@@ -299,10 +309,74 @@ def _serialize_detail_json(detail: Mapping[str, Any] | None, extra_secrets: tupl
             "token_status": redacted.get("token_status"),
             "sign_detail": redacted.get("sign_detail"),
             "share_detail": redacted.get("share_detail"),
+            "counts": redacted.get("counts"),
+            "claimed": (redacted.get("claimed") or [])[:10],
             "steps": (redacted.get("steps") or [])[:12],
         }
         text = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))[:15000]
     return text
+
+
+def _load_coupon_state(raw: Any) -> dict[str, Any]:
+    default_state: dict[str, Any] = {
+        "seen_ids": {},
+        "total_claimed_count": 0,
+        "last_claimed_items": [],
+        "retry_after_ts": None,
+    }
+    if not raw:
+        return default_state
+    try:
+        parsed = json.loads(str(raw))
+    except (ValueError, TypeError):
+        return default_state
+    if not isinstance(parsed, dict):
+        return default_state
+    seen = parsed.get("seen_ids")
+    if isinstance(seen, dict):
+        default_state["seen_ids"] = {
+            str(k): (dict(v) if isinstance(v, Mapping) else {"status": str(v), "ts": 0})
+            for k, v in seen.items()
+            if str(k).strip()
+        }
+    total = _safe_int(parsed.get("total_claimed_count"))
+    default_state["total_claimed_count"] = max(0, total or 0)
+    items = parsed.get("last_claimed_items")
+    if isinstance(items, list):
+        default_state["last_claimed_items"] = [
+            dict(it) for it in items if isinstance(it, Mapping)
+        ][:_COUPON_LAST_CLAIMED_LIMIT]
+    retry_after = _safe_int(parsed.get("retry_after_ts"))
+    default_state["retry_after_ts"] = retry_after if retry_after and retry_after > 0 else None
+    return default_state
+
+
+def _dump_coupon_state(state_obj: Mapping[str, Any]) -> str:
+    raw_seen = state_obj.get("seen_ids")
+    seen_items: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(raw_seen, Mapping):
+        for k, v in raw_seen.items():
+            key = str(k).strip()
+            if not key:
+                continue
+            entry = dict(v) if isinstance(v, Mapping) else {"status": str(v), "ts": 0}
+            seen_items.append((key, entry))
+    seen_items.sort(key=lambda kv: _safe_int(kv[1].get("ts")) or 0, reverse=True)
+    pruned_seen = dict(seen_items[:_COUPON_SEEN_LIMIT])
+
+    raw_last = state_obj.get("last_claimed_items")
+    last_claimed = (
+        [dict(it) for it in raw_last if isinstance(it, Mapping)][:_COUPON_LAST_CLAIMED_LIMIT]
+        if isinstance(raw_last, list)
+        else []
+    )
+    normalized = {
+        "seen_ids": pruned_seen,
+        "total_claimed_count": max(0, _safe_int(state_obj.get("total_claimed_count")) or 0),
+        "last_claimed_items": last_claimed,
+        "retry_after_ts": _safe_int(state_obj.get("retry_after_ts")),
+    }
+    return json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
 
 
 def _redact_obj(value: Any, extra_secrets: tuple[str, ...]) -> Any:
@@ -2227,3 +2301,663 @@ class TaskExecutor:
                 tasks_after=tasks_after,
                 already_signed_flag=already_signed,
             )
+
+    async def run_aftersale_coupons(
+        self,
+        account_id: str,
+        *,
+        dry_run: bool = False,
+        trigger_source: str = "coupon_scheduled",
+        force_retry_ineligible: bool = False,
+        claim_interval_sec: float | None = None,
+    ) -> dict[str, Any]:
+        """
+        领券中心「售后服务」免费券只读巡检与自动领取：
+        - 同一账号受 `asyncio.Lock` 保护，复用防回退静默续期与 1 次缓存失效强刷重试；
+        - `dry_run=True` 时纯只读检查（零写 DB / 零 `run_logs` / 零推送）；
+        - `dry_run=False` 时先扫描后仅对免费可领新券提交领取，并仅在领到新券（或定时触发风控）时推送通知。
+        """
+        is_manual = trigger_source == "coupon_manual"
+        interval_val = DEFAULT_CLAIM_INTERVAL_SEC if claim_interval_sec is None else float(claim_interval_sec)
+
+        async with self._get_account_lock(account_id):
+            now_dt = self._now_dt()
+            now_ts = int(now_dt.timestamp())
+            now_iso = now_dt.isoformat()
+            biz_date = today_shanghai_str(self.clock)
+            started_mono = time.monotonic()
+
+            def _skipped_coupon(reason: str) -> dict[str, Any]:
+                return {
+                    "mode": "coupon_check" if dry_run else "coupon_claim",
+                    "outcome_kind": "skipped",
+                    "account_id": account_id,
+                    "biz_date": biz_date,
+                    "executed_at": now_iso,
+                    "duration_ms": 0,
+                    "summary": redact_text(reason),
+                    "write_calls": 0,
+                    "claimed": [],
+                }
+
+            row = self._load_account_row(account_id)
+            if row is None:
+                if is_manual or dry_run:
+                    raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
+                return _skipped_coupon("账号不存在或已销毁")
+
+            acct_status = str(row.get("status") or "")
+            if dry_run:
+                if acct_status == "lynkco_logged_out":
+                    raise ServiceError(
+                        409,
+                        "lynkco_logged_out",
+                        "当前已手动登出领克 App，请先点击「登录领克 App」后再检查售后服务券",
+                    )
+            elif is_manual:
+                if acct_status == "lynkco_logged_out":
+                    raise ServiceError(
+                        409,
+                        "lynkco_logged_out",
+                        "当前已手动登出领克 App，请先点击「登录领克 App」后再领取售后服务券",
+                    )
+                if acct_status in ("auth_invalid", "disabled_by_admin"):
+                    raise ServiceError(
+                        409,
+                        "account_not_active",
+                        f"账号当前状态为 {acct_status}，无法执行售后服务券领取",
+                    )
+            else:
+                if acct_status != "active":
+                    return _skipped_coupon(f"账号状态为 {acct_status}，已跳过售后券巡检")
+
+            secrets = self.secrets_svc.get_secrets()
+            if not secrets:
+                if is_manual or dry_run:
+                    raise ServiceError(
+                        503,
+                        "system_secrets_not_configured",
+                        "服务端尚未初始化领克应用签名密钥，请联系管理员配置",
+                    )
+                return _skipped_coupon("系统签名密钥尚未配置，跳过售后券巡检")
+
+            cached_token, refresh_tok, device_id, notify_cfg = self._decrypt_account_fields(
+                account_id, row
+            )
+            extra_secrets = _collect_account_secrets(
+                secrets, token=cached_token, refresh_token=refresh_tok, notify_cfg=notify_cfg
+            )
+            token_expire_at = row.get("token_expire_at")
+            refresh_expire_at = row.get("refresh_expire_at")
+            device_masked = _mask_device_id(device_id)
+            token_refreshed = False
+            steps: list[dict[str, Any]] = []
+
+            def _record_step(
+                phase: str,
+                label: str,
+                ok: bool,
+                *,
+                duration_ms: int,
+                summary: str,
+                params: dict[str, Any] | None = None,
+            ) -> None:
+                steps.append(
+                    {
+                        "step": len(steps) + 1,
+                        "phase": phase,
+                        "label": label,
+                        "ok": ok,
+                        "duration_ms": max(0, int(duration_ms)),
+                        "timestamp": self._now_dt().strftime("%H:%M:%S"),
+                        "summary": redact_text(summary, extra_secrets=extra_secrets),
+                        "params": _redact_obj(params or {}, extra_secrets),
+                    }
+                )
+
+            def _token_status() -> dict[str, Any]:
+                return {
+                    "source": "refreshed" if token_refreshed else "cache",
+                    "refreshed": token_refreshed,
+                    "token_expires_in_sec": _expires_in_sec(token_expire_at, float(now_ts)),
+                    "refresh_expires_in_sec": _expires_in_sec(refresh_expire_at, float(now_ts)),
+                    "device_id_masked": device_masked,
+                }
+
+            coupon_state = _load_coupon_state(row.get("aftersale_coupon_state_json"))
+
+            async def _handle_coupon_gateway_error(raw_err: str) -> dict[str, Any]:
+                safe_err = redact_text(raw_err, extra_secrets=extra_secrets)[:300]
+                if is_manual or dry_run:
+                    raise ServiceError(502, "gateway_error", safe_err)
+                safe_summary = redact_text(f"售后券巡检网关/网络异常: {safe_err}", extra_secrets=extra_secrets)[:300]
+                coupon_state["retry_after_ts"] = now_ts + _RETRY_DELAY_SEC
+                state_json = _dump_coupon_state(coupon_state)
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                        SET last_coupon_check_at = ?,
+                            last_coupon_check_status = 'failed',
+                            last_coupon_check_summary = ?,
+                            aftersale_coupon_state_json = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now_iso, safe_summary, state_json, now_iso, account_id),
+                    )
+                return {
+                    "mode": "coupon_claim",
+                    "outcome_kind": "gateway_error",
+                    "account_id": account_id,
+                    "biz_date": biz_date,
+                    "executed_at": now_iso,
+                    "duration_ms": int((time.monotonic() - started_mono) * 1000),
+                    "summary": safe_summary,
+                    "write_calls": 0,
+                    "claimed": [],
+                    "steps": steps,
+                }
+
+            async def _handle_coupon_auth_invalid(raw_reason: str) -> dict[str, Any]:
+                safe_reason = redact_text(raw_reason, extra_secrets=extra_secrets)[:300]
+                if is_manual or dry_run:
+                    raise ServiceError(401, "auth_invalid", safe_reason)
+                already_notified = int(row.get("auth_invalid_notified") or 0) == 1
+                safe_summary = redact_text(f"售后券巡检鉴权失效: {safe_reason}", extra_secrets=extra_secrets)[:300]
+                total_ms = int((time.monotonic() - started_mono) * 1000)
+                _record_step(
+                    "ERROR",
+                    "鉴权失效拦截",
+                    False,
+                    duration_ms=total_ms,
+                    summary=safe_summary,
+                    params={"outcome_kind": "auth_invalid", "reason": safe_reason},
+                )
+                detail_str = _serialize_detail_json(
+                    {
+                        "mode": "coupon_claim",
+                        "trigger_source": trigger_source,
+                        "outcome_kind": "auth_invalid",
+                        "duration_ms": total_ms,
+                        "token_status": _token_status(),
+                        "steps": steps,
+                    },
+                    extra_secrets,
+                )
+                with self.db.transaction() as conn:
+                    cur = conn.execute(
+                        """
+                        UPDATE accounts
+                        SET status = 'auth_invalid',
+                            auth_invalid_reason = ?,
+                            auth_invalid_notified = 1,
+                            retry_after_ts = NULL,
+                            last_coupon_check_at = ?,
+                            last_coupon_check_status = 'auth_invalid',
+                            last_coupon_check_summary = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (safe_reason, now_iso, safe_summary, now_iso, account_id),
+                    )
+                    if cur.rowcount == 0:
+                        return _skipped_coupon("账号在执行期间已被销毁")
+                    self._insert_run_log_and_prune(
+                        conn,
+                        account_id=account_id,
+                        biz_date=biz_date,
+                        trigger_source=trigger_source,
+                        db_status="auth_invalid",
+                        sign_ok=False,
+                        share_ok=False,
+                        point_before=str(row.get("last_point") or "?"),
+                        point_after=str(row.get("last_point") or "?"),
+                        continue_days=_safe_int(row.get("last_continue_days")),
+                        safe_summary=safe_summary,
+                        created_at=now_iso,
+                        detail_json=detail_str,
+                    )
+                if not already_notified:
+                    body = (
+                        f"### 登录态失效告警\n"
+                        f"- 账号：`{row.get('display_label') or account_id}`\n"
+                        f"- 场景：售后服务券定期巡检\n"
+                        f"- 原因：{safe_reason}\n"
+                        f"- 处理建议：请访问网页控制台重新登录领克账号。"
+                    )
+                    await self._send_account_notify(
+                        "轻云签 · 登录态失效告警",
+                        body,
+                        notify_cfg,
+                        level="timeSensitive",
+                        extra_secrets=extra_secrets,
+                    )
+                return {
+                    "mode": "coupon_claim",
+                    "outcome_kind": "auth_invalid",
+                    "account_id": account_id,
+                    "biz_date": biz_date,
+                    "executed_at": now_iso,
+                    "duration_ms": total_ms,
+                    "summary": safe_summary,
+                    "write_calls": 0,
+                    "claimed": [],
+                    "steps": steps,
+                }
+
+            # 1. 解析可用 Token（过期先静默续期并落库）
+            valid_cached = lynkco_login._cached_token_valid(
+                cached_token, token_expire_at, now_ms=float(now_ts) * 1000.0
+            )
+            used_cached = bool(valid_cached)
+            active_token = valid_cached
+
+            if not active_token:
+                if not refresh_tok or not device_id:
+                    return await _handle_coupon_auth_invalid("缺少有效的 refreshToken 或 deviceId")
+                t_ref = time.monotonic()
+                try:
+                    refreshed = await self._refresh_and_persist(
+                        account_id, refresh_tok, device_id, secrets=secrets
+                    )
+                except _AccountDeletedDuringExecution:
+                    if is_manual or dry_run:
+                        raise ServiceError(404, "account_not_found", "账号不存在或已销毁") from None
+                    return _skipped_coupon("账号在执行期间已被销毁")
+                except Exception as exc:
+                    err_kind, safe_msg = _classify_exception(exc, extra_secrets)
+                    if err_kind == "gateway_error":
+                        return await _handle_coupon_gateway_error(safe_msg)
+                    return await _handle_coupon_auth_invalid(safe_msg)
+                active_token = refreshed["token"]
+                refresh_tok = refreshed["refreshToken"]
+                token_refreshed = True
+                token_expire_at = refreshed.get("expireAt") or token_expire_at
+                refresh_expire_at = refreshed.get("refreshExpireAt") or refresh_expire_at
+                extra_secrets = _collect_account_secrets(
+                    secrets,
+                    token=active_token,
+                    refresh_token=refresh_tok,
+                    notify_cfg=notify_cfg,
+                )
+                _record_step(
+                    "AUTH",
+                    "Access Token 静默续期并落库",
+                    True,
+                    duration_ms=int((time.monotonic() - t_ref) * 1000),
+                    summary="缓存 Token 已过期，已通过 refreshToken 轮换新凭据并加密保存",
+                    params={
+                        "token_source": "refreshed",
+                        "device_id": device_masked,
+                        "token_expires_in_sec": _expires_in_sec(token_expire_at, float(now_ts)),
+                    },
+                )
+            else:
+                _record_step(
+                    "AUTH",
+                    "凭据缓存校验",
+                    True,
+                    duration_ms=0,
+                    summary="命中本地加密缓存 Access Token，跳过刷新请求",
+                    params={
+                        "token_source": "cache",
+                        "device_id": device_masked,
+                        "token_expires_in_sec": _expires_in_sec(token_expire_at, float(now_ts)),
+                    },
+                )
+
+            async def _invoke_scan(tok: str, seen_override: Mapping[str, Any]) -> dict[str, Any]:
+                return await asyncio.to_thread(
+                    lambda: self._call_with_session(
+                        lambda sess: scan_and_claim_aftersale_coupons(
+                            LynkCoAftersaleCouponClient(
+                                tok,
+                                session=sess,
+                                device_id=device_id,
+                                secrets=secrets,
+                            ),
+                            dry_run=dry_run,
+                            seen_ids=seen_override,
+                            retry_ineligible=force_retry_ineligible,
+                            claim_interval_sec=interval_val,
+                            now_ts=float(now_ts),
+                        ),
+                        observe_gateway=True,
+                    )
+                )
+
+            def _inspect_coupon_result_error(res_obj: Mapping[str, Any]) -> tuple[str | None, str]:
+                if res_obj.get("auth_error"):
+                    return "per_user_auth_invalid", redact_text(
+                        str(res_obj.get("error_message") or "登录态失效"),
+                        extra_secrets=extra_secrets,
+                    )
+                if not res_obj.get("ok") and not res_obj.get("risk_stopped"):
+                    raw_err = res_obj.get("raw_error_payload")
+                    if raw_err is not None:
+                        pk, pm = _classify_payload_dict(raw_err, extra_secrets)
+                        if pk in ("gateway_error", "per_user_auth_invalid"):
+                            return pk, pm
+                    return "gateway_error", redact_text(
+                        str(res_obj.get("error_message") or "售后券接口返回失败"),
+                        extra_secrets=extra_secrets,
+                    )
+                return None, ""
+
+            t_scan = time.monotonic()
+            current_seen: dict[str, Any] = dict(coupon_state["seen_ids"])
+            raw_res: dict[str, Any] | None = None
+            need_auth_retry = False
+            retry_err_msg = ""
+            try:
+                raw_res = await _invoke_scan(active_token, current_seen)
+            except Exception as exc:
+                err_kind, safe_msg = _classify_exception(exc, extra_secrets)
+                if err_kind == "gateway_error":
+                    return await _handle_coupon_gateway_error(safe_msg)
+                need_auth_retry = True
+                retry_err_msg = safe_msg
+            else:
+                res_err_kind, res_err_msg = _inspect_coupon_result_error(raw_res)
+                if res_err_kind == "gateway_error":
+                    return await _handle_coupon_gateway_error(res_err_msg)
+                if res_err_kind == "per_user_auth_invalid":
+                    if isinstance(raw_res.get("updated_seen"), Mapping):
+                        current_seen = dict(raw_res["updated_seen"])
+                    need_auth_retry = True
+                    retry_err_msg = res_err_msg
+
+            if need_auth_retry:
+                if used_cached and refresh_tok and device_id:
+                    t_r2 = time.monotonic()
+                    try:
+                        refreshed = await self._refresh_and_persist(
+                            account_id, refresh_tok, device_id, secrets=secrets
+                        )
+                    except _AccountDeletedDuringExecution:
+                        if is_manual or dry_run:
+                            raise ServiceError(404, "account_not_found", "账号不存在或已销毁") from None
+                        return _skipped_coupon("账号在执行期间已被销毁")
+                    except Exception as r_exc:
+                        r_kind, r_msg = _classify_exception(r_exc, extra_secrets)
+                        if r_kind == "gateway_error":
+                            return await _handle_coupon_gateway_error(r_msg)
+                        return await _handle_coupon_auth_invalid(r_msg)
+                    active_token = refreshed["token"]
+                    refresh_tok = refreshed["refreshToken"]
+                    token_refreshed = True
+                    token_expire_at = refreshed.get("expireAt") or token_expire_at
+                    refresh_expire_at = refreshed.get("refreshExpireAt") or refresh_expire_at
+                    extra_secrets = _collect_account_secrets(
+                        secrets,
+                        token=active_token,
+                        refresh_token=refresh_tok,
+                        notify_cfg=notify_cfg,
+                    )
+                    _record_step(
+                        "AUTH",
+                        "售后券接口鉴权失效，强刷重试",
+                        True,
+                        duration_ms=int((time.monotonic() - t_r2) * 1000),
+                        summary="上游返回登录态失效，已通过 refreshToken 强刷并重试一次",
+                        params={"token_source": "refreshed_after_retry", "device_id": device_masked},
+                    )
+                    t_scan = time.monotonic()
+                    try:
+                        raw_res = await _invoke_scan(active_token, current_seen)
+                    except Exception as retry_exc:
+                        rk, rm = _classify_exception(retry_exc, extra_secrets)
+                        if rk == "gateway_error":
+                            return await _handle_coupon_gateway_error(rm)
+                        return await _handle_coupon_auth_invalid(rm)
+                    re_kind, re_msg = _inspect_coupon_result_error(raw_res)
+                    if re_kind == "gateway_error":
+                        return await _handle_coupon_gateway_error(re_msg)
+                    if re_kind == "per_user_auth_invalid":
+                        return await _handle_coupon_auth_invalid(re_msg)
+                else:
+                    return await _handle_coupon_auth_invalid(retry_err_msg)
+
+            assert raw_res is not None
+            scan_ms = int((time.monotonic() - t_scan) * 1000)
+            counts = _redact_obj(dict(raw_res.get("counts") or {}), extra_secrets)
+            categories = _redact_obj(list(raw_res.get("categories") or []), extra_secrets)
+            items = _redact_obj(list(raw_res.get("items") or []), extra_secrets)
+            claimed = _redact_obj(list(raw_res.get("claimed") or []), extra_secrets)
+            already_submit = _redact_obj(
+                list(raw_res.get("already_claimed_on_submit") or []), extra_secrets
+            )
+            ineligible = _redact_obj(list(raw_res.get("ineligible") or []), extra_secrets)
+            unavailable = _redact_obj(list(raw_res.get("unavailable") or []), extra_secrets)
+            failed = _redact_obj(list(raw_res.get("failed") or []), extra_secrets)
+            write_calls = int(raw_res.get("write_calls") or 0)
+            risk_stopped = bool(raw_res.get("risk_stopped"))
+
+            _record_step(
+                "COUPON_SCAN",
+                "只读扫描「售后服务」分类卡券",
+                True,
+                duration_ms=scan_ms if dry_run else max(1, scan_ms // 2),
+                summary=(
+                    f"共扫描 {int(counts.get('total') or 0)} 张，"
+                    f"免费可领 {int(counts.get('claimable_free') or 0)} 张，"
+                    f"已领 {int(counts.get('already_claimed') or 0)} 张，"
+                    f"非免费跳过 {int(counts.get('skipped_paid') or 0)} 张"
+                ),
+                params={
+                    "categories": categories,
+                    "counts": counts,
+                },
+            )
+
+            if dry_run:
+                claimable_cnt = int(counts.get("claimable_free") or 0)
+                total_cnt = int(counts.get("total") or 0)
+                check_summary = (
+                    f"在架 {total_cnt} 张售后券，其中免费可领新券 {claimable_cnt} 张"
+                    if total_cnt
+                    else "当前「售后服务」分类暂无在架卡券"
+                )
+                total_ms = int((time.monotonic() - started_mono) * 1000)
+                return {
+                    "mode": "coupon_check",
+                    "account_id": account_id,
+                    "biz_date": biz_date,
+                    "checked_at": self._now_dt().isoformat(),
+                    "duration_ms": total_ms,
+                    "categories": categories,
+                    "items": items,
+                    "counts": counts,
+                    "write_calls": 0,
+                    "summary": redact_text(check_summary, extra_secrets=extra_secrets),
+                    "token_status": _token_status(),
+                    "steps": steps,
+                }
+
+            # 领取模式：组装状态、落库、按条件记录 run_logs 与推送通知
+            if write_calls > 0:
+                _record_step(
+                    "COUPON_CLAIM",
+                    "提交免费售后服务券领取",
+                    (not risk_stopped and len(failed) == 0),
+                    duration_ms=max(1, scan_ms - max(1, scan_ms // 2)),
+                    summary=(
+                        f"提交 {write_calls} 次：成功 {len(claimed)}，已领 {len(already_submit)}，"
+                        f"资格不符 {len(ineligible)}，失败 {len(failed)}"
+                        + ("（触发风控已中止）" if risk_stopped else "")
+                    ),
+                    params={
+                        "write_calls": write_calls,
+                        "claimed_count": len(claimed),
+                        "already_claimed_on_submit": len(already_submit),
+                        "ineligible_count": len(ineligible),
+                        "unavailable_count": len(unavailable),
+                        "failed_count": len(failed),
+                        "risk_stopped": risk_stopped,
+                    },
+                )
+            else:
+                _record_step(
+                    "COUPON_CLAIM",
+                    "跳过写操作",
+                    True,
+                    duration_ms=0,
+                    summary="未发现新的免费可领售后服务券，本次 0 次领取请求",
+                    params={"write_calls": 0},
+                )
+
+            if claimed:
+                outcome_kind = "claimed"
+                db_status = "coupon_claimed"
+                names_preview = "、".join(str(c.get("name") or "售后券") for c in claimed[:3])
+                if len(claimed) > 3:
+                    names_preview += f" 等 {len(claimed)} 张"
+                summary = f"售后券成功领取 {len(claimed)} 张：{names_preview}"
+            elif risk_stopped:
+                outcome_kind = "risk_stopped"
+                db_status = "coupon_risk_stopped"
+                summary = f"售后券领取触发风控/验证码已中止：{raw_res.get('error_message') or '请稍后再试'}"
+            elif failed:
+                outcome_kind = "partial"
+                db_status = "coupon_partial"
+                summary = f"售后券扫描 {int(counts.get('total') or 0)} 张，领取失败 {len(failed)} 张"
+            else:
+                outcome_kind = "no_new"
+                db_status = "coupon_no_new"
+                summary = (
+                    f"售后券巡检完成：在架 {int(counts.get('total') or 0)} 张，暂无新的免费可领券"
+                )
+                if ineligible:
+                    summary += f"（资格不符 {len(ineligible)} 张）"
+
+            safe_summary = redact_text(summary, extra_secrets=extra_secrets)[:300]
+
+            merged_seen = dict(raw_res.get("updated_seen") or current_seen)
+            coupon_state["seen_ids"] = merged_seen
+            coupon_state["retry_after_ts"] = None
+            coupon_state["total_claimed_count"] = int(coupon_state["total_claimed_count"]) + len(claimed)
+            if claimed:
+                new_records = [
+                    {
+                        "id": str(c.get("id") or ""),
+                        "name": str(c.get("name") or ""),
+                        "value": str(c.get("value") or ""),
+                        "validity": str(c.get("validity") or ""),
+                        "claimed_at": str(c.get("claimed_at") or now_iso),
+                    }
+                    for c in claimed
+                ]
+                coupon_state["last_claimed_items"] = (
+                    new_records + list(coupon_state["last_claimed_items"])
+                )[:_COUPON_LAST_CLAIMED_LIMIT]
+
+            state_json = _dump_coupon_state(coupon_state)
+            should_insert_log = (
+                is_manual or bool(claimed) or risk_stopped or outcome_kind == "partial"
+            )
+            should_notify = bool(claimed) or (risk_stopped and not is_manual)
+
+            tok_status = _token_status()
+            total_ms = int((time.monotonic() - started_mono) * 1000)
+            detail_payload: dict[str, Any] = {
+                "mode": "coupon_claim",
+                "trigger_source": trigger_source,
+                "outcome_kind": outcome_kind,
+                "duration_ms": total_ms,
+                "categories": categories,
+                "counts": counts,
+                "claimed": claimed,
+                "write_calls": write_calls,
+                "risk_stopped": risk_stopped,
+                "token_status": tok_status,
+                "steps": steps,
+            }
+            detail_str = _serialize_detail_json(detail_payload, extra_secrets)
+            inserted_log_id: int | None = None
+
+            with self.db.transaction() as conn:
+                cur = conn.execute(
+                    """
+                    UPDATE accounts
+                    SET last_coupon_check_at = ?,
+                        last_coupon_check_status = ?,
+                        last_coupon_check_summary = ?,
+                        aftersale_coupon_state_json = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now_iso, outcome_kind, safe_summary, state_json, now_iso, account_id),
+                )
+                if cur.rowcount == 0:
+                    if is_manual:
+                        raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
+                    return _skipped_coupon("账号在执行期间已被销毁")
+                if should_insert_log:
+                    self._insert_run_log_and_prune(
+                        conn,
+                        account_id=account_id,
+                        biz_date=biz_date,
+                        trigger_source=trigger_source,
+                        db_status=db_status,
+                        sign_ok=False,
+                        share_ok=False,
+                        point_before=str(row.get("last_point") or "?"),
+                        point_after=str(row.get("last_point") or "?"),
+                        continue_days=_safe_int(row.get("last_continue_days")),
+                        safe_summary=safe_summary,
+                        created_at=now_iso,
+                        detail_json=detail_str,
+                    )
+                    last_row = conn.execute(
+                        "SELECT id FROM run_logs WHERE account_id = ? ORDER BY id DESC LIMIT 1",
+                        (account_id,),
+                    ).fetchone()
+                    if last_row is not None:
+                        inserted_log_id = int(last_row["id"])
+
+            notify_res: dict[str, Any] = {"skipped": True, "reason": "no_new_claimed"}
+            report_md = redact_text(
+                build_aftersale_coupon_markdown_report(raw_res), extra_secrets=extra_secrets
+            )
+            if should_notify:
+                notify_res = await self._send_account_notify(
+                    "轻云签 · 售后服务券自动领取",
+                    report_md,
+                    notify_cfg,
+                    level="active",
+                    extra_secrets=extra_secrets,
+                )
+                if inserted_log_id is not None:
+                    detail_payload["notify_result"] = notify_res
+                    updated_detail = _serialize_detail_json(detail_payload, extra_secrets)
+                    with self.db.transaction() as conn:
+                        conn.execute(
+                            "UPDATE run_logs SET detail_json = ? WHERE id = ? AND account_id = ?",
+                            (updated_detail, inserted_log_id, account_id),
+                        )
+
+            return {
+                "mode": "coupon_claim",
+                "outcome_kind": outcome_kind,
+                "account_id": account_id,
+                "biz_date": biz_date,
+                "executed_at": now_iso,
+                "duration_ms": int((time.monotonic() - started_mono) * 1000),
+                "categories": categories,
+                "items": items,
+                "counts": counts,
+                "claimed": claimed,
+                "already_claimed_on_submit": already_submit,
+                "ineligible": ineligible,
+                "unavailable": unavailable,
+                "failed": failed,
+                "write_calls": write_calls,
+                "risk_stopped": risk_stopped,
+                "total_claimed_count": int(coupon_state["total_claimed_count"]),
+                "summary": safe_summary,
+                "token_status": tok_status,
+                "notify_result": notify_res,
+                "report_markdown": report_md,
+                "steps": steps,
+            }

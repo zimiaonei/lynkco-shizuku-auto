@@ -88,6 +88,24 @@ def _parse_iso_cst(raw: Any) -> datetime | None:
     return dt.astimezone(SHANGHAI_TZ)
 
 
+def _parse_coupon_state_json(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {"total_claimed_count": 0, "last_claimed_items": []}
+    try:
+        parsed = json.loads(str(raw))
+    except (ValueError, TypeError):
+        return {"total_claimed_count": 0, "last_claimed_items": []}
+    if not isinstance(parsed, dict):
+        return {"total_claimed_count": 0, "last_claimed_items": []}
+    try:
+        total = max(0, int(parsed.get("total_claimed_count") or 0))
+    except (TypeError, ValueError):
+        total = 0
+    raw_items = parsed.get("last_claimed_items")
+    last_items = [item for item in raw_items if isinstance(item, dict)][:10] if isinstance(raw_items, list) else []
+    return {"total_claimed_count": total, "last_claimed_items": last_items}
+
+
 class AccountService:
     """个人账号管理、增量设置、导出与物理销毁服务。"""
 
@@ -231,6 +249,12 @@ class AccountService:
         )
         lynkco_logged_out = status == "lynkco_logged_out"
         lynkco_connected = has_lynkco_creds and status not in ("lynkco_logged_out", "auth_invalid")
+        coupon_state = _parse_coupon_state_json(row.get("aftersale_coupon_state_json"))
+        raw_coupon_interval = row.get("aftersale_coupon_interval_hours")
+        try:
+            coupon_interval = int(raw_coupon_interval) if raw_coupon_interval is not None else 24
+        except (TypeError, ValueError):
+            coupon_interval = 24
 
         return {
             "account_id": account_id,
@@ -246,6 +270,13 @@ class AccountService:
             "estimated_run_time": _format_minute_hhmm(minute_of_day),
             "do_share": bool(row["do_share"]),
             "energy_delay_sec": int(row["energy_delay_sec"]),
+            "auto_claim_aftersale_coupon": bool(row.get("auto_claim_aftersale_coupon") or 0),
+            "aftersale_coupon_interval_hours": coupon_interval,
+            "last_coupon_check_at": row.get("last_coupon_check_at"),
+            "last_coupon_check_status": row.get("last_coupon_check_status"),
+            "last_coupon_check_summary": str(row.get("last_coupon_check_summary") or ""),
+            "aftersale_coupon_total_claimed": coupon_state["total_claimed_count"],
+            "aftersale_coupon_last_claimed": coupon_state["last_claimed_items"],
             "last_success_date": row.get("last_success_date"),
             "last_point": row.get("last_point"),
             "last_growth_level": row.get("last_growth_level"),
@@ -337,6 +368,15 @@ class AccountService:
             if req.energy_delay_sec is not None:
                 new_delay = int(req.energy_delay_sec)
 
+            new_auto_coupon = int(row.get("auto_claim_aftersale_coupon") or 0)
+            if req.auto_claim_aftersale_coupon is not None:
+                new_auto_coupon = 1 if req.auto_claim_aftersale_coupon else 0
+
+            raw_cur_interval = row.get("aftersale_coupon_interval_hours")
+            new_coupon_interval = int(raw_cur_interval) if raw_cur_interval is not None else 24
+            if req.aftersale_coupon_interval_hours is not None:
+                new_coupon_interval = int(req.aftersale_coupon_interval_hours)
+
             cur_window = str(row["schedule_window"])
             new_window = cur_window
             new_minute = int(row["assigned_minute_of_day"])
@@ -425,6 +465,8 @@ class AccountService:
                 SET status = ?,
                     do_share = ?,
                     energy_delay_sec = ?,
+                    auto_claim_aftersale_coupon = ?,
+                    aftersale_coupon_interval_hours = ?,
                     schedule_window = ?,
                     assigned_minute_of_day = ?,
                     notify_config_enc = ?,
@@ -436,6 +478,8 @@ class AccountService:
                     new_status,
                     new_do_share,
                     new_delay,
+                    new_auto_coupon,
+                    new_coupon_interval,
                     new_window,
                     new_minute,
                     new_notify_enc,

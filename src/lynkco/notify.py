@@ -582,3 +582,57 @@ def send_notifications(
         ),
     }
     return _dispatch_channels(senders)
+
+
+def build_aftersale_coupon_markdown_report(result: Mapping[str, Any]) -> str:
+    """将售后服务券巡检/领取结果组装为 Markdown 推送正文。"""
+    counts = result.get("counts") or {}
+    claimed = result.get("claimed") or []
+    already_submit = result.get("already_claimed_on_submit") or []
+    ineligible = result.get("ineligible") or []
+    unavailable = result.get("unavailable") or []
+    failed = result.get("failed") or []
+    risk_stopped = bool(result.get("risk_stopped"))
+
+    lines: list[str] = []
+    if claimed:
+        lines.append(f"### 成功领取 {len(claimed)} 张售后服务券")
+        for item in claimed:
+            if not isinstance(item, Mapping):
+                continue
+            name = str(item.get("name") or "售后服务券")
+            val = str(item.get("value") or "").strip()
+            validity = str(item.get("validity") or "").strip()
+            label = f"{name}（{val}）" if val else name
+            if validity:
+                lines.append(f"- **{label}** · {validity}")
+            else:
+                lines.append(f"- **{label}**")
+    elif risk_stopped:
+        lines.append("### 售后服务券巡检已中止（风控/验证码）")
+    else:
+        lines.append("### 售后服务券巡检结果")
+        lines.append("- 本次未新增领取售后服务券")
+
+    if risk_stopped:
+        err_msg = redact_text(str(result.get("error_message") or "触发风控或验证码拦截"))
+        lines.append(f"\n> ⚠️ 已立即中止后续领取：{err_msg}（本工具不绕过验证码，请稍后或手动前往 App 查看）")
+
+    lines.append("\n### 巡检统计")
+    lines.append(f"- 在架售后券总数：**{int(counts.get('total') or 0)}**")
+    skipped_paid = int(counts.get("skipped_paid") or 0)
+    already_cnt = int(counts.get("already_claimed") or 0) + len(already_submit)
+    inelig_cnt = int(counts.get("ineligible_cached") or 0) + len(ineligible)
+    if already_cnt:
+        lines.append(f"- 已领跳过：{already_cnt}")
+    if skipped_paid:
+        lines.append(f"- 非免费/积分券跳过：{skipped_paid}")
+    if inelig_cnt:
+        lines.append(f"- 不符合资格跳过：{inelig_cnt}")
+    if unavailable:
+        lines.append(f"- 暂不可领：{len(unavailable)}")
+    if failed:
+        lines.append(f"- 领取失败：{len(failed)}")
+
+    return "\n".join(lines)
+

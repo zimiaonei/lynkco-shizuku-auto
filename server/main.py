@@ -38,8 +38,10 @@ from server.services.admin_alert import AdminAlertService
 from server.services.app_secrets import AppSecretsService
 from server.services.auth_service import AuthService
 from server.services.errors import ServiceError
+from server.services.ota_service import OtaUpdateService
 from server.services.scheduler import StaggeredScheduler
 from server.services.task_executor import TaskExecutor
+from server.version import APP_VERSION
 from src.lynkco.common import _redact_log_record, redact_text
 
 def _resolve_static_dir() -> Path:
@@ -166,6 +168,8 @@ def create_app(
             "scheduler_pause_reason": "",
             "announcement": "",
             "require_invite_code": "1" if cfg.require_invite_code else "0",
+            "ota_auto_check_enabled": "1",
+            "ota_notify_admin_on_update": "1",
         }
     )
 
@@ -188,6 +192,13 @@ def create_app(
     # 预加载已配置的密钥以注册全局脱敏缓存
     secrets_svc.get_secrets()
     admin_alert = AdminAlertService(cfg, db=db, crypto=crypto, clock=clock)
+    ota_svc = OtaUpdateService(
+        cfg,
+        db,
+        admin_alert=admin_alert,
+        clock=clock,
+        session_factory=session_factory,
+    )
     auth_svc = AuthService(
         cfg,
         db,
@@ -218,6 +229,7 @@ def create_app(
         db,
         executor,
         admin_alert,
+        ota_svc=ota_svc,
         clock=clock,
     )
 
@@ -261,6 +273,8 @@ def create_app(
     app_instance.state.limiter = limiter
     app_instance.state.secrets_svc = secrets_svc
     app_instance.state.admin_alert = admin_alert
+    app_instance.state.ota_svc = ota_svc
+    app_instance.state.version = APP_VERSION
     app_instance.state.auth_svc = auth_svc
     app_instance.state.account_svc = account_svc
     app_instance.state.executor = executor

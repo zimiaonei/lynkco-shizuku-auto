@@ -95,6 +95,14 @@
         </div>
       </div>
 
+      <div id="ota-update-banner" class="alert alert-info" style="margin-block-end: 1rem;" hidden>
+        <span class="alert-title">发现新版本 <span id="ota-banner-version" class="mono"></span></span>
+        <p id="ota-banner-notes" style="margin: 0.2rem 0 0.55rem;"></p>
+        <div class="btn-row">
+          <button type="button" id="btn-goto-ota" class="btn-primary btn-sm">前往在线更新</button>
+        </div>
+      </div>
+
       <!-- KPI 总览舱 -->
       <section class="card" aria-label="运行总览">
         <div class="card-head">
@@ -348,6 +356,66 @@
                 <button type="button" id="btn-test-alert" class="btn-sm">发送测试告警到手机</button>
               </div>
             </form>
+          </div>
+
+          <!-- 在线更新（OTA · 多镜像国内直连） -->
+          <div id="ota-update-card" class="card-elevated" style="margin-block-end: 1.15rem;">
+            <div class="card-head" style="margin-block-end: 0.65rem;">
+              <div>
+                <h3 style="font-size: 1rem;">在线更新（OTA · 7 路多镜像国内直连）</h3>
+                <p id="ota-meta-line" class="hint" style="margin: 0.15rem 0 0;">当前版本加载中…</p>
+              </div>
+              <div class="btn-row">
+                <span id="ota-mode-pill" class="pill">--</span>
+                <span id="ota-status-pill" class="pill">待检查</span>
+              </div>
+            </div>
+
+            <div id="ota-latest-box" class="ota-latest-box" hidden>
+              <div class="btn-row" style="justify-content: space-between; margin-block-end: 0.4rem;">
+                <strong id="ota-latest-title" class="mono"></strong>
+                <span id="ota-latest-meta" class="muted" style="font-size: 0.82rem;"></span>
+              </div>
+              <pre id="ota-notes-pre" class="ota-notes-pre"></pre>
+              <p id="ota-sha-line" class="mono muted" style="font-size: 0.78rem; margin: 0.4rem 0 0; word-break: break-all;"></p>
+            </div>
+
+            <p id="ota-guidance-line" class="muted" style="font-size: 0.86rem; margin: 0.5rem 0 0.75rem;"></p>
+
+            <div id="ota-cmd-box" class="ota-cmd-box" hidden>
+              <div class="btn-row" style="justify-content: space-between; margin-block-end: 0.35rem;">
+                <strong style="font-size: 0.84rem;">宿主机安全升级命令（自动先做 SQLite 热备）</strong>
+                <button type="button" id="btn-copy-ota-cmd" class="btn-sm btn-ghost">复制命令</button>
+              </div>
+              <pre id="ota-cmd-pre" class="ota-notes-pre mono"></pre>
+            </div>
+
+            <div id="ota-progress-wrap" class="ota-progress-wrap" hidden>
+              <div class="btn-row" style="justify-content: space-between; margin-block-end: 0.35rem;">
+                <span id="ota-progress-text" style="font-size: 0.85rem;">准备中…</span>
+                <span id="ota-progress-pct" class="mono tnum" style="font-size: 0.82rem;">0%</span>
+              </div>
+              <progress id="ota-progress-bar" class="ota-progress-bar" max="100" value="0"></progress>
+            </div>
+
+            <div class="btn-row" style="margin-block: 0.75rem;">
+              <button type="button" id="btn-ota-check" class="btn-sm">检查在线更新</button>
+              <button type="button" id="btn-ota-apply" class="btn-primary btn-sm" hidden>一键下载并重启升级</button>
+              <button type="button" id="btn-ota-predownload" class="btn-sm" hidden>预下载并校验升级包</button>
+              <button type="button" id="btn-ota-cancel" class="btn-danger btn-sm" hidden>取消下载</button>
+              <a id="ota-releases-link" href="https://github.com/zimiaonei/lynkco-shizuku-auto/releases" target="_blank" rel="noopener noreferrer" class="nav-link-quiet" style="font-size: 0.84rem;">查看 Releases</a>
+            </div>
+
+            <div class="grid-2" style="margin-block-start: 0.4rem;">
+              <label class="check-row">
+                <input type="checkbox" id="ota-auto-check">
+                <span>每 24 小时后台自动检查更新</span>
+              </label>
+              <label class="check-row">
+                <input type="checkbox" id="ota-notify-admin">
+                <span>发现新版本时推送至管理员告警通道</span>
+              </label>
+            </div>
           </div>
 
           <form id="admin-settings-form" method="POST" action="/api/admin/settings">

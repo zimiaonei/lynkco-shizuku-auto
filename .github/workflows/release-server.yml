@@ -1,0 +1,214 @@
+name: Build & Publish CloudCheck Server OTA
+
+on:
+  push:
+    tags:
+      - "server-v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag name (e.g. server-v1.1.2)"
+        required: true
+        type: string
+      release_notes:
+        description: "Optional Chinese release notes shown in OTA dialog"
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Mark as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-server-publish
+  cancel-in-progress: false
+
+jobs:
+  release-server:
+    name: Test, Package Server Tarball & Publish Multi-Mirror OTA
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (full history for mirror sync)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-server.txt
+
+      - name: Install dependencies and run verification tests
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-server.txt httpx
+          python -m compileall -q src server scripts/ota scripts/server tests
+          python -m unittest discover -s server/tests -p "test_*.py" -v
+          python -m unittest tests/test_ota_scripts.py -v
+          python -m unittest tests/test_aftersale_coupon.py -v
+
+      - name: Package server tarball & checksum
+        id: pkg
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [ -z "$TAG" ] || [ "$TAG" = "master" ]; then
+            TAG="server-v1.1.2"
+          fi
+          VER="${TAG#server-v}"
+          python scripts/ota/package_server_bundle.py --tag "$TAG" --output-dir dist
+          BUNDLE_NAME="cloudcheck-server-${TAG}.tar.gz"
+          BUNDLE_PATH="dist/${BUNDLE_NAME}"
+          NOTES="${INPUT_NOTES}"
+          if [ -z "$NOTES" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            NOTES=$(git tag -l --format='%(contents)' "$TAG" || true)
+          fi
+          if [ -z "$NOTES" ]; then
+            NOTES="轻云签 CloudCheck Web 服务端 ${TAG}（支持 7 路多镜像在线 OTA、升级前 SQLite 热备份与一键回滚）。"
+          fi
+          DELIM="EOF_NOTES_$(python -c 'import secrets; print(secrets.token_hex(8))')"
+          {
+            echo "tag=${TAG}"
+            echo "ver=${VER}"
+            echo "bundle_name=${BUNDLE_NAME}"
+            echo "bundle_path=${BUNDLE_PATH}"
+            echo "notes<<${DELIM}"
+            printf '%s\n' "${NOTES}"
+            echo "${DELIM}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+          BUNDLE_PATH: ${{ steps.pkg.outputs.bundle_path }}
+          NOTES: ${{ steps.pkg.outputs.notes }}
+          INPUT_PRE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          PRE_ARGS=()
+          if [ "$INPUT_PRE" = "true" ]; then
+            PRE_ARGS+=(--prerelease)
+          else
+            PRE_ARGS+=(--latest=false)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$BUNDLE_PATH" dist/SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --title "轻云签 CloudCheck Server ${TAG}" --notes "$NOTES" "${PRE_ARGS[@]}"
+          else
+            gh release create "$TAG" "$BUNDLE_PATH" dist/SHA256SUMS.txt \
+              --title "轻云签 CloudCheck Server ${TAG}" \
+              --notes "$NOTES" \
+              "${PRE_ARGS[@]}"
+          fi
+
+      - name: Push tag and upload tarball to Tencent CNB mirror
+        continue-on-error: true
+        env:
+          MIRROR_URL: ${{ secrets.CNB_MIRROR_URL }}
+          MIRROR_USER: ${{ secrets.CNB_USERNAME }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+          BUNDLE_PATH: ${{ steps.pkg.outputs.bundle_path }}
+          NOTES: ${{ steps.pkg.outputs.notes }}
+          INPUT_PRE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [ -n "$MIRROR_URL" ] && [ -n "$CNB_TOKEN" ]; then
+            USER_VAL="${MIRROR_USER:-cnb}"
+            ASKPASS="$(mktemp)"
+            trap 'rm -f "$ASKPASS"' EXIT
+            printf '%s\n' '#!/usr/bin/env sh' 'case "$1" in' '  *Username*|*username*) printf "%s\n" "$USER_VAL" ;;' '  *) printf "%s\n" "$CNB_TOKEN" ;;' 'esac' > "$ASKPASS"
+            chmod 700 "$ASKPASS"
+            USER_VAL="$USER_VAL" GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS" git push --force "$MIRROR_URL" "HEAD:refs/tags/${TAG}"
+          fi
+          PRE_ARGS=()
+          if [ "$INPUT_PRE" = "true" ]; then
+            PRE_ARGS+=(--prerelease)
+          fi
+          python scripts/ota/publish_cnb_release.py \
+            --repo "${GITHUB_REPOSITORY}" \
+            --tag "$TAG" \
+            --commitish "${GITHUB_SHA}" \
+            --title "轻云签 CloudCheck Server ${TAG}" \
+            --body "$NOTES" \
+            --asset "$BUNDLE_PATH" \
+            --output-url-file "${RUNNER_TEMP}/server_cnb_url.txt" \
+            "${PRE_ARGS[@]}"
+
+      - name: Generate server/update-manifest.json and commit to master
+        if: inputs.prerelease != true
+        env:
+          TAG: ${{ steps.pkg.outputs.tag }}
+          VER: ${{ steps.pkg.outputs.ver }}
+          BUNDLE_NAME: ${{ steps.pkg.outputs.bundle_name }}
+          BUNDLE_PATH: ${{ steps.pkg.outputs.bundle_path }}
+          NOTES: ${{ steps.pkg.outputs.notes }}
+        run: |
+          set -euo pipefail
+          GITHUB_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${BUNDLE_NAME}"
+          python scripts/ota/generate_ota_manifest.py \
+            --target server \
+            --artifact "$BUNDLE_PATH" \
+            --version "$VER" \
+            --tag "$TAG" \
+            --release-notes "$NOTES" \
+            --github-url "$GITHUB_URL" \
+            --cnb-url-file "${RUNNER_TEMP}/server_cnb_url.txt" \
+            --requirements-file requirements-server.txt \
+            --output "${RUNNER_TEMP}/server-update-manifest.json"
+          git fetch origin master
+          git checkout -B master origin/master
+          cp "${RUNNER_TEMP}/server-update-manifest.json" server/update-manifest.json
+          if git diff --quiet server/update-manifest.json; then
+            echo "[INFO] server/update-manifest.json unchanged"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add server/update-manifest.json
+          git commit -m "chore(server): update OTA manifest for ${TAG} [skip ci]"
+          for attempt in 1 2 3; do
+            if git push origin master; then
+              exit 0
+            fi
+            git pull --rebase origin master
+          done
+          exit 1
+
+      - name: Sync master to CNB/GitCode mirrors & purge jsDelivr cache
+        if: inputs.prerelease != true
+        continue-on-error: true
+        env:
+          CNB_URL: ${{ secrets.CNB_MIRROR_URL }}
+          CNB_USER: ${{ secrets.CNB_USERNAME }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          GITCODE_URL: ${{ secrets.GITCODE_MIRROR_URL }}
+          GITCODE_USER: ${{ secrets.GITCODE_USERNAME }}
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+        run: |
+          set -euo pipefail
+          push_mirror() {
+            local url="$1" user="$2" tok="$3"
+            if [ -z "$url" ] || [ -z "$tok" ]; then return 0; fi
+            local askpass
+            askpass="$(mktemp)"
+            printf '%s\n' '#!/usr/bin/env sh' 'case "$1" in' '  *Username*|*username*) printf "%s\n" "$M_USER" ;;' '  *) printf "%s\n" "$M_TOK" ;;' 'esac' > "$askpass"
+            chmod 700 "$askpass"
+            M_USER="$user" M_TOK="$tok" GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass" git push --force "$url" HEAD:refs/heads/master || true
+            rm -f "$askpass"
+          }
+          push_mirror "$CNB_URL" "${CNB_USER:-cnb}" "$CNB_TOKEN"
+          push_mirror "$GITCODE_URL" "${GITCODE_USER:-oauth2}" "$GITCODE_TOKEN"
+          curl -fsSL --max-time 15 "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@master/server/update-manifest.json" || true
+          echo ""

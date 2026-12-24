@@ -7,8 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag name (e.g. win-v1.0.0)"
+        description: "Release tag name (e.g. win-v1.1.2)"
         required: true
+        type: string
+      release_notes:
+        description: "Optional Chinese release notes shown in OTA dialog"
+        required: false
+        default: ""
         type: string
       prerelease:
         description: "Mark as pre-release"
@@ -28,8 +33,10 @@ jobs:
     name: Test, Build Windows EXE & Publish Release
     runs-on: windows-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout repository (full history for mirror sync)
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Python 3.12
         uses: actions/setup-python@v5
@@ -47,6 +54,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s server/tests -p "test_*.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest tests/test_aftersale_coupon.py tests/test_ota_scripts.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build single-file Windows EXE and run smoke test
         shell: pwsh
@@ -62,10 +71,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Publish GitHub Release
+        id: release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_PRE: ${{ inputs.prerelease }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           $ExeName = "CloudCheck-$env:TAG-win64.exe"
           $ExePath = "dist\$ExeName"
@@ -74,19 +86,21 @@ jobs:
           $Sha256 = (Get-FileHash -Path $ExePath -Algorithm SHA256).Hash.ToLowerInvariant()
           $PreFlag = if ($env:INPUT_PRE -eq "true") { "--prerelease" } else { "--latest=false" }
 
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $CustomNotes = if ($env:INPUT_NOTES) { $env:INPUT_NOTES.Trim() } else { "" }
+          if (-not $CustomNotes -and $env:REF_TYPE -eq "tag") {
+              $TagNotes = (& git tag -l --format='%(contents)' $env:TAG) -join "`n"
+              if ($TagNotes) { $CustomNotes = $TagNotes.Trim() }
+          }
+          if (-not $CustomNotes) {
+              $CustomNotes = "Windows 桌面版 $env:TAG（支持应用内 7 路多镜像在线 OTA 原地无黑框升级）。"
+          }
           $NotesPath = Join-Path $env:RUNNER_TEMP "release_notes.md"
           $Lines = @(
             "## 轻云签 · CloudCheck Windows 64 位独立桌面窗口版 ($($env:TAG))",
             "",
-            '原生 **Edge WebView2** 独立桌面窗口 + 系统托盘常驻单文件便携版（PyInstaller `--onefile --noconsole`），支持无黑框运行、开机静默自启动、关闭最小化到托盘与重复双击唤醒窗口；若本机缺少 WebView2 Runtime 则自动优雅降级为系统浏览器模式。',
-            "",
-            "### 核心特性",
-            '- **领克 App 登录态防顶下线管控（P0 新增）**：登录平台时自动执行单次只读领克登录态校验（零写操作、不触发签到与推送），检测到被手机官方 App 顶下线或已登出时自动在登录页弹出极验滑块短信 / 迁移 JSON 登录窗；控制台支持手动检测登录态、随时手动登出领克 App（物理清空云端凭据且保留平台设置与日志）与随时免密码重登。',
-            '- **独立应用窗口（Edge WebView2）**：`1180×780` 独立窗口直达控制台与 `/admin` 管理后台，Cookie 与 7 天管理会话持久化至便携目录 `data/webview_data`。',
-            '- **开机自启动与静默启动**：托盘一键开启免 UAC `HKCU\...\Run` 开机自启（自动附带 `--silent` 静默启动到托盘）；支持勾选「启动时静默到托盘」「关闭窗口最小化到托盘」并持久化写入 `.env.server`。',
-            '- **重复双击智能唤醒**：内置 Win32 命名唤醒事件，已隐藏到托盘时再次双击 `.exe` 自动恢复并置顶窗口，不重复开进程。',
-            '- **零配置开箱即用**：首次启动自动生成高熵 `.env.server`（绝不覆盖已有配置）并在后台静默提取官方 CDN 应用签名密钥。',
-            '- **纯净开源 · 零商业模块**：保留 20 位 Ed25519 加密邀请码、AES-256-GCM 字段加密与详尽跳秒诊断日志，无任何支付模块；托盘支持局域网/家庭组访问热切换与一键复制管理员令牌。',
+            $CustomNotes,
             "",
             "### 下载与校验",
             "| 文件 | 大小 | SHA-256 |",
@@ -107,3 +121,113 @@ jobs:
               gh release create $env:TAG $ExePath $SumPath --title "轻云签 CloudCheck Windows $env:TAG" --notes-file $NotesPath $PreFlag
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+          $Delim = "EOF_NOTES_" + [Guid]::NewGuid().ToString("N")
+          "exe_name=$ExeName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "exe_path=$ExePath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "notes<<$Delim" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $CustomNotes | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $Delim | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Push release tag and upload EXE to Tencent CNB mirror
+        continue-on-error: true
+        shell: bash
+        env:
+          MIRROR_URL: ${{ secrets.CNB_MIRROR_URL }}
+          MIRROR_USER: ${{ secrets.CNB_USERNAME }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          RELEASE_TAG: ${{ env.TAG }}
+          EXE_PATH: ${{ steps.release.outputs.exe_path }}
+          RELEASE_NOTES: ${{ steps.release.outputs.notes }}
+          INPUT_PRE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [ -n "$MIRROR_URL" ] && [ -n "$CNB_TOKEN" ]; then
+            USER_VAL="${MIRROR_USER:-cnb}"
+            ASKPASS="$(mktemp)"
+            trap 'rm -f "$ASKPASS"' EXIT
+            printf '%s\n' '#!/usr/bin/env sh' 'case "$1" in' '  *Username*|*username*) printf "%s\n" "$USER_VAL" ;;' '  *) printf "%s\n" "$CNB_TOKEN" ;;' 'esac' > "$ASKPASS"
+            chmod 700 "$ASKPASS"
+            USER_VAL="$USER_VAL" GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS" git push --force "$MIRROR_URL" "HEAD:refs/tags/${RELEASE_TAG}"
+          fi
+          PRE_ARGS=()
+          if [ "$INPUT_PRE" = "true" ]; then
+            PRE_ARGS+=(--prerelease)
+          fi
+          python scripts/ota/publish_cnb_release.py \
+            --repo "${GITHUB_REPOSITORY}" \
+            --tag "$RELEASE_TAG" \
+            --commitish "${GITHUB_SHA}" \
+            --title "轻云签 CloudCheck Windows $RELEASE_TAG" \
+            --body "$RELEASE_NOTES" \
+            --asset "$EXE_PATH" \
+            --output-url-file "${RUNNER_TEMP}/win_cnb_url.txt" \
+            "${PRE_ARGS[@]}"
+
+      - name: Generate Windows OTA manifest and commit to master
+        if: inputs.prerelease != true
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ env.TAG }}
+          RELEASE_VER: ${{ env.VER }}
+          EXE_NAME: ${{ steps.release.outputs.exe_name }}
+          EXE_PATH: ${{ steps.release.outputs.exe_path }}
+          RELEASE_NOTES: ${{ steps.release.outputs.notes }}
+        run: |
+          set -euo pipefail
+          GITHUB_EXE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/${EXE_NAME}"
+          python scripts/ota/generate_ota_manifest.py \
+            --target windows_desktop \
+            --artifact "$EXE_PATH" \
+            --version "$RELEASE_VER" \
+            --tag "$RELEASE_TAG" \
+            --release-notes "$RELEASE_NOTES" \
+            --github-url "$GITHUB_EXE_URL" \
+            --cnb-url-file "${RUNNER_TEMP}/win_cnb_url.txt" \
+            --output "${RUNNER_TEMP}/win-update-manifest.json"
+          git fetch origin master
+          git checkout -B master origin/master
+          cp "${RUNNER_TEMP}/win-update-manifest.json" deploy/windows/update-manifest.json
+          if git diff --quiet deploy/windows/update-manifest.json; then
+            echo "[INFO] deploy/windows/update-manifest.json unchanged"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add deploy/windows/update-manifest.json
+          git commit -m "chore(windows): update OTA manifest for ${RELEASE_TAG} [skip ci]"
+          for attempt in 1 2 3; do
+            if git push origin master; then
+              exit 0
+            fi
+            git pull --rebase origin master
+          done
+          exit 1
+
+      - name: Sync master to CNB/GitCode mirrors & purge jsDelivr cache
+        if: inputs.prerelease != true
+        continue-on-error: true
+        shell: bash
+        env:
+          CNB_URL: ${{ secrets.CNB_MIRROR_URL }}
+          CNB_USER: ${{ secrets.CNB_USERNAME }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          GITCODE_URL: ${{ secrets.GITCODE_MIRROR_URL }}
+          GITCODE_USER: ${{ secrets.GITCODE_USERNAME }}
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+        run: |
+          set -euo pipefail
+          push_mirror() {
+            local url="$1" user="$2" tok="$3"
+            if [ -z "$url" ] || [ -z "$tok" ]; then return 0; fi
+            local askpass
+            askpass="$(mktemp)"
+            printf '%s\n' '#!/usr/bin/env sh' 'case "$1" in' '  *Username*|*username*) printf "%s\n" "$M_USER" ;;' '  *) printf "%s\n" "$M_TOK" ;;' 'esac' > "$askpass"
+            chmod 700 "$askpass"
+            M_USER="$user" M_TOK="$tok" GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass" git push --force "$url" HEAD:refs/heads/master || true
+            rm -f "$askpass"
+          }
+          push_mirror "$CNB_URL" "${CNB_USER:-cnb}" "$CNB_TOKEN"
+          push_mirror "$GITCODE_URL" "${GITCODE_USER:-oauth2}" "$GITCODE_TOKEN"
+          curl -fsSL --max-time 15 "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@master/deploy/windows/update-manifest.json" || true
+          echo ""

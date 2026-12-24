@@ -1,2 +1,4 @@
 android/gradlew text eol=lf
 scripts/termux/*.sh text eol=lf
+scripts/server/*.sh text eol=lf
+scripts/vm/*.sh text eol=lf

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -22,6 +23,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -359,15 +361,82 @@ def _adb(adb_bin: str, *args: str, binary: bool = False, timeout: int = 300) -> 
     return proc.stdout if binary else proc.stdout.decode("utf-8", errors="replace")
 
 
-def _download_file(url: str, dest: Path, *, timeout: int = 180) -> None:
+_CHROME_UA = (
+    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+)
+
+
+def _download_file(url: str, dest: Path, *, timeout: int = 180, max_total_sec: int = 360) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(url, headers={"User-Agent": "CloudCheck-GRIC-Extractor/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp, dest.open("wb") as out:
+    t0 = time.time()
+
+    if shutil.which("aria2c"):
+        print(f"    [aria2c] 16 线程并行下载: {dest.name}", flush=True)
+        cmd = [
+            "aria2c",
+            "-x", "16", "-s", "16", "-k", "4M",
+            "--file-allocation=none",
+            "--allow-overwrite=true",
+            "--auto-file-renaming=false",
+            "--console-log-level=notice",
+            "--summary-interval=15",
+            "--connect-timeout=20",
+            "--timeout=30",
+            "--lowest-speed-limit=10K",
+            "--max-tries=5",
+            "--retry-wait=3",
+            f"--user-agent={_CHROME_UA}",
+            "-d", str(dest.parent),
+            "-o", dest.name,
+            url,
+        ]
+        try:
+            proc = subprocess.run(cmd, timeout=max_total_sec)
+            if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 0:
+                mb = dest.stat().st_size / 1048576.0
+                print(f"    [OK] 下载完成: {dest.name} ({mb:.1f} MB, {time.time() - t0:.1f}s)", flush=True)
+                return
+            print(f"    [回退] aria2c 退出码 {proc.returncode}，尝试 curl ...", flush=True)
+        except subprocess.TimeoutExpired:
+            print(f"    [回退] aria2c 超过总超时 {max_total_sec}s，尝试 curl ...", flush=True)
+        dest.unlink(missing_ok=True)
+        Path(str(dest) + ".aria2").unlink(missing_ok=True)
+
+    if shutil.which("curl"):
+        remaining = max(30, int(max_total_sec - (time.time() - t0)))
+        print(f"    [curl] 尝试下载: {dest.name} (限时 {remaining}s)", flush=True)
+        curl_cmd = [
+            "curl", "-fSL",
+            "--connect-timeout", "20",
+            "--speed-limit", "10240",
+            "--speed-time", "45",
+            "--max-time", str(remaining),
+            "-A", _CHROME_UA,
+            "-o", str(dest),
+            url,
+        ]
+        try:
+            proc = subprocess.run(curl_cmd, timeout=remaining + 10)
+            if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 0:
+                mb = dest.stat().st_size / 1048576.0
+                print(f"    [OK] 下载完成: {dest.name} ({mb:.1f} MB, {time.time() - t0:.1f}s)", flush=True)
+                return
+            print(f"    [回退] curl 退出码 {proc.returncode}，尝试 urllib ...", flush=True)
+        except subprocess.TimeoutExpired:
+            print("    [回退] curl 超时，尝试 urllib ...", flush=True)
+        dest.unlink(missing_ok=True)
+
+    req = urllib.request.Request(url, headers={"User-Agent": _CHROME_UA})
+    sock_timeout = min(timeout, 45)
+    with urllib.request.urlopen(req, timeout=sock_timeout) as resp, dest.open("wb") as out:
         total = int(resp.headers.get("Content-Length") or 0)
         done = 0
         last_log = time.time()
         while True:
-            chunk = resp.read(262144)
+            if time.time() - t0 > max_total_sec:
+                raise TimeoutError(f"下载 {dest.name} 超过总墙钟超时 {max_total_sec}s")
+            chunk = resp.read(32768)
             if not chunk:
                 break
             out.write(chunk)
@@ -378,6 +447,17 @@ def _download_file(url: str, dest: Path, *, timeout: int = 180) -> None:
                 else:
                     print(f"    已下载 {done // 1048576} MB", flush=True)
                 last_log = time.time()
+    mb = dest.stat().st_size / 1048576.0 if dest.is_file() else 0.0
+    print(f"    [OK] 下载完成: {dest.name} ({mb:.1f} MB, {time.time() - t0:.1f}s)", flush=True)
+
+
+def _extract_zip(arc: Path, dest_dir: Path) -> None:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt" and shutil.which("unzip"):
+        subprocess.run(["unzip", "-q", "-o", str(arc), "-d", str(dest_dir)], check=True, timeout=300)
+        return
+    with zipfile.ZipFile(arc) as zf:
+        zf.extractall(dest_dir)
 
 
 def _download_sdk_zip(rel_path: str, dest_dir: Path, tools_dir: Path) -> None:
@@ -387,14 +467,13 @@ def _download_sdk_zip(rel_path: str, dest_dir: Path, tools_dir: Path) -> None:
         try:
             print(f"[*] 下载 {base}{rel_path} ...", flush=True)
             _download_file(base + rel_path, arc)
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(arc) as zf:
-                zf.extractall(dest_dir)
+            _extract_zip(arc, dest_dir)
             arc.unlink(missing_ok=True)
             return
         except Exception as exc:
             last_err = exc
             arc.unlink(missing_ok=True)
+            Path(str(arc) + ".aria2").unlink(missing_ok=True)
             print(f"    [回退] 下载失败: {exc}", flush=True)
     raise RuntimeError(f"下载 SDK 组件失败 ({rel_path}): {last_err}")
 
@@ -447,6 +526,28 @@ def _setup_emulator_and_boot(tools_dir: Path, api_level: str, sysimg_url: str = 
     adb_bin = sdk_root / "platform-tools" / "adb"
     sysimg_dir = sdk_root / "system-images" / f"android-{api_level}" / "google_apis" / "x86_64"
 
+    pre_roots = [
+        p
+        for p in (
+            os.environ.get("ANDROID_HOME"),
+            os.environ.get("ANDROID_SDK_ROOT"),
+            "/usr/local/lib/android/sdk",
+        )
+        if p
+    ]
+    for pre_raw in dict.fromkeys(pre_roots):
+        pre = Path(pre_raw)
+        if not pre.is_dir() or pre.resolve() == sdk_root.resolve():
+            continue
+        pre_emu = pre / "emulator"
+        if (pre_emu / "emulator").is_file() and not (sdk_root / "emulator").exists():
+            (sdk_root / "emulator").symlink_to(pre_emu)
+            print(f"[*] 复用预装 Android Emulator: {pre_emu}", flush=True)
+        pre_pt = pre / "platform-tools"
+        if (pre_pt / "adb").is_file() and not (sdk_root / "platform-tools").exists():
+            (sdk_root / "platform-tools").symlink_to(pre_pt)
+            print(f"[*] 复用预装 platform-tools: {pre_pt}", flush=True)
+
     if not emu_bin.exists():
         _download_sdk_zip(_PINNED_EMULATOR_ZIP, sdk_root, tools_dir)
         _chmod_exec(sdk_root / "emulator")
@@ -459,9 +560,7 @@ def _setup_emulator_and_boot(tools_dir: Path, api_level: str, sysimg_url: str = 
         if sysimg_url:
             arc = tools_dir / "custom_sysimg.zip"
             _download_file(sysimg_url, arc)
-            sysimg_dir.parent.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(arc) as zf:
-                zf.extractall(sysimg_dir.parent)
+            _extract_zip(arc, sysimg_dir.parent)
             arc.unlink(missing_ok=True)
         else:
             rel = _resolve_sysimg_rel_path(api_level)
@@ -485,14 +584,14 @@ def _setup_emulator_and_boot(tools_dir: Path, api_level: str, sysimg_url: str = 
                 "abi.type=x86_64",
                 "hw.cpu.arch=x86_64",
                 "hw.cpu.ncore=4",
-                "hw.ramSize=2048",
+                "hw.ramSize=3072",
                 "hw.lcd.width=1080",
                 "hw.lcd.height=1920",
                 "hw.lcd.density=440",
                 "hw.keyboard=yes",
                 "hw.gpu.enabled=yes",
                 "hw.gpu.mode=auto",
-                "disk.dataPartition.size=2147483648",
+                "disk.dataPartition.size=4294967296",
             ]
         )
         + "\n",
@@ -512,6 +611,10 @@ def _setup_emulator_and_boot(tools_dir: Path, api_level: str, sysimg_url: str = 
             "-no-window",
             "-gpu",
             "swiftshader_indirect",
+            "-memory",
+            "3072",
+            "-cores",
+            "4",
             "-no-audio",
             "-no-boot-anim",
             "-no-snapshot-load",
@@ -522,18 +625,25 @@ def _setup_emulator_and_boot(tools_dir: Path, api_level: str, sysimg_url: str = 
         env=emu_env,
     )
     print(f"[*] 无头冷启动模拟器 {avd_name} ...", flush=True)
-    deadline = time.time() + 240
+    t_boot = time.time()
+    last_boot_log = t_boot
+    deadline = t_boot + 240
     while time.time() < deadline:
         if proc.poll() is not None:
+            _print_emulator_log_tail(emu_log)
             raise RuntimeError(f"模拟器进程提前退出 (code={proc.returncode})，请查看 /tmp/gric_emulator.log")
         state = str(_adb(str(adb_bin), "get-state")).strip()
         if state == "device":
             booted = str(_adb(str(adb_bin), "shell", "getprop", "sys.boot_completed")).strip()
             if booted == "1":
                 break
+        if time.time() - last_boot_log >= 15:
+            print(f"    等待模拟器启动中 ({int(time.time() - t_boot)}s, adb={state or 'none'}) ...", flush=True)
+            last_boot_log = time.time()
         time.sleep(3)
     else:
         proc.terminate()
+        _print_emulator_log_tail(emu_log)
         raise RuntimeError("模拟器启动超时（240s）")
 
     abilist = str(_adb(str(adb_bin), "shell", "getprop", "ro.product.cpu.abilist")).strip()
@@ -641,6 +751,62 @@ def _capture_heap_snapshots(adb_bin: str, snap_dir: Path, wait_sec: int = 120) -
     return snaps
 
 
+def _print_emulator_log_tail(emu_log: Path, lines: int = 40) -> None:
+    if not emu_log.is_file():
+        return
+    try:
+        tail = emu_log.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
+        print("--- emulator.log tail ---", flush=True)
+        for line in tail:
+            print(line, flush=True)
+        print("--- end emulator.log tail ---", flush=True)
+    except Exception:
+        pass
+
+
+def _dump_single_round(adb_bin: str, pid: str, snap_dir: Path, seq: int) -> list[Path]:
+    maps = str(_adb(adb_bin, "shell", "cat", f"/proc/{pid}/maps"))
+    regions: list[tuple[int, int]] = []
+    for line in maps.splitlines():
+        m = re.match(r"([0-9a-f]+)-([0-9a-f]+) (rw\S*) \S+ \S+ \S+\s*(.*)", line)
+        if m and "dalvik-main space" in m.group(4) and m.group(3).startswith("rw"):
+            regions.append((int(m.group(1), 16), int(m.group(2), 16)))
+    bs = 32 * 1048576
+    round_cap = 512 * 1048576
+    written = 0
+    files: list[Path] = []
+    for start, end in regions[:4]:
+        hi = end
+        while hi > start and written < round_cap:
+            lo = max(start, hi - bs)
+            hi = lo
+            skip = lo // 4096
+            cnt = (min(end, lo + bs) - lo) // 4096
+            try:
+                data = _adb(
+                    adb_bin,
+                    "exec-out",
+                    f"dd if=/proc/{pid}/mem bs=4096 skip={skip} count={cnt}",
+                    binary=True,
+                    timeout=120,
+                )
+            except Exception:
+                break
+            if isinstance(data, bytes) and data:
+                out_p = snap_dir / f"heap_{seq:03d}_{lo:x}.bin"
+                chunk = data[: cnt * 4096]
+                out_p.write_bytes(chunk)
+                files.append(out_p)
+                written += len(chunk)
+    return files
+
+
+def _trim_counter(counter: Counter[str], keep: int = 500) -> Counter[str]:
+    if len(counter) <= keep:
+        return counter
+    return Counter(dict(counter.most_common(keep)))
+
+
 def _cmd_auto_ci(args: argparse.Namespace) -> int:
     if platform.system() != "Linux":
         raise RuntimeError("auto-ci 模式仅支持带 /dev/kvm 的 Linux 环境")
@@ -666,51 +832,120 @@ def _cmd_auto_ci(args: argparse.Namespace) -> int:
         time.sleep(2)
         _adb(adb_bin, "wait-for-device")
 
-        with tempfile.TemporaryDirectory(prefix="gric_snaps_") as snap_tmp:
-            snaps = _capture_heap_snapshots(adb_bin, Path(snap_tmp), wait_sec=args.wait_sec)
+        found_secret = ""
+        verified_by = ""
+        seen_tier1: set[str] = set()
+        global_hex_counter: Counter[str] = Counter()
+        online_budget = 30
+        total_chunks = 0
+
+        print(f"[*] 启动领克 App: {LYNKCO_ACTIVITY}", flush=True)
+        _adb(adb_bin, "shell", "am", "start", "-n", LYNKCO_ACTIVITY)
+        pid_deadline = time.time() + 60
+        pid = None
+        while time.time() < pid_deadline:
+            pid = _app_main_pid(adb_bin)
+            if pid:
+                break
+            time.sleep(3)
+        if not pid:
             try:
                 logcat = str(_adb(adb_bin, "shell", "logcat", "-d", "-t", "3000"))
                 Path("/tmp/gric_logcat.txt").write_text(logcat, encoding="utf-8", errors="replace")
             except Exception:
                 pass
-            blobs = [p.read_bytes() for p in snaps if p.is_file()]
-            if not blobs:
-                raise RuntimeError("未能捕获到领克主进程堆快照，请检查 /tmp/gric_logcat.txt")
+            raise RuntimeError("未能检测到领克主进程启动，请检查 /tmp/gric_logcat.txt")
 
-        sts_hits: list[tuple[bytes, bytes, int]] = []
-        for blob in blobs:
-            for sts, off in extract_sts_candidates(blob):
-                sts_hits.append((sts, blob, off + len(sts)))
+        print(f"[*] 主进程 PID={pid}，尝试点击隐私协议（最多 30s）...", flush=True)
+        t_consent = time.time()
+        while time.time() - t_consent < 30:
+            if _app_main_pid(adb_bin) is None:
+                break
+            if _tap_consent(adb_bin):
+                break
+            time.sleep(2)
 
-        found_secret = verify_sts_self(sts_hits)
-        verified_by = "sts_self_verify" if found_secret else ""
+        with tempfile.TemporaryDirectory(prefix="gric_snaps_") as snap_tmp:
+            snap_dir = Path(snap_tmp)
+            try:
+                for round_idx in range(1, 6):
+                    cur_pid = _app_main_pid(adb_bin)
+                    if cur_pid is None:
+                        print(f"    [*] 第 {round_idx} 轮前主进程已退出，结束采样。", flush=True)
+                        break
+                    if round_idx >= 2:
+                        _tap_consent(adb_bin)
+                        time.sleep(12)
+                        cur_pid = _app_main_pid(adb_bin)
+                        if cur_pid is None:
+                            break
+                    round_files = _dump_single_round(adb_bin, cur_pid, snap_dir, round_idx)
+                    total_chunks += len(round_files)
+                    print(f"    [*] 第 {round_idx}/5 轮流式快照完成（{len(round_files)} 块，累计 {total_chunks} 块）", flush=True)
+                    new_tier1: list[str] = []
+                    for p in round_files:
+                        try:
+                            blob = p.read_bytes()
+                        finally:
+                            p.unlink(missing_ok=True)
+                        sts_hits = [(sts, blob, off + len(sts)) for sts, off in extract_sts_candidates(blob)]
+                        if sts_hits:
+                            hit = verify_sts_self(sts_hits)
+                            if hit:
+                                found_secret = hit
+                                verified_by = "sts_self_verify"
+                                break
+                        for cand in collect_cfg_anchor_candidates([blob]):
+                            if cand not in seen_tier1:
+                                seen_tier1.add(cand)
+                                new_tier1.append(cand)
+                        for m in HEX32_RE.finditer(blob):
+                            val = m.group(0).decode("ascii")
+                            global_hex_counter[val] += 1
+                        if len(global_hex_counter) > 5000:
+                            global_hex_counter = _trim_counter(global_hex_counter, keep=500)
+                    for p in round_files:
+                        p.unlink(missing_ok=True)
+                    if found_secret:
+                        break
+                    if new_tier1 and online_budget > 0:
+                        batch = new_tier1[:online_budget]
+                        print(f"    [*] 第 {round_idx} 轮新增 Tier1 锚点候选 {len(batch)} 个（剩余预算 {online_budget}）", flush=True)
+                        res1 = verify_candidates_online(batch, max_candidates=len(batch), delay_sec=0.35)
+                        online_budget -= int(res1.get("tested") or 0)
+                        if res1["found"]:
+                            found_secret = res1["secret"]
+                            verified_by = res1["verified_by"]
+                            break
+                        if res1["risk_stopped"]:
+                            raise RuntimeError(res1["stop_reason"])
+                global_hex_counter = _trim_counter(global_hex_counter, keep=500)
+            finally:
+                try:
+                    logcat = str(_adb(adb_bin, "shell", "logcat", "-d", "-t", "3000"))
+                    Path("/tmp/gric_logcat.txt").write_text(logcat, encoding="utf-8", errors="replace")
+                except Exception:
+                    pass
 
-        if not found_secret:
-            tier1 = collect_cfg_anchor_candidates(blobs)
-            print(f"[*] Tier1 配置对象锚点候选数：{len(tier1)}", flush=True)
-            res1 = verify_candidates_online(tier1, max_candidates=30, delay_sec=0.35)
-            if res1["found"]:
-                found_secret = res1["secret"]
-                verified_by = res1["verified_by"]
-            elif res1["risk_stopped"]:
-                raise RuntimeError(res1["stop_reason"])
+        if total_chunks == 0:
+            raise RuntimeError("未能捕获到领克主进程堆快照，请检查 /tmp/gric_logcat.txt")
 
         if not found_secret and args.har:
-            tier2 = collect_top_hex_candidates(blobs, limit=200)
-            har_hit = verify_candidates_with_har(tier2, Path(args.har))
+            tier2_har = [k for k, _ in global_hex_counter.most_common(200)]
+            har_hit = verify_candidates_with_har(tier2_har, Path(args.har))
             if har_hit:
                 found_secret = har_hit
                 verified_by = "har_offline_verify"
 
         if not found_secret:
-            tier3 = collect_top_hex_candidates(blobs, limit=30, exclude=set(collect_cfg_anchor_candidates(blobs)))
-            print(f"[*] Tier2 受限兜底候选数：{len(tier3)}", flush=True)
-            res3 = verify_candidates_online(tier3, max_candidates=30, delay_sec=0.35)
-            if res3["found"]:
-                found_secret = res3["secret"]
-                verified_by = res3["verified_by"]
-            elif res3["risk_stopped"]:
-                raise RuntimeError(res3["stop_reason"])
+            tier2 = [k for k, _ in global_hex_counter.most_common(500) if k not in seen_tier1][:30]
+            print(f"[*] Tier2 受限兜底候选数：{len(tier2)}", flush=True)
+            res2 = verify_candidates_online(tier2, max_candidates=30, delay_sec=0.35)
+            if res2["found"]:
+                found_secret = res2["secret"]
+                verified_by = res2["verified_by"]
+            elif res2["risk_stopped"]:
+                raise RuntimeError(res2["stop_reason"])
 
         if not found_secret:
             raise RuntimeError("已完成堆快照扫描与双接口签名校验，未命中有效 gricSecret（无明文泄露）。")

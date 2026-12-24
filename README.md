@@ -5,7 +5,7 @@
 > 1. **单设备互斥登录风险**：领克官方同一手机号账号仅允许**单设备在线**。使用 **直连协议方案**（Android 直连协议模式 / 全部 iOS 方案 / 自部署 Web 服务端）完成短信登录或 Token 续期后，会**顶掉**本机或其他设备上已登录的领克官方 App（影响远程控车、蓝牙钥匙、数字钥匙）；反之在官方 App 重新登录也会导致协议端失效。**主力控车安卓机请优先选择「Shizuku 控屏模式」（绝不互踢）**。
 > 2. **合规与责任边界**：本项目仅用于个人学习、移动端自动化技术研究与自用设备日常效率体验，与领克（Lynk & Co）及任何相关官方均无关联，严禁商用、代签牟利或闭源收费分发。**使用前请完整阅读文末[风险提示、免责声明、用户协议与开源声明](#风险提示免责声明用户协议与开源声明)**。
 
-领克 App 每日签到与帖子分享自动化开源工具集，全面覆盖 **Android 独立双模式正式签名 APK（`v1.1.1` · Shizuku 控屏 + 直连协议 + 多镜像在线 OTA）**、**iOS 零编译跨宿主全生态套件（`ios-v1.0.0` 正式版 · 免 Mac / 免开发者账号 / 永不掉签）**、**轻云签 · CloudCheck 开源自部署 Web 服务端（个人与家庭组方案 · Windows 独立窗口版 `win-v1.1.3` + Web 服务端 `server-v1.1.3` · 多镜像在线 OTA + 售后服务免费券定期巡检自动领取 + 只读车辆档案与可选 GRIC 实时车联 + Docker + Linux 虚拟机/WSL2 · 无支付商业模块 · 20 位 Ed25519 加密邀请码）** 以及 **Python 与 Termux 自动化脚本链路**。
+领克 App 每日签到与帖子分享自动化开源工具集，全面覆盖 **Android 独立双模式正式签名 APK（`v1.1.1` · Shizuku 控屏 + 直连协议 + 多镜像在线 OTA）**、**iOS 零编译跨宿主全生态套件（`ios-v1.0.0` 正式版 · 免 Mac / 免开发者账号 / 永不掉签）**、**轻云签 · CloudCheck 开源自部署 Web 服务端（个人与家庭组方案 · Windows 独立窗口版 `win-v1.1.4` + Web 服务端 `server-v1.1.4` · 多镜像在线 OTA + 售后服务免费券定期巡检自动领取 + 只读车辆档案与云端零明文 GRIC 提取/定时静默刷新 + Docker + Linux 虚拟机/WSL2 · 无支付商业模块 · 20 位 Ed25519 加密邀请码）** 以及 **Python 与 Termux 自动化脚本链路**。
 
 > **快速导航**：[一分钟选型速查](#一分钟看懂我该选哪套方案) · [立即下载与校验](#立即下载与校验清单) · [Android 使用手册](#android-独立双模式-apk-使用指南) · [iOS 使用手册](#ios-零编译全生态套件使用指南) · [高频排错 FAQ](#高频问题快速排错) · [Python 与 Termux](#python-与-termux-脚本链路) · [Web 服务端自部署与 AI 一键提示词](#轻云签-cloudcheck--开源自部署-web-服务端docker--linux-虚拟机--wsl2) · [更新日志](#版本更新日志) · [源码构建](#从源码构建与测试) · [风险与合规声明](#风险提示免责声明用户协议与开源声明)
 
@@ -75,19 +75,19 @@
   - **Quantumult X**：[`lynkco-auto.qx.conf`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco-auto.qx.conf)
   - **BoxJS 订阅**：[`lynkco.boxjs.json`](https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/ios/modules/lynkco.boxjs.json)
 
-### 轻云签 CloudCheck · Windows 独立窗口版（`win-v1.1.3`）
+### 轻云签 CloudCheck · Windows 独立窗口版（`win-v1.1.4`）
 
-- **国内免代理直连（腾讯 CNB Release，推荐）**：[`CloudCheck-win-v1.1.3-win64.exe`](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.3/CloudCheck-win-v1.1.3-win64.exe)
-- **全球官方源（GitHub Releases）**：[`CloudCheck-win-v1.1.3-win64.exe`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.3/CloudCheck-win-v1.1.3-win64.exe)（查看 [Release 说明页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.3) · [`SHA256SUMS.txt`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.3/SHA256SUMS.txt)）
+- **国内免代理直连（腾讯 CNB Release，推荐）**：[`CloudCheck-win-v1.1.4-win64.exe`](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.4/CloudCheck-win-v1.1.4-win64.exe)
+- **全球官方源（GitHub Releases）**：[`CloudCheck-win-v1.1.4-win64.exe`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.4/CloudCheck-win-v1.1.4-win64.exe)（查看 [Release 说明页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.4) · [`SHA256SUMS.txt`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.4/SHA256SUMS.txt)）
 - **在线 OTA 更新清单**：[`deploy/windows/update-manifest.json`](deploy/windows/update-manifest.json)
-- **文件校验**：`32,413,152` 字节（`30.91 MB`，Windows 10/11 64 位原生 Edge WebView2 独立窗口 + 托盘常驻 + 7 路多镜像在线 OTA + 售后服务免费券自动领取 + 只读车辆档案与可选 GRIC 实时车联）｜ SHA-256：`454e2ec95d597e5fb9ef3429c02dd5042e51a000f425fb93e7835d2e71a9bea9`
+- **文件校验**：`32,443,485` 字节（`30.94 MB`，Windows 10/11 64 位原生 Edge WebView2 独立窗口 + 托盘常驻 + 7 路多镜像在线 OTA + 售后服务免费券自动领取 + 只读车辆档案与云端零明文 GRIC 提取/定时静默刷新）｜ SHA-256：`3a87d4af726f0a5c64149e79a3696f325cc81be6158a2d8f71807876b495dd97`
 
-### 轻云签 CloudCheck · Web 服务端 OTA 归档包（`server-v1.1.3`）
+### 轻云签 CloudCheck · Web 服务端 OTA 归档包（`server-v1.1.4`）
 
-- **国内免代理直连（腾讯 CNB Release，推荐）**：[`cloudcheck-server-server-v1.1.3.tar.gz`](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.3/cloudcheck-server-server-v1.1.3.tar.gz)
-- **全球官方源（GitHub Releases）**：[`cloudcheck-server-server-v1.1.3.tar.gz`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.3/cloudcheck-server-server-v1.1.3.tar.gz)（查看 [Release 说明页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/server-v1.1.3) · [`SHA256SUMS.txt`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.3/SHA256SUMS.txt)）
+- **国内免代理直连（腾讯 CNB Release，推荐）**：[`cloudcheck-server-server-v1.1.4.tar.gz`](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.4/cloudcheck-server-server-v1.1.4.tar.gz)
+- **全球官方源（GitHub Releases）**：[`cloudcheck-server-server-v1.1.4.tar.gz`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.4/cloudcheck-server-server-v1.1.4.tar.gz)（查看 [Release 说明页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/server-v1.1.4) · [`SHA256SUMS.txt`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.4/SHA256SUMS.txt)）
 - **在线 OTA 更新清单**：[`server/update-manifest.json`](server/update-manifest.json)
-- **文件校验**：`270,455` 字节（`0.26 MB`，Python 3.12+ 确定性服务端更新包）｜ SHA-256：`3c6a5bcc9bc8f64f2417803ad14fa7466dc44b5fbbae9239dbeee71d83aa58c3`
+- **文件校验**：`285,158` 字节（`0.27 MB`，Python 3.12+ 确定性服务端更新包）｜ SHA-256：`62930d3059a77d3085e900e9c7625a40382353ef8005b88059f0b3de2fb75985`
 
 ---
 
@@ -282,11 +282,11 @@ INSTALL_DIR=/opt/cloudcheck sudo -E bash scripts/vm/setup_linux_vm.sh
 
 ### 方式三：Windows 独立窗口版（`.exe` · Edge WebView2 + 托盘常驻）
 
-面向不想安装 Python / Docker / WSL2 的 Windows 10/11 用户，提供原生 **Edge WebView2** 独立桌面窗口 + 系统托盘常驻便携版：[`CloudCheck-win-v1.1.3-win64.exe`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.3/CloudCheck-win-v1.1.3-win64.exe)（国内直连：[腾讯 CNB Release](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.3/CloudCheck-win-v1.1.3-win64.exe) ｜ `32,413,152` 字节 ｜ SHA-256：`454e2ec95d597e5fb9ef3429c02dd5042e51a000f425fb93e7835d2e71a9bea9` ｜ [Release 页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.3)）。双击即打开 `1180×780` 独立应用窗口，自动生成 `.env.server`、静默提取官方 CDN 签名密钥并持久化会话到 `data/webview_data`；托盘支持开机静默自启（`--silent`）、启动时静默到托盘、关闭窗口最小化到托盘、重复双击唤醒已隐藏窗口、局域网/家庭组访问热切换与 7 路多镜像应用内在线 OTA。
+面向不想安装 Python / Docker / WSL2 的 Windows 10/11 用户，提供原生 **Edge WebView2** 独立桌面窗口 + 系统托盘常驻便携版：[`CloudCheck-win-v1.1.4-win64.exe`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.4/CloudCheck-win-v1.1.4-win64.exe)（国内直连：[腾讯 CNB Release](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.4/CloudCheck-win-v1.1.4-win64.exe) ｜ `32,443,485` 字节 ｜ SHA-256：`3a87d4af726f0a5c64149e79a3696f325cc81be6158a2d8f71807876b495dd97` ｜ [Release 页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.4)）。双击即打开 `1180×780` 独立应用窗口，自动生成 `.env.server`、静默提取官方 CDN 签名密钥并持久化会话到 `data/webview_data`；托盘支持开机静默自启（`--silent`）、启动时静默到托盘、关闭窗口最小化到托盘、重复双击唤醒已隐藏窗口、局域网/家庭组访问热切换与 7 路多镜像应用内在线 OTA。
 
 - **本机一键源码打包（含 `--check-runtime` 与真机 `.exe` 烟测）**：
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.3 -TagName win-v1.1.3
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.4 -TagName win-v1.1.4
 # 国内网络加速安装打包依赖：附加 -PipIndexUrl https://mirrors.aliyun.com/pypi/simple/
 ```
 
@@ -336,6 +336,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Versio
 ---
 
 ## 版本更新日志
+
+- **[`win-v1.1.4`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.4) / [`server-v1.1.4`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/server-v1.1.4)（轻云签 CloudCheck · 云端零明文 GRIC 提取、静默定时车联刷新与 BuildKit OTA 修复）**：
+  - **GRIC 实时车联密钥云端零明文提取（L2 一键自动回收 + L1 免 PAT 加密粘贴）**：新增 `X25519 + HKDF-SHA256 + AES-256-GCM` 一次性内存密文信封（`CCSEAL1.`，30 分钟自动销毁、用完即毁），配套 GitHub Actions 无头 KVM 模拟器工作流 `.github/workflows/extract-gric-secret.yml` 与无 HAR 双接口验签自证（`get/token` + `favorite-vehicles` `00A06` 判定），GitHub 日志与 Artifact 全程零明文，公网服务器与本地 Windows 均无需反向回调。
+  - **车辆档案与 GRIC 车联静默定时刷新（12V 蓄电池安全）**：默认关闭，支持 `2/6/12/24` 小时刷新间隔（默认 `6h`），全程零唤醒车辆、零 `run_logs` 与常规推送打扰，失败 30 分钟退避并接入全局熔断。
+  - **网关与升级稳定性修复**：强制 `X-DEVICE-ID >= 18` 字符避免触发 GRIC 网关 `00A02` 拦截；`scripts/server/docker_ota_upgrade.sh` 重建前刷新文件时间戳以规避 Docker BuildKit `mtime=0` 陈旧缓存；Windows 桌面版 `32,443,485` 字节（`SHA-256: 3a87d4af726f0a5c64149e79a3696f325cc81be6158a2d8f71807876b495dd97`），Web 服务端归档包 `285,158` 字节（`SHA-256: 62930d3059a77d3085e900e9c7625a40382353ef8005b88059f0b3de2fb75985`）。
 
 - **[`win-v1.1.3`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.3) / [`server-v1.1.3`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/server-v1.1.3)（轻云签 CloudCheck · 只读车辆档案、账户扩展与可选 GRIC 实时车联）**：
   - **直连车辆档案与账户扩展（零额外密钥，现有 Token 直接可用）**：接入 8 个只读接口，展示车主认证、脱敏 VIN、车型外观配置、SIM 实名状态、会员等级、即将过期能量与卡券/勋章计数，严格剥离手机号、证件号、邮箱、实名与原始 VIN 等隐私字段；同步提供命令行离线预演入口 `python -m src.lynkco.vehicle --dry-run`。

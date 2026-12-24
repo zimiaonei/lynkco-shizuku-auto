@@ -348,6 +348,14 @@ class TestVehicleServerIntegration(unittest.TestCase):
         self.assertIn("sec-gric-secret", adm_html)
         self.assertIn("btn-gric-auto-extract", adm_html)
         self.assertIn("gric-unseal-form", adm_html)
+        self.assertIn('id="gric-extract-section"', adm_html)
+        self.assertIn('id="gric-sysimg-api"', adm_html)
+        self.assertIn('command="--copy"', adm_html)
+        self.assertIn('commandfor="gric-pub-key-out"', adm_html)
+        self.assertIn('commandfor="gric-nonce-out"', adm_html)
+        self.assertIn('"#gric"', adm_js)
+        self.assertIn("CommandEvent", adm_js)
+        self.assertIn('"31"', adm_js)
         self.assertNotIn("onclick=", idx_html.lower())
         self.assertNotIn("onclick=", adm_html.lower())
         self.assertNotIn(".innerHTML", app_js)
@@ -461,6 +469,8 @@ class TestVehicleServerIntegration(unittest.TestCase):
         self.assertEqual(r_m.status_code, 200, r_m.text)
         m_sess = r_m.json()["session"]
         self.assertEqual(m_sess["state"], "awaiting_paste")
+        self.assertRegex(m_sess["job_nonce"], r"^[0-9a-f]{16}$")
+        self.assertEqual(m_sess["sysimg_api"], "31")
         sealed_l1 = seal_gric_payload(
             m_sess["sealed_pub_key"],
             {"gricSecret": extracted_secret, "apkVersion": "4.3.3", "verifiedBy": "online_dual_probe_no_har"},
@@ -503,11 +513,14 @@ class TestVehicleServerIntegration(unittest.TestCase):
             "/api/admin/secrets/gric-extract/start",
             cookies=cookies,
             headers=csrf_hdr,
-            json={"mode": "auto", "sysimg_api": "33"},
+            json={"mode": "auto"},
         )
         self.assertEqual(r_auto.status_code, 200, r_auto.text)
         a_sess = r_auto.json()["session"]
         self.assertEqual(a_sess["state"], "queued")
+        self.assertEqual(a_sess["sysimg_api"], "31")
+        self.assertRegex(a_sess["job_nonce"], r"^[0-9a-f]{16}$")
+        self.assertTrue(a_sess["bg_polling"])
 
         secret_l2 = "1234567890abcdefabcdef0123456789"
         sealed_l2 = seal_gric_payload(
@@ -559,6 +572,117 @@ class TestVehicleServerIntegration(unittest.TestCase):
         self.assertNotIn(gh_pat, r_poll.text)
         self.assertEqual(self.secrets_svc.get_secrets()["gricSecret"], secret_l2)
         self.assertEqual(http_sess.delete.call_count, 1)
+        app.state.gric_extract_svc.stop_background_poller()
+
+    def test_admin_gric_extract_background_poller_and_single_sanitized_alert(self) -> None:
+        gh_pat = "github_pat_BG_POLL_TEST_0123456789ABCDEF"
+        secret_bg = "fedcba98765432100123456789abcdef"
+        http_sess = MagicMock()
+        app = create_app(
+            self.cfg,
+            clock=self.clock,
+            session_factory=lambda: http_sess,
+            start_scheduler=False,
+        )
+        svc = app.state.gric_extract_svc
+        svc._bg_poll_interval_sec = 0.05
+        tray_events: list[str] = []
+        svc.set_result_callback(tray_events.append)
+        alert_mock = MagicMock()
+        svc.admin_alert = alert_mock
+
+        client = TestClient(app, base_url="https://testserver")
+        cookies, csrf_hdr = _admin_cookies(self.crypto, self.clock)
+        r_cfg = client.put(
+            "/api/admin/secrets/gric-extract/config",
+            cookies=cookies,
+            headers=csrf_hdr,
+            json={"github_repo": "zimiaonei/lynkco-shizuku-auto", "github_ref": "master", "github_pat": gh_pat},
+        )
+        self.assertEqual(r_cfg.status_code, 200, r_cfg.text)
+
+        created_iso = self.clock().isoformat()
+        state_holder: dict[str, str] = {"pub": "", "nonce": "", "zip": ""}
+        zip_holder: dict[str, bytes] = {}
+
+        def _gh_get(url, **kwargs):
+            if url.endswith("/runs"):
+                return _mock_resp(
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 99002,
+                                "created_at": created_iso,
+                                "status": "completed",
+                                "conclusion": "success",
+                                "html_url": "https://github.com/zimiaonei/lynkco-shizuku-auto/actions/runs/99002",
+                            }
+                        ]
+                    }
+                )
+            if url.endswith("/99002/artifacts"):
+                art_name = f"gric-sealed-{state_holder['nonce']}"
+                zb = zip_holder.get("bytes", b"")
+                return _mock_resp({"artifacts": [{"id": 882, "name": art_name, "size_in_bytes": len(zb)}]})
+            if url.endswith("/artifacts/882/zip"):
+                zr = MagicMock()
+                zr.status_code = 200
+                zr.content = zip_holder.get("bytes", b"")
+                return zr
+            raise AssertionError(f"Unexpected GH GET: {url}")
+
+        http_sess.post.return_value = _mock_resp({}, 204)
+        http_sess.get.side_effect = _gh_get
+        http_sess.delete.return_value = _mock_resp({}, 204)
+
+        try:
+            # 预先将默认返回设为空；先启动会话获得 pub/nonce 再构建密文包
+            r_start = client.post(
+                "/api/admin/secrets/gric-extract/start",
+                cookies=cookies,
+                headers=csrf_hdr,
+                json={"mode": "auto", "sysimg_api": "34"},
+            )
+            self.assertEqual(r_start.status_code, 200, r_start.text)
+            sess = r_start.json()["session"]
+            self.assertEqual(sess["sysimg_api"], "34")
+            self.assertRegex(sess["job_nonce"], r"^[0-9a-f]{16}$")
+            state_holder["pub"] = sess["sealed_pub_key"]
+            state_holder["nonce"] = sess["job_nonce"]
+            sealed_bg = seal_gric_payload(
+                sess["sealed_pub_key"],
+                {"gricSecret": secret_bg, "apkVersion": "4.3.3", "verifiedBy": "online_dual_probe_no_har"},
+                job_nonce=sess["job_nonce"],
+            )
+            zbuf = io.BytesIO()
+            with zipfile.ZipFile(zbuf, "w") as zf:
+                zf.writestr(
+                    f"gric-sealed-{sess['job_nonce']}.json",
+                    json.dumps({"sealed_envelope": sealed_bg}),
+                )
+            zip_holder["bytes"] = zbuf.getvalue()
+
+            # 不手动调用 /status?poll=1，等待后台线程自动回收与告警
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if alert_mock.send_alert.call_count >= 1 and tray_events:
+                    break
+                time.sleep(0.03)
+
+            st = svc.get_status(poll=False)
+            self.assertEqual(st["session"]["state"], "completed")
+            self.assertFalse(st["session"]["bg_polling"])
+            self.assertEqual(self.secrets_svc.get_secrets()["gricSecret"], secret_bg)
+            self.assertEqual(http_sess.delete.call_count, 1)
+            self.assertEqual(alert_mock.send_alert.call_count, 1)
+            call_args = alert_mock.send_alert.call_args.args
+            combined_alert = f"{call_args[0]} {call_args[1]}"
+            self.assertNotIn(secret_bg, combined_alert)
+            self.assertNotIn(gh_pat, combined_alert)
+            self.assertEqual(len(tray_events), 1)
+            self.assertNotIn(secret_bg, tray_events[0])
+        finally:
+            svc.stop_background_poller()
 
 
 if __name__ == "__main__":

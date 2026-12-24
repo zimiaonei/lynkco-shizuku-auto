@@ -95,6 +95,7 @@
     "#accounts": "tab-adm-accounts",
     "#system": "tab-adm-system",
     "#ota": "tab-adm-system",
+    "#gric": "tab-adm-system",
   };
   const TAB_TO_HASH = {
     "tab-adm-invites": "#invites",
@@ -127,6 +128,9 @@
       if (h === "#ota") {
         const card = document.getElementById("ota-update-card");
         if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+      } else if (h === "#gric") {
+        const sec = document.getElementById("gric-extract-section");
+        if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
       }
     }
   }
@@ -1183,18 +1187,106 @@
       });
     }
 
-    // GRIC 密钥云端自动提取（L2 一键 / L1 免 Token 一次性 X25519 信封）
+    // 声明式剪贴板复制按钮（Invoker Commands + 渐进降级 + 状态气泡）
+    const copyTimers = new WeakMap();
+    let lastCopyMessage = "";
+
+    function legacyCopyText(text) {
+      const prevFocus = document.activeElement;
+      const field = document.createElement("textarea");
+      field.value = text;
+      field.setAttribute("readonly", "");
+      field.style.position = "fixed";
+      field.style.insetBlockStart = "0";
+      field.style.opacity = "0";
+      document.body.append(field);
+      field.select();
+      try {
+        return document.execCommand("copy");
+      } catch {
+        return false;
+      } finally {
+        field.remove();
+        if (prevFocus && typeof prevFocus.focus === "function") {
+          prevFocus.focus({ preventScroll: true });
+        }
+      }
+    }
+
+    function reportCopyFeedback(button, ok) {
+      const tip = button.nextElementSibling;
+      clearTimeout(copyTimers.get(button));
+      button.removeAttribute("data-copied");
+      button.removeAttribute("data-failed");
+      let msg = ok ? "已复制" : "复制失败";
+      if (msg === lastCopyMessage) msg += "\u00A0";
+      lastCopyMessage = msg;
+      if (tip) tip.textContent = "";
+      void button.offsetWidth;
+      button.setAttribute(ok ? "data-copied" : "data-failed", "");
+      requestAnimationFrame(() => {
+        if (tip) tip.textContent = msg;
+      });
+      copyTimers.set(
+        button,
+        setTimeout(() => {
+          button.removeAttribute("data-copied");
+          button.removeAttribute("data-failed");
+          if (tip) tip.textContent = "";
+        }, 2000)
+      );
+    }
+
+    async function copyFromTarget(button, target) {
+      if (!button || !target) return;
+      const text = target.matches("input, textarea")
+        ? String(target.value || "")
+        : String(target.innerText || "").trim();
+      if (!text) return;
+      try {
+        if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+          throw new Error("clipboard_unavailable");
+        }
+        await navigator.clipboard.writeText(text);
+        reportCopyFeedback(button, true);
+      } catch {
+        reportCopyFeedback(button, legacyCopyText(text));
+      }
+    }
+
+    document.addEventListener(
+      "command",
+      (event) => {
+        if (event.command === "--copy" && event.source && event.target) {
+          copyFromTarget(event.source, event.target);
+        }
+      },
+      true
+    );
+    if (!("CommandEvent" in window)) {
+      document.addEventListener("click", (event) => {
+        if (event.defaultPrevented) return;
+        const button = event.target.closest('button[command="--copy"]');
+        if (!button) return;
+        const target = document.getElementById(button.getAttribute("commandfor") || "");
+        if (target) copyFromTarget(button, target);
+      });
+    }
+
+    // GRIC 密钥云端自动提取（L2 一键后台自动回收 / L1 免 Token 一次性 X25519 信封）
     const gricAutoBtn = document.getElementById("btn-gric-auto-extract");
     if (gricAutoBtn) {
       gricAutoBtn.addEventListener("click", async () => {
         gricAutoBtn.disabled = true;
+        const apiSelect = document.getElementById("gric-sysimg-api");
+        const sysimgApi = (apiSelect && apiSelect.value) ? apiSelect.value : "31";
         try {
           const res = await apiFetch("/api/admin/secrets/gric-extract/start", {
             method: "POST",
-            body: JSON.stringify({ mode: "auto", sysimg_api: "33" }),
+            body: JSON.stringify({ mode: "auto", sysimg_api: sysimgApi }),
           });
           renderGricExtractState(res);
-          showToast("已派发云端无头模拟器提取任务，正在自动轮询进度…", "success");
+          showToast("已派发云端无头模拟器提取任务（可关闭此页，后台将自动回收加密入库）", "success");
         } catch (err) {
           const detailsEl = document.getElementById("gric-gh-config-details");
           if (detailsEl && err.message && err.message.includes("PAT")) {

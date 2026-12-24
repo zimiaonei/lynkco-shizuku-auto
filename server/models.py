@@ -971,7 +971,7 @@ class AdminGricExtractConfigRequest(BaseModel):
 
 class AdminGricExtractStartRequest(BaseModel):
     mode: Literal["auto", "manual"] = "auto"
-    sysimg_api: Literal["33", "31", "30"] = "33"
+    sysimg_api: Literal["31", "30", "34", "33"] = "31"
     apk_version: str = ""
 
     @field_validator("apk_version")

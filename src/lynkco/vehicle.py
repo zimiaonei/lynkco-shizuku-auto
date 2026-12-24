@@ -33,10 +33,12 @@ import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import ipaddress
 import json
 import sys
 import time
 from typing import Any, Mapping
+from urllib.parse import urlparse
 import uuid
 
 from loguru import logger
@@ -63,6 +65,42 @@ GRIC_BASE_URL = "https://gric-hf-api.geely.com"
 GRIC_API_BASE_URL = "https://gric-api.geely.com"
 GRIC_DEFAULT_APP_ID = "GEELYCNCH001M0001"
 GRIC_DEFAULT_APP_VERSION = "4.2.6"
+_ALLOWED_TSP_HOST_SUFFIXES = (".geely.com", ".lynkco.com", ".lynkco.com.cn")
+
+
+def _resolve_safe_tsp_host(raw_host: Any) -> str:
+    """校验车辆下发的 `tspHost` 是否为合法的吉利/领克 HTTPS 网关域名，防 SSRF 回退默认域名。"""
+    if not isinstance(raw_host, str):
+        return GRIC_BASE_URL
+    cleaned = raw_host.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        return GRIC_BASE_URL
+    candidate = cleaned if "://" in cleaned else f"https://{cleaned}"
+    try:
+        parsed = urlparse(candidate)
+    except ValueError:
+        return GRIC_BASE_URL
+    if (
+        parsed.scheme.lower() != "https"
+        or parsed.username
+        or parsed.password
+        or parsed.port not in (None, 443)
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        return GRIC_BASE_URL
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host:
+        return GRIC_BASE_URL
+    try:
+        ipaddress.ip_address(host)
+        return GRIC_BASE_URL
+    except ValueError:
+        pass
+    if not any(host.endswith(sfx) and len(host) > len(sfx) for sfx in _ALLOWED_TSP_HOST_SUFFIXES):
+        return GRIC_BASE_URL
+    return f"https://{host}"
 
 # 车辆头静态加密参数（与参考实现 geely_gric.py 一致，可经 GEELY_VEH_AES_KEY / GEELY_VEH_AES_IV 覆盖）
 DEFAULT_VEH_AES_KEY = "2cd8bafdd1c4789a"
@@ -400,6 +438,9 @@ def _build_gric_headers(
     vehicle_identifier: str = "",
     vehicle_series: str = "",
     vehicle_brand: str = "LYNKCO",
+    tsp_platform: str = "2",
+    tenant_id: str = "LYNKCO",
+    sales_platform: str = "LYNKCO",
     accept_language: str = "zh_CN",
     app_id: str = GRIC_DEFAULT_APP_ID,
     app_version: str = GRIC_DEFAULT_APP_VERSION,
@@ -418,10 +459,10 @@ def _build_gric_headers(
         "x-device-model": "iPhone15,3",
         "x-device-os-version": "18.0",
         "x-platform": "iOS",
-        "x-sales-platform": "LYNKCO",
-        "x-tenant-id": "LYNKCO",
+        "x-sales-platform": str(sales_platform or "LYNKCO").strip() or "LYNKCO",
+        "x-tenant-id": str(tenant_id or "LYNKCO").strip() or "LYNKCO",
         "x-timestamp": str(int(ts_ms if ts_ms is not None else time.time() * 1000)),
-        "x-tsp-platform": "2",
+        "x-tsp-platform": str(tsp_platform or "2").strip() or "2",
         "x-vehicle-brand": vehicle_brand,
         "x-vehicle-identifier": vehicle_identifier,
         "x-vehicle-series": vehicle_series,
@@ -562,6 +603,10 @@ class GricTelematicsClient:
         vehicle_identifier: str = "",
         vehicle_series: str = "",
         vehicle_brand: str = "LYNKCO",
+        base_url: str = GRIC_BASE_URL,
+        tsp_platform: str = "2",
+        tenant_id: str = "LYNKCO",
+        sales_platform: str = "LYNKCO",
         session: requests.Session | None = None,
     ) -> None:
         if not authorization:
@@ -578,6 +623,10 @@ class GricTelematicsClient:
         self.vehicle_identifier = str(vehicle_identifier or "").strip()
         self.vehicle_series = str(vehicle_series or "").strip()
         self.vehicle_brand = str(vehicle_brand or "LYNKCO").strip() or "LYNKCO"
+        self.base_url = _resolve_safe_tsp_host(base_url)
+        self.tsp_platform = str(tsp_platform or "2").strip() or "2"
+        self.tenant_id = str(tenant_id or "LYNKCO").strip() or "LYNKCO"
+        self.sales_platform = str(sales_platform or "LYNKCO").strip() or "LYNKCO"
         self.session = session if session is not None else requests.Session()
 
     @staticmethod
@@ -641,11 +690,12 @@ class GricTelematicsClient:
         method: str,
         path: str,
         *,
-        base_url: str = GRIC_BASE_URL,
+        base_url: str | None = None,
         query: str = "",
         body: str = "",
     ) -> dict[str, Any]:
-        url = base_url + path + (f"?{query}" if query else "")
+        target_base = (base_url or self.base_url or GRIC_BASE_URL).rstrip("/")
+        url = target_base + path + (f"?{query}" if query else "")
 
         def _make_headers() -> dict[str, str]:
             hdrs = _build_gric_headers(
@@ -654,6 +704,9 @@ class GricTelematicsClient:
                 vehicle_identifier=self.vehicle_identifier,
                 vehicle_series=self.vehicle_series,
                 vehicle_brand=self.vehicle_brand,
+                tsp_platform=self.tsp_platform,
+                tenant_id=self.tenant_id,
+                sales_platform=self.sales_platform,
             )
             hdrs["x-signature"] = build_gric_signature(
                 method,
@@ -704,20 +757,39 @@ class GricTelematicsClient:
 
 
 def _format_ts(val: Any) -> str:
-    if val is None or val == "":
+    if val is None or val == "" or isinstance(val, bool):
         return ""
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        sec = float(val) / 1000.0 if float(val) > 10_000_000_000 else float(val)
+    num: float | None = None
+    if isinstance(val, (int, float)):
+        num = float(val)
+    elif isinstance(val, str):
+        cleaned = val.strip()
+        if cleaned.isdigit() and len(cleaned) in (10, 13):
+            num = float(cleaned)
+        else:
+            return cleaned
+    if num is not None:
+        sec = num / 1000.0 if num > 10_000_000_000 else num
         if sec > 0:
             return datetime.fromtimestamp(sec, tz=_SHANGHAI_TZ).isoformat()
         return ""
     return str(val).strip()
 
 
+def _first_mapping(mapping: Mapping[str, Any] | None, *keys: str) -> Mapping[str, Any]:
+    if not isinstance(mapping, Mapping):
+        return {}
+    for k in keys:
+        val = mapping.get(k)
+        if isinstance(val, Mapping):
+            return val
+    return {}
+
+
 def _extract_tire(mapping: Mapping[str, Any] | None, prefix: str) -> dict[str, Any]:
     if not isinstance(mapping, Mapping):
-        return {"pressure_bar": None, "temp_c": None, "warning": None}
-    pressure = _safe_float(
+        return {"pressure_bar": None, "pressure_kpa": None, "temp_c": None, "warning": None}
+    raw_pressure = _safe_float(
         _first_present(
             mapping,
             f"tyreStatus{prefix}",
@@ -726,6 +798,11 @@ def _extract_tire(mapping: Mapping[str, Any] | None, prefix: str) -> dict[str, A
             f"tirePressure{prefix}",
         )
     )
+    pressure_bar: float | None = raw_pressure
+    pressure_kpa: float | None = None
+    if raw_pressure is not None and raw_pressure > 20.0:
+        pressure_kpa = round(raw_pressure, 1)
+        pressure_bar = round(raw_pressure / 100.0, 2)
     temp = _safe_float(
         _first_present(
             mapping,
@@ -741,7 +818,8 @@ def _extract_tire(mapping: Mapping[str, Any] | None, prefix: str) -> dict[str, A
         f"tyreStatusWarning{prefix}",
     )
     return {
-        "pressure_bar": pressure,
+        "pressure_bar": pressure_bar,
+        "pressure_kpa": pressure_kpa,
         "temp_c": temp,
         "warning": _safe_str(warning) if warning is not None else None,
     }
@@ -750,50 +828,84 @@ def _extract_tire(mapping: Mapping[str, Any] | None, prefix: str) -> dict[str, A
 def parse_gric_vehicle_status(payload: Mapping[str, Any] | None) -> dict[str, Any]:
     """
     防御性解析 GRIC `/ms-vehicle-status/api/v2.0/vehicle/status/latest` 响应。
-    严禁保留原始 GPS 经纬度坐标（latitude / longitude）。
+    同时兼容旧版嵌套结构（`gric-hf-api`）与新版扁平结构（`gric-g-api` / `tspFramework=3`）。
+    严禁保留原始 GPS 经纬度坐标（latitude / longitude / altitude / direction）。
     """
     root = payload if isinstance(payload, Mapping) else {}
-    data = root.get("data") if isinstance(root.get("data"), Mapping) else root
-    vs = data.get("vehicleStatus") if isinstance(data.get("vehicleStatus"), Mapping) else data
-    basic = vs.get("basicVehicleStatus") if isinstance(vs.get("basicVehicleStatus"), Mapping) else {}
-    add = vs.get("additionalVehicleStatus") if isinstance(vs.get("additionalVehicleStatus"), Mapping) else {}
-    ev = add.get("electricVehicleStatus") if isinstance(add.get("electricVehicleStatus"), Mapping) else {}
-    safety = add.get("drivingSafetyStatus") if isinstance(add.get("drivingSafetyStatus"), Mapping) else {}
-    climate = add.get("climateStatus") if isinstance(add.get("climateStatus"), Mapping) else {}
-    maint = add.get("maintenanceStatus") if isinstance(add.get("maintenanceStatus"), Mapping) else {}
-    pos = vs.get("position") if isinstance(vs.get("position"), Mapping) else (
-        data.get("position") if isinstance(data.get("position"), Mapping) else {}
+    data = _first_mapping(root, "data") or root
+    vs = _first_mapping(data, "vehicleStatus") or data
+    basic = _first_mapping(vs, "basicVehicleStatus", "basic")
+    add = _first_mapping(vs, "additionalVehicleStatus")
+    ev = _first_mapping(add, "electricVehicleStatus") or _first_mapping(vs, "electricVehicleStatus")
+    bigdata = _first_mapping(vs, "bigdataVehicleStatus") or _first_mapping(add, "bigdataVehicleStatus")
+    running = _first_mapping(vs, "runningStatus") or _first_mapping(add, "runningStatus")
+    safety = _first_mapping(add, "drivingSafetyStatus") or _first_mapping(vs, "drivingSafetyStatus")
+    climate = _first_mapping(add, "climateStatus") or _first_mapping(vs, "climateStatus")
+    maint = (
+        _first_mapping(add, "maintenanceStatus", "additionalMaintenanceStatus")
+        or _first_mapping(vs, "additionalMaintenanceStatus", "maintenanceStatus")
+    )
+    pollution = _first_mapping(vs, "pollutionStatus") or _first_mapping(add, "pollutionStatus")
+    pos = (
+        _first_mapping(vs, "position")
+        or _first_mapping(basic, "position")
+        or _first_mapping(data, "position")
     )
 
     soc_pct = _safe_float(_first_present(ev, "chargeLevel", "soc", "batteryLevel", "evBatteryPct"))
+    if soc_pct is None:
+        soc_pct = _safe_float(_first_present(bigdata, "meterDisplaySoc", "soc"))
     if soc_pct is None:
         soc_pct = _safe_float(_first_present(basic, "chargeLevel", "soc"))
     ev_range_km = _safe_float(
         _first_present(ev, "distanceToEmptyOnBatteryOnly", "evDistanceToEmpty", "evRange")
     )
-    fuel_level_pct = _safe_float(_first_present(basic, "fuelLevelPct", "fuelLevel"))
+    if ev_range_km is None:
+        ev_range_km = _safe_float(_first_present(bigdata, "distanceToEmptyOnBatteryOnly"))
+    fuel_level_pct = _safe_float(_first_present(running, "fuelLevelPct"))
+    if fuel_level_pct is None:
+        fuel_level_pct = _safe_float(_first_present(basic, "fuelLevelPct", "fuelLevel"))
     if fuel_level_pct is None:
         fuel_level_pct = _safe_float(_first_present(maint, "fuelLevelPct"))
+    fuel_level_l = _safe_float(_first_present(running, "fuelLevel"))
     fuel_range_km = _safe_float(
-        _first_present(basic, "distanceToEmpty", "fuelRange", "distanceToEmptyOnFuelOnly")
+        _first_present(basic, "distanceToEmptyOnFuelOnly", "distanceToEmpty", "fuelRange")
     )
-    total_range_km = _safe_float(
-        _first_present(ev, "distanceToEmptyTotal", "totalRange")
-    )
+    total_range_km = _safe_float(_first_present(basic, "combinedDistanceToEmpty"))
+    if total_range_km is None:
+        total_range_km = _safe_float(_first_present(ev, "distanceToEmptyTotal", "totalRange"))
     if total_range_km is None:
         total_range_km = _safe_float(_first_present(basic, "distanceToEmpty", "totalRange"))
     odometer_km = _safe_float(_first_present(maint, "odometer", "mileage", "totalMileage"))
     if odometer_km is None:
         odometer_km = _safe_float(_first_present(basic, "odometer", "mileage"))
+    ev_odometer_km = _safe_float(_first_present(ev, "odometerOnBatteryOnly"))
+    avg_power_consumption = _safe_float(_first_present(ev, "averPowerConsumption"))
+    battery_12v = _safe_float(_first_present(maint, "voltage"))
+    hv_battery_temp_c = _safe_float(_first_present(bigdata, "batteryTemperature"))
+    hv_battery_voltage = _safe_float(_first_present(bigdata, "voltage"))
 
     charge_state = _safe_str(_first_present(ev, "chargerState", "chargeState", "chargingStatus"))
-    is_charging = None
-    if charge_state:
+    is_charging = _safe_bool(_first_present(ev, "isCharging"))
+    if is_charging is None and charge_state:
         cl = charge_state.lower()
         if cl in ("1", "2", "charging", "fast_charging", "slow_charging"):
             is_charging = True
         elif cl in ("0", "3", "4", "idle", "not_charging", "complete", "completed", "disconnected"):
             is_charging = False
+
+    power_kw = _safe_float(
+        _first_present(ev, "chargePower", "chargingPower", "acChargePower", "dcChargePower")
+    )
+    if power_kw is None and is_charging is True:
+        charge_u = _safe_float(_first_present(ev, "chargeUAct"))
+        charge_i = _safe_float(_first_present(ev, "chargeIAct"))
+        if charge_u is not None and charge_i is not None and charge_u > 0 and charge_i > 0:
+            power_kw = round(abs(charge_u * charge_i) / 1000.0, 2)
+
+    time_to_full_min = _safe_int(_first_present(ev, "timeToFullyCharged", "remainChargeTime"))
+    if time_to_full_min is not None and (time_to_full_min < 0 or time_to_full_min >= 2000):
+        time_to_full_min = None
 
     doors_map = {
         "driver": _safe_str(_first_present(safety, "doorOpenStatusDriver")),
@@ -825,14 +937,17 @@ def parse_gric_vehicle_status(payload: Mapping[str, Any] | None) -> dict[str, An
         elif ls in ("0", "unlocked", "false"):
             central_locked = False
 
-    raw_engine = _first_present(basic, "engineStatus", "ignitionStatus")
-    engine_running = None
-    if raw_engine is not None:
-        es = str(raw_engine).strip().lower()
-        if es in ("1", "2", "running", "on", "true", "engine_running"):
-            engine_running = True
-        elif es in ("0", "off", "stopped", "false", "engine_off"):
-            engine_running = False
+    engine_running = _safe_bool(_first_present(running, "engineEnableRunning"))
+    if engine_running is None:
+        raw_engine = _first_present(basic, "engineStatus", "ignitionStatus")
+        if raw_engine is not None:
+            es = str(raw_engine).strip().lower()
+            if es in ("1", "2", "running", "on", "true", "engine_running"):
+                engine_running = True
+            elif es in ("0", "off", "stopped", "false", "engine_off"):
+                engine_running = False
+
+    electric_park_brake = _safe_bool(_first_present(safety, "electricParkBrakeStatus"))
 
     raw_trunk = _first_present(safety, "trunkOpenStatus")
     raw_hood = _first_present(safety, "engineHoodOpenStatus", "hoodOpenStatus")
@@ -852,21 +967,26 @@ def parse_gric_vehicle_status(payload: Mapping[str, Any] | None) -> dict[str, An
             "soc_pct": soc_pct,
             "ev_range_km": ev_range_km,
             "fuel_level_pct": fuel_level_pct,
+            "fuel_level_l": fuel_level_l,
             "fuel_range_km": fuel_range_km,
             "total_range_km": total_range_km,
             "odometer_km": odometer_km,
+            "ev_odometer_km": ev_odometer_km,
+            "avg_power_consumption": avg_power_consumption,
+            "battery_12v": battery_12v,
+            "hv_battery_temp_c": hv_battery_temp_c,
+            "hv_battery_voltage": hv_battery_voltage,
         },
         "charging": {
             "status": charge_state or None,
             "is_charging": is_charging,
-            "power_kw": _safe_float(_first_present(ev, "chargePower", "chargingPower")),
-            "time_to_full_min": _safe_int(
-                _first_present(ev, "timeToFullyCharged", "remainChargeTime")
-            ),
+            "power_kw": power_kw,
+            "time_to_full_min": time_to_full_min,
         },
         "security": {
             "central_locked": central_locked,
             "engine_running": engine_running,
+            "electric_park_brake": electric_park_brake,
             "doors_open_count": doors_open_count,
             "windows_open_count": windows_open_count,
             "trunk_open": _is_open_state(str(raw_trunk)) if raw_trunk is not None else None,
@@ -884,6 +1004,7 @@ def parse_gric_vehicle_status(payload: Mapping[str, Any] | None) -> dict[str, An
         "climate": {
             "interior_temp_c": _safe_float(_first_present(climate, "interiorTemp", "insideTemp")),
             "exterior_temp_c": _safe_float(_first_present(climate, "exteriorTemp", "outsideTemp")),
+            "interior_humidity_pct": _safe_float(_first_present(pollution, "relHumSts")),
             "ac_on": _safe_bool(_first_present(climate, "airBlowerActive", "acOn", "climateOn")),
         },
         "maintenance": {
@@ -893,6 +1014,7 @@ def parse_gric_vehicle_status(payload: Mapping[str, Any] | None) -> dict[str, An
             "days_to_service": _safe_int(
                 _first_present(maint, "daysToService", "serviceRemainDays")
             ),
+            "oil_health_pct": _safe_float(_first_present(maint, "engineOilHealthLevel")),
         },
         "position": {
             "located": bool(has_lat and has_lng),
@@ -1029,7 +1151,7 @@ def _sanitize_vehicles(
                     {
                         "auth_status": _safe_str(sim.get("authStatus")),
                         "auth_result": _safe_str(sim.get("authResult")),
-                        "auth_date": _safe_str(sim.get("authDate")),
+                        "auth_date": _format_ts(sim.get("authDate")),
                         "owner_type": _safe_str(sim.get("ownerType")),
                         "category_name": _safe_str(sim.get("categoryName")),
                     }
@@ -1291,6 +1413,10 @@ def fetch_vehicle_and_profile_snapshot(
             else:
                 car_vin = _safe_str(chosen_car.get("vin"))
                 series_code = _safe_str(chosen_car.get("seriesCode"))
+                tsp_host = _resolve_safe_tsp_host(chosen_car.get("tspHost"))
+                tsp_platform = _safe_str(chosen_car.get("tspPlatform")) or "2"
+                tenant_id = _safe_str(chosen_car.get("tenantId")) or "LYNKCO"
+                vehicle_brand = _safe_str(chosen_car.get("brandCode")) or "LYNKCO"
                 veh_id_enc = encrypt_vehicle_identifier(car_vin) if car_vin else ""
                 veh_series_b64 = (
                     base64.b64encode(series_code.encode("utf-8")).decode("ascii")
@@ -1303,21 +1429,48 @@ def fetch_vehicle_and_profile_snapshot(
                     device_id=device_id,
                     vehicle_identifier=veh_id_enc,
                     vehicle_series=veh_series_b64,
+                    vehicle_brand=vehicle_brand,
+                    base_url=tsp_host,
+                    tsp_platform=tsp_platform,
+                    tenant_id=tenant_id,
                     session=sess,
                 )
+
+                def _gric_resp_error(resp_payload: Mapping[str, Any] | None) -> str:
+                    ec, em = _extract_code_and_msg(resp_payload)
+                    if ec and em:
+                        return redact_text(f"{ec}: {em}")[:140]
+                    return redact_text(em or ec or "业务返回非成功")[:140]
 
                 # vehicle-detail
                 try:
                     vd_resp = veh_client.get_vehicle_detail()
-                    endpoint_statuses["gric_vehicle_detail"] = {"ok": is_api_ok(vd_resp)}
                     vd_data = vd_resp.get("data") if isinstance(vd_resp.get("data"), Mapping) else {}
-                    gric_result["vehicle_detail"] = {
-                        "model_name": _safe_str(vd_data.get("modelName") or chosen_car.get("modelName")),
-                        "series_code": _safe_str(vd_data.get("seriesCode") or series_code),
-                        "plate_masked": mask_plate(vd_data.get("plateNo") or chosen_car.get("plateNo")),
-                        "color_name": _safe_str(vd_data.get("colorName") or vd_data.get("exteriorColorName")),
-                        "vin_masked": mask_vin(car_vin),
-                    }
+                    for secret_key in ("iccid", "imsi", "msisdn", "tboxId", "vin"):
+                        sec_val = _safe_str(vd_data.get(secret_key))
+                        if sec_val:
+                            register_secret_value(sec_val)
+                    if is_api_ok(vd_resp):
+                        endpoint_statuses["gric_vehicle_detail"] = {"ok": True}
+                        gric_result["vehicle_detail"] = {
+                            "model_name": _safe_str(vd_data.get("modelName") or chosen_car.get("modelName")),
+                            "item_name": _safe_str(vd_data.get("itemName") or chosen_car.get("itemName")),
+                            "series_code": _safe_str(vd_data.get("seriesCode") or series_code),
+                            "plate_masked": mask_plate(vd_data.get("plateNo") or chosen_car.get("plateNo")),
+                            "color_name": _safe_str(
+                                vd_data.get("colorName")
+                                or vd_data.get("exteriorColorName")
+                                or chosen_car.get("colorName")
+                                or chosen_car.get("appearanceName")
+                            ),
+                            "tsp_platform": tsp_platform,
+                            "vin_masked": mask_vin(car_vin),
+                        }
+                    else:
+                        endpoint_statuses["gric_vehicle_detail"] = {
+                            "ok": False,
+                            "error": _gric_resp_error(vd_resp),
+                        }
                 except Exception as exc:
                     endpoint_statuses["gric_vehicle_detail"] = {
                         "ok": False,
@@ -1327,8 +1480,14 @@ def fetch_vehicle_and_profile_snapshot(
                 # vehicle/status/latest
                 try:
                     vs_resp = veh_client.get_vehicle_status_latest()
-                    endpoint_statuses["gric_vehicle_status"] = {"ok": is_api_ok(vs_resp)}
-                    gric_result["vehicle_status"] = parse_gric_vehicle_status(vs_resp)
+                    if is_api_ok(vs_resp):
+                        endpoint_statuses["gric_vehicle_status"] = {"ok": True}
+                        gric_result["vehicle_status"] = parse_gric_vehicle_status(vs_resp)
+                    else:
+                        endpoint_statuses["gric_vehicle_status"] = {
+                            "ok": False,
+                            "error": _gric_resp_error(vs_resp),
+                        }
                 except Exception as exc:
                     endpoint_statuses["gric_vehicle_status"] = {
                         "ok": False,
@@ -1338,22 +1497,45 @@ def fetch_vehicle_and_profile_snapshot(
                 # messageCount
                 try:
                     mc_resp = veh_client.get_car_message_count()
-                    endpoint_statuses["gric_message_count"] = {"ok": is_api_ok(mc_resp)}
-                    mc_data = mc_resp.get("data")
-                    if isinstance(mc_data, Mapping):
-                        gric_result["unread_car_messages"] = _safe_int(
-                            _first_present(mc_data, "unreadCount", "unReadCount", "total", "count")
-                        )
+                    if is_api_ok(mc_resp):
+                        endpoint_statuses["gric_message_count"] = {"ok": True}
+                        mc_data = mc_resp.get("data")
+                        if isinstance(mc_data, Mapping):
+                            gric_result["unread_car_messages"] = _safe_int(
+                                _first_present(
+                                    mc_data,
+                                    "unreadCount",
+                                    "unReadCount",
+                                    "alarmsTotal",
+                                    "total",
+                                    "count",
+                                )
+                            )
+                        else:
+                            gric_result["unread_car_messages"] = _safe_int(mc_data)
                     else:
-                        gric_result["unread_car_messages"] = _safe_int(mc_data)
+                        endpoint_statuses["gric_message_count"] = {
+                            "ok": False,
+                            "error": _gric_resp_error(mc_resp),
+                        }
                 except Exception as exc:
                     endpoint_statuses["gric_message_count"] = {
                         "ok": False,
                         "error": redact_text(str(exc))[:140],
                     }
 
-                gric_result["status"] = "ok"
-                gric_result["message"] = "GRIC 实时车况采集完成（已自动剔除原始 GPS 坐标）。"
+                if endpoint_statuses.get("gric_vehicle_status", {}).get("ok"):
+                    gric_result["status"] = "ok"
+                    gric_result["message"] = "GRIC 实时车况采集完成（已自动剔除原始 GPS 坐标）。"
+                else:
+                    first_err = ""
+                    for ep_key in ("gric_vehicle_status", "gric_vehicle_detail", "gric_message_count"):
+                        ep_err = _safe_str((endpoint_statuses.get(ep_key) or {}).get("error"))
+                        if ep_err:
+                            first_err = ep_err
+                            break
+                    gric_result["status"] = "error"
+                    gric_result["message"] = f"GRIC 车况接口未返回有效数据：{first_err or '未知错误'}"
         except PermissionError as exc:
             msg = redact_text(str(exc))[:180]
             endpoint_statuses["gric_auth"] = {"ok": False, "error": msg}

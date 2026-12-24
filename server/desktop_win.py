@@ -604,6 +604,11 @@ class EmbeddedServerController:
             ota_svc.set_launch_args(self.launch_args)
             if self.on_request_restart is not None:
                 ota_svc.set_restart_callback(self.on_request_restart)
+        gric_svc = getattr(app.state, "gric_extract_svc", None)
+        if gric_svc is not None:
+            gric_svc.set_result_callback(
+                lambda msg: self.on_notify(msg) if self.on_notify is not None else None
+            )
         return app
 
     def set_restart_callback(self, callback: Callable[[], None] | None) -> None:
@@ -953,6 +958,9 @@ def run_tray(controller: EmbeddedServerController, *, open_browser: bool = True)
     def _open_admin(_icon=None, _item=None) -> None:
         webbrowser.open(controller.admin_url)
 
+    def _open_gric(_icon=None, _item=None) -> None:
+        webbrowser.open(f"{controller.admin_url}#gric")
+
     def _open_ota(_icon=None, _item=None) -> None:
         actions["check_update"](
             _icon,
@@ -992,6 +1000,7 @@ def run_tray(controller: EmbeddedServerController, *, open_browser: bool = True)
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(f"检查在线更新（v{DESKTOP_VERSION}）", _open_ota),
         pystray.MenuItem("刷新应用签名密钥（官方 CDN）", actions["refresh_secrets"]),
+        pystray.MenuItem("GRIC 车联密钥提取 (/admin#gric)", _open_gric),
         pystray.MenuItem("打开数据与配置目录", actions["open_data_dir"]),
         pystray.MenuItem("查看运行日志", actions["open_log_dir"]),
         pystray.Menu.SEPARATOR,
@@ -1082,6 +1091,9 @@ def run_desktop_window(
     def _show_admin(_icon=None, _item=None) -> None:
         show_and_focus_window(window, url=controller.admin_url)
 
+    def _show_gric(_icon=None, _item=None) -> None:
+        show_and_focus_window(window, url=f"{controller.admin_url}#gric")
+
     def _open_in_browser(_icon=None, _item=None) -> None:
         webbrowser.open(controller.local_url)
 
@@ -1142,6 +1154,7 @@ def run_desktop_window(
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(f"检查在线更新（v{DESKTOP_VERSION}）", _check_update_win),
         pystray.MenuItem("刷新应用签名密钥（官方 CDN）", actions["refresh_secrets"]),
+        pystray.MenuItem("GRIC 车联密钥提取 (/admin#gric)", _show_gric),
         pystray.MenuItem("打开数据与配置目录", actions["open_data_dir"]),
         pystray.MenuItem("查看运行日志", actions["open_log_dir"]),
         pystray.Menu.SEPARATOR,

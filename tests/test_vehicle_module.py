@@ -347,6 +347,309 @@ class TestVehicleModule(unittest.TestCase):
             rc = vehicle.main(["--dry-run"])
         self.assertEqual(rc, 0)
 
+    def test_resolve_safe_tsp_host_allowlist_and_ssrf_blocking(self) -> None:
+        self.assertEqual(
+            vehicle._resolve_safe_tsp_host("https://gric-g-api.geely.com"),
+            "https://gric-g-api.geely.com",
+        )
+        self.assertEqual(
+            vehicle._resolve_safe_tsp_host("gric-g-api.geely.com/"),
+            "https://gric-g-api.geely.com",
+        )
+        self.assertEqual(
+            vehicle._resolve_safe_tsp_host("https://tsp.lynkco.com.cn"),
+            "https://tsp.lynkco.com.cn",
+        )
+        for bad in (
+            "",
+            None,
+            "http://gric-g-api.geely.com",
+            "https://127.0.0.1",
+            "https://169.254.169.254",
+            "https://gric-g-api.geely.com:8443",
+            "https://user:pass@gric-g-api.geely.com",
+            "https://gric-g-api.geely.com/api",
+            "https://gric-g-api.geely.com?x=1",
+            "https://evilgeely.com",
+            "https://geely.com",
+            "https://attacker.example.com",
+            "https://gric-g-api.geely.com\r\nX-Inject: 1",
+        ):
+            self.assertEqual(vehicle._resolve_safe_tsp_host(bad), vehicle.GRIC_BASE_URL, msg=f"bad={bad!r}")
+
+    def test_parse_gric_v3_flat_schema_normalizes_tires_charging_and_strips_gps(self) -> None:
+        v3_payload = {
+            "code": "0",
+            "msg": "success",
+            "data": {
+                "updateTime": 1798124462029,
+                "basic": {
+                    "combinedDistanceToEmpty": "321",
+                    "distanceToEmpty": "222",
+                    "engineStatus": "1",
+                    "position": {
+                        "latitude": "31.234567",
+                        "longitude": "121.456789",
+                        "altitude": "18.2",
+                        "direction": "309",
+                    },
+                },
+                "bigdataVehicleStatus": {
+                    "batteryTemperature": "18.0",
+                    "distanceToEmptyOnBatteryOnly": "99",
+                    "meterDisplaySoc": "96.4",
+                    "voltage": "384",
+                },
+                "electricVehicleStatus": {
+                    "averPowerConsumption": "13.5",
+                    "chargeIAct": "25.2",
+                    "chargeLevel": "96.4",
+                    "chargeUAct": "214.0",
+                    "chargerState": "2",
+                    "distanceToEmptyOnBatteryOnly": "99",
+                    "odometerOnBatteryOnly": "16852.0",
+                    "timeToFullyCharged": "7",
+                },
+                "runningStatus": {
+                    "engineEnableRunning": "false",
+                    "fuelLevel": "13.8",
+                    "fuelLevelPct": "20",
+                },
+                "drivingSafetyStatus": {
+                    "centralLockingStatus": "1",
+                    "electricParkBrakeStatus": "1",
+                    "doorOpenStatusDriver": "0",
+                    "doorOpenStatusPassenger": "0",
+                    "doorOpenStatusDriverRear": "0",
+                    "doorOpenStatusPassengerRear": "0",
+                    "trunkOpenStatus": "0",
+                    "engineHoodOpenStatus": "0",
+                },
+                "climateStatus": {
+                    "airBlowerActive": "false",
+                    "exteriorTemp": "8.0",
+                    "interiorTemp": "12.1",
+                    "winStatusDriver": "2",
+                    "winStatusPassenger": "2",
+                    "winStatusDriverRear": "2",
+                    "winStatusPassengerRear": "2",
+                },
+                "pollutionStatus": {
+                    "relHumSts": "40.0",
+                },
+                "additionalMaintenanceStatus": {
+                    "daysToService": "25",
+                    "distanceToService": "0",
+                    "engineOilHealthLevel": "100",
+                    "odometer": "17527.0",
+                    "tyreStatusDriver": "254.005",
+                    "tyreStatusPassenger": "251.259",
+                    "tyreStatusDriverRear": "249.886",
+                    "tyreStatusPassengerRear": "249.886",
+                    "tyreTempDriver": "15.0",
+                    "tyreTempPassenger": "14.0",
+                    "tyreTempDriverRear": "13.0",
+                    "tyreTempPassengerRear": "13.0",
+                    "voltage": "14.3",
+                },
+            },
+        }
+        parsed = vehicle.parse_gric_vehicle_status(v3_payload)
+        self.assertEqual(parsed["energy"]["soc_pct"], 96.4)
+        self.assertEqual(parsed["energy"]["ev_range_km"], 99.0)
+        self.assertEqual(parsed["energy"]["fuel_level_pct"], 20.0)
+        self.assertEqual(parsed["energy"]["fuel_level_l"], 13.8)
+        self.assertEqual(parsed["energy"]["fuel_range_km"], 222.0)
+        self.assertEqual(parsed["energy"]["total_range_km"], 321.0)
+        self.assertEqual(parsed["energy"]["odometer_km"], 17527.0)
+        self.assertEqual(parsed["energy"]["ev_odometer_km"], 16852.0)
+        self.assertEqual(parsed["energy"]["avg_power_consumption"], 13.5)
+        self.assertEqual(parsed["energy"]["battery_12v"], 14.3)
+        self.assertEqual(parsed["energy"]["hv_battery_temp_c"], 18.0)
+        self.assertEqual(parsed["energy"]["hv_battery_voltage"], 384.0)
+        self.assertIs(parsed["charging"]["is_charging"], True)
+        self.assertEqual(parsed["charging"]["power_kw"], 5.39)
+        self.assertEqual(parsed["charging"]["time_to_full_min"], 7)
+        self.assertIs(parsed["security"]["central_locked"], True)
+        self.assertIs(parsed["security"]["engine_running"], False)
+        self.assertIs(parsed["security"]["electric_park_brake"], True)
+        self.assertEqual(parsed["security"]["doors_open_count"], 0)
+        self.assertEqual(parsed["security"]["windows_open_count"], 0)
+        self.assertEqual(parsed["tires"]["fl"]["pressure_bar"], 2.54)
+        self.assertEqual(parsed["tires"]["fl"]["pressure_kpa"], 254.0)
+        self.assertEqual(parsed["tires"]["fr"]["pressure_bar"], 2.51)
+        self.assertEqual(parsed["tires"]["rl"]["pressure_bar"], 2.5)
+        self.assertEqual(parsed["climate"]["interior_temp_c"], 12.1)
+        self.assertEqual(parsed["climate"]["exterior_temp_c"], 8.0)
+        self.assertEqual(parsed["climate"]["interior_humidity_pct"], 40.0)
+        self.assertEqual(parsed["maintenance"]["days_to_service"], 25)
+        self.assertEqual(parsed["maintenance"]["oil_health_pct"], 100.0)
+        self.assertIs(parsed["position"]["located"], True)
+        self.assertTrue(parsed["updated_at"])
+        dumped = json.dumps(parsed, ensure_ascii=False)
+        for forbidden in ("31.234567", "121.456789", "18.2", "309", "latitude", "longitude", "altitude", "direction"):
+            self.assertNotIn(forbidden, dumped)
+
+        # 验证 timeToFullyCharged 哨兵值 2047 归一化为 None
+        v3_sentinel = json.loads(json.dumps(v3_payload))
+        v3_sentinel["data"]["electricVehicleStatus"]["timeToFullyCharged"] = "2047"
+        self.assertIsNone(vehicle.parse_gric_vehicle_status(v3_sentinel)["charging"]["time_to_full_min"])
+
+    def test_fetch_snapshot_routes_dynamic_tsp_host_strips_hw_pii_and_formats_sim_date(self) -> None:
+        raw_vin = "L6T79999X9P555183"
+        future_exp = int(time.time()) + 86400 * 5
+        cached_jwt = _make_fake_jwt(future_exp)
+        captured: list[tuple[str, dict]] = []
+        session = MagicMock()
+
+        def _req(method, url, **kwargs):
+            hdrs = kwargs.get("headers") or {}
+            captured.append((url, dict(hdrs)))
+            if url.endswith("/auth/user/info"):
+                return _mock_resp({"code": "success", "data": {"displayName": "Owner"}})
+            if url.endswith("/app/member/service/memberInFo"):
+                return _mock_resp({"code": "success", "data": {"accountLevelVo": {"name": "V2"}}})
+            if url.endswith("/app/energy/expire"):
+                return _mock_resp({"code": "success", "data": {"point": 0, "expriedDate": ""}})
+            if url.endswith("/app/setUp/all/count"):
+                return _mock_resp({"code": "success", "data": {"couponCount": "17"}})
+            if url.endswith("/app/setUp/check/car/owner"):
+                return _mock_resp({"code": "success", "data": True})
+            if url.endswith("/app/car/afterSale/vehicleFile"):
+                return _mock_resp({"code": "success", "data": [{"vin": raw_vin, "vehicleTypeName": "07"}]})
+            if url.endswith("/app/car/vehicleFile"):
+                return _mock_resp({"code": "success", "data": []})
+            if url.endswith("/app/car/sim/cert/record"):
+                return _mock_resp({
+                    "code": "success",
+                    "data": [{"vin": raw_vin, "authStatus": "5", "authResult": "实名已解绑", "authDate": "1776042019220"}],
+                })
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({
+                    "code": "0",
+                    "data": [{
+                        "vin": raw_vin,
+                        "plateNo": "苏F12345",
+                        "seriesCode": "L743",
+                        "modelName": "DS11-A1",
+                        "itemName": "全新07EM-P 126长续航Ultra",
+                        "colorName": "极光银黑",
+                        "tspHost": "https://gric-g-api.geely.com",
+                        "tspPlatform": 3,
+                        "tenantId": "LYNKCO",
+                        "brandCode": "LYNKCO",
+                        "defaultCarFlag": True,
+                    }],
+                })
+            if url.startswith("https://gric-g-api.geely.com/ms-vehicle-account/api/v1.0/vehicle-detail"):
+                return _mock_resp({
+                    "code": "0",
+                    "data": {
+                        "iccid": "89860000111122223333",
+                        "imsi": "460001111222233",
+                        "msisdn": "1440000111122",
+                        "tboxId": "TBOX_SECRET_001",
+                        "vin": raw_vin,
+                    },
+                })
+            if url == "https://gric-g-api.geely.com/ms-vehicle-status/api/v2.0/vehicle/status/latest":
+                return _mock_resp({
+                    "code": "0",
+                    "data": {
+                        "updateTime": 1798124462029,
+                        "basic": {"combinedDistanceToEmpty": "321", "distanceToEmpty": "222"},
+                        "electricVehicleStatus": {"chargeLevel": "96.4", "distanceToEmptyOnBatteryOnly": "99", "chargerState": "0"},
+                        "additionalMaintenanceStatus": {"odometer": "17527.0", "tyreStatusDriver": "254.0"},
+                    },
+                })
+            if url == "https://gric-g-api.geely.com/ms-app-message-center/api/v1.0/car/message/messageCount":
+                return _mock_resp({"code": "0", "data": {"alarmsTotal": 130}})
+            raise AssertionError(f"Unexpected route: {method} {url}")
+
+        session.request.side_effect = _req
+        res = vehicle.fetch_vehicle_and_profile_snapshot(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            session=session,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["gric"]["status"], "ok")
+        self.assertEqual(res["gric"]["unread_car_messages"], 130)
+        self.assertEqual(res["gric"]["vehicle_detail"]["color_name"], "极光银黑")
+        self.assertEqual(res["gric"]["vehicle_detail"]["item_name"], "全新07EM-P 126长续航Ultra")
+        self.assertEqual(res["gric"]["vehicle_detail"]["tsp_platform"], "3")
+        self.assertEqual(res["gric"]["vehicle_status"]["energy"]["soc_pct"], 96.4)
+        self.assertEqual(res["gric"]["vehicle_status"]["tires"]["fl"]["pressure_bar"], 2.54)
+        self.assertTrue(res["vehicles"][0]["sim_cert"]["auth_date"].startswith("2026-04-13"))
+
+        g_calls = [(u, h) for u, h in captured if u.startswith("https://gric-g-api.geely.com")]
+        self.assertEqual(len(g_calls), 3)
+        for _, h in g_calls:
+            self.assertEqual(h.get("x-tsp-platform"), "3")
+            self.assertEqual(h.get("x-tenant-id"), "LYNKCO")
+
+        dumped = json.dumps(res, ensure_ascii=False)
+        for hw_pii in ("89860000111122223333", "460001111222233", "1440000111122", "TBOX_SECRET_001", raw_vin, "苏F12345"):
+            self.assertNotIn(hw_pii, dumped)
+
+    def test_fetch_snapshot_reports_error_when_gric_status_endpoint_fails(self) -> None:
+        raw_vin = "L6T79999X9P555184"
+        future_exp = int(time.time()) + 86400 * 5
+        cached_jwt = _make_fake_jwt(future_exp)
+        session = MagicMock()
+
+        def _req(method, url, **kwargs):
+            if url.endswith("/auth/user/info"):
+                return _mock_resp({"code": "success", "data": {"displayName": "Owner"}})
+            if url.endswith("/app/member/service/memberInFo"):
+                return _mock_resp({"code": "success", "data": {"accountLevelVo": {"name": "V2"}}})
+            if url.endswith("/app/energy/expire"):
+                return _mock_resp({"code": "success", "data": {"point": 0, "expriedDate": ""}})
+            if url.endswith("/app/setUp/all/count"):
+                return _mock_resp({"code": "success", "data": {"couponCount": "1"}})
+            if url.endswith("/app/setUp/check/car/owner"):
+                return _mock_resp({"code": "success", "data": True})
+            if url.endswith("/app/car/afterSale/vehicleFile"):
+                return _mock_resp({"code": "success", "data": [{"vin": raw_vin, "vehicleTypeName": "07"}]})
+            if url.endswith("/app/car/vehicleFile"):
+                return _mock_resp({"code": "success", "data": []})
+            if url.endswith("/app/car/sim/cert/record"):
+                return _mock_resp({"code": "success", "data": []})
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({
+                    "code": "0",
+                    "data": [{"vin": raw_vin, "seriesCode": "L743", "defaultCarFlag": True}],
+                })
+            if "/ms-vehicle-account/api/v1.0/vehicle-detail" in url:
+                return _mock_resp({"code": "8040", "msg": "不存在该vin码"})
+            if url.endswith("/ms-vehicle-status/api/v2.0/vehicle/status/latest"):
+                return _mock_resp({"code": "1051B020", "msg": "刷新令牌无效"})
+            if url.endswith("/ms-app-message-center/api/v1.0/car/message/messageCount"):
+                return _mock_resp({"code": "079001", "msg": "unauthorized interface"})
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        session.request.side_effect = _req
+        res = vehicle.fetch_vehicle_and_profile_snapshot(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            session=session,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["gric"]["status"], "error")
+        self.assertIsNone(res["gric"]["vehicle_status"])
+        self.assertIn("1051B020", res["gric"]["message"])
+        self.assertFalse(res["endpoint_statuses"]["gric_vehicle_detail"]["ok"])
+        self.assertFalse(res["endpoint_statuses"]["gric_vehicle_status"]["ok"])
+        self.assertFalse(res["endpoint_statuses"]["gric_message_count"]["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

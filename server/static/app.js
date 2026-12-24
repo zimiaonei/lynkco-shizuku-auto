@@ -903,6 +903,18 @@
     wrap.replaceChildren();
     wrap.hidden = false;
 
+    const formatDateYmd = (raw) => {
+      const s = String(raw || "").trim();
+      if (!s) return "";
+      if (/^\d{10}$/.test(s) || /^\d{13}$/.test(s)) {
+        const ms = s.length === 10 ? Number(s) * 1000 : Number(s);
+        if (Number.isFinite(ms) && ms > 0) {
+          return new Date(ms + 8 * 3600 * 1000).toISOString().slice(0, 10);
+        }
+      }
+      return s.slice(0, 10);
+    };
+
     const addKv = (dl, label, val, extraClass = "") => {
       const item = document.createElement("div");
       item.className = "vehicle-kv-item";
@@ -933,7 +945,8 @@
         addKv(dl, "动力 / 驱动", [v.engine_name, v.transmission_name].filter(Boolean).join(" · "));
         addKv(dl, "类目", v.category_path);
         if (v.sim_cert) {
-          addKv(dl, "SIM 实名状态", `${v.sim_cert.auth_result || v.sim_cert.auth_status || "--"}${v.sim_cert.auth_date ? `（${v.sim_cert.auth_date.slice(0, 10)}）` : ""}`);
+          const certDate = formatDateYmd(v.sim_cert.auth_date);
+          addKv(dl, "SIM 实名状态", `${v.sim_cert.auth_result || v.sim_cert.auth_status || "--"}${certDate ? `（${certDate}）` : ""}`);
         }
         card.append(heading, dl);
         grid.append(card);
@@ -980,17 +993,56 @@
       gricDl.className = "vehicle-kv-grid";
       if (energy.soc_pct !== null && energy.soc_pct !== undefined) addKv(gricDl, "动力电池 SOC", `${energy.soc_pct}%`, "tnum");
       if (energy.ev_range_km !== null && energy.ev_range_km !== undefined) addKv(gricDl, "纯电续航", `${energy.ev_range_km} km`, "tnum");
-      if (energy.fuel_level_pct !== null && energy.fuel_level_pct !== undefined) addKv(gricDl, "油量", `${energy.fuel_level_pct}%`, "tnum");
+      if (energy.fuel_level_pct !== null && energy.fuel_level_pct !== undefined) {
+        const fuelText = energy.fuel_level_l !== null && energy.fuel_level_l !== undefined
+          ? `${energy.fuel_level_pct}%（${energy.fuel_level_l} L）`
+          : `${energy.fuel_level_pct}%`;
+        addKv(gricDl, "油量", fuelText, "tnum");
+      }
+      if (
+        energy.fuel_range_km !== null && energy.fuel_range_km !== undefined
+        && energy.ev_range_km !== null && energy.ev_range_km !== undefined
+      ) {
+        addKv(gricDl, "燃油续航", `${energy.fuel_range_km} km`, "tnum");
+      }
       if (energy.total_range_km !== null && energy.total_range_km !== undefined) addKv(gricDl, "综合续航", `${energy.total_range_km} km`, "tnum");
-      if (energy.odometer_km !== null && energy.odometer_km !== undefined) addKv(gricDl, "总里程", `${energy.odometer_km} km`, "tnum");
-      addKv(gricDl, "充电状态", chg.is_charging === true ? "充电中" : chg.is_charging === false ? "未充电" : chg.status || "--");
+      if (energy.odometer_km !== null && energy.odometer_km !== undefined) {
+        const odoText = energy.ev_odometer_km !== null && energy.ev_odometer_km !== undefined
+          ? `${energy.odometer_km} km（纯电 ${energy.ev_odometer_km} km）`
+          : `${energy.odometer_km} km`;
+        addKv(gricDl, "总里程", odoText, "tnum");
+      }
+      let chgText = chg.status || "--";
+      if (chg.is_charging === true) {
+        const extras = [];
+        if (chg.power_kw !== null && chg.power_kw !== undefined) extras.push(`${chg.power_kw} kW`);
+        if (chg.time_to_full_min !== null && chg.time_to_full_min !== undefined) extras.push(`约 ${chg.time_to_full_min} 分钟充满`);
+        chgText = extras.length > 0 ? `充电中（${extras.join(" · ")}）` : "充电中";
+      } else if (chg.is_charging === false) {
+        chgText = "未充电";
+      }
+      addKv(gricDl, "充电状态", chgText);
       addKv(gricDl, "中控锁", sec.central_locked === true ? "已锁车" : sec.central_locked === false ? "未锁车" : "--");
       addKv(gricDl, "门 / 窗未关数", `${sec.doors_open_count ?? 0} / ${sec.windows_open_count ?? 0}`, "tnum");
-      addKv(gricDl, "车内 / 车外温度", `${cli.interior_temp_c ?? "--"}°C / ${cli.exterior_temp_c ?? "--"}°C`, "tnum");
+      const tempText = `${cli.interior_temp_c ?? "--"}°C / ${cli.exterior_temp_c ?? "--"}°C${cli.interior_humidity_pct !== null && cli.interior_humidity_pct !== undefined ? ` · 湿度 ${cli.interior_humidity_pct}%` : ""}`;
+      addKv(gricDl, "车内 / 车外温度", tempText, "tnum");
+      const hasAnyTire = [tires.fl, tires.fr, tires.rl, tires.rr].some((t) => t && t.pressure_bar !== null && t.pressure_bar !== undefined);
       const fmtTire = (t) => (t && t.pressure_bar !== null && t.pressure_bar !== undefined ? `${t.pressure_bar}` : "--");
-      addKv(gricDl, "胎压（前左/前右/后左/后右）", `${fmtTire(tires.fl)} / ${fmtTire(tires.fr)} / ${fmtTire(tires.rl)} / ${fmtTire(tires.rr)}`, "tnum");
+      addKv(gricDl, "胎压（前左/前右/后左/后右）", `${fmtTire(tires.fl)} / ${fmtTire(tires.fr)} / ${fmtTire(tires.rl)} / ${fmtTire(tires.rr)}${hasAnyTire ? " bar" : ""}`, "tnum");
       addKv(gricDl, "距下次保养", `${maint.distance_to_service_km ?? "--"} km / ${maint.days_to_service ?? "--"} 天`, "tnum");
+      if (
+        (energy.battery_12v !== null && energy.battery_12v !== undefined)
+        || (maint.oil_health_pct !== null && maint.oil_health_pct !== undefined)
+      ) {
+        addKv(
+          gricDl,
+          "12V 电压 / 机油寿命",
+          `${energy.battery_12v !== null && energy.battery_12v !== undefined ? `${energy.battery_12v} V` : "--"} / ${maint.oil_health_pct !== null && maint.oil_health_pct !== undefined ? `${maint.oil_health_pct}%` : "--"}`,
+          "tnum"
+        );
+      }
       addKv(gricDl, "未读车联消息 / 定位", `${gric.unread_car_messages ?? "--"} 条 / ${pos.located ? "已定位(已脱敏)" : "无"}`);
+      if (vs.updated_at) addKv(gricDl, "车况上报时间", formatIsoShort(vs.updated_at), "tnum");
       gricCard.append(gricDl);
     } else {
       const hint = document.createElement("p");

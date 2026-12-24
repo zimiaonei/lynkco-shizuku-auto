@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag name (e.g. server-v1.1.4)"
+        description: "Release tag name (e.g. server-v1.1.5)"
         required: true
         type: string
       release_notes:
@@ -23,6 +23,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 concurrency:
   group: release-server-publish
@@ -32,6 +33,9 @@ jobs:
   release-server:
     name: Test, Package Server Tarball & Publish Multi-Mirror OTA
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pkg.outputs.tag }}
+      ver: ${{ steps.pkg.outputs.ver }}
     steps:
       - name: Checkout repository (full history for mirror sync)
         uses: actions/checkout@v4
@@ -65,7 +69,7 @@ jobs:
           set -euo pipefail
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           if [ -z "$TAG" ] || [ "$TAG" = "master" ]; then
-            TAG="server-v1.1.4"
+            TAG="server-v1.1.5"
           fi
           VER="${TAG#server-v}"
           python scripts/ota/package_server_bundle.py --tag "$TAG" --output-dir dist
@@ -214,3 +218,39 @@ jobs:
           push_mirror "$GITCODE_URL" "${GITCODE_USER:-oauth2}" "$GITCODE_TOKEN"
           curl -fsSL --max-time 15 "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@master/server/update-manifest.json" || true
           echo ""
+
+  publish-docker-ghcr:
+    name: Build & Push Multi-Arch Docker Image to GHCR
+    needs: release-server
+    if: inputs.prerelease != true
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/cloudcheck:${{ needs.release-server.outputs.ver }}
+            ghcr.io/${{ github.repository_owner }}/cloudcheck:${{ needs.release-server.outputs.tag }}
+            ghcr.io/${{ github.repository_owner }}/cloudcheck:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

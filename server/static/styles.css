@@ -2224,6 +2224,68 @@ dialog.sheet-dialog[open] {
   word-break: break-word;
 }
 
+/* ---------- Copy Button & Status Tip ---------- */
+
+.copy-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.copy-inline-row input {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+
+.copy-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+.copy-button {
+  min-inline-size: 24px;
+  min-block-size: 24px;
+  white-space: nowrap;
+}
+
+.copy-button[data-copied] {
+  border-color: var(--success, #16a34a);
+  color: var(--success, #16a34a);
+}
+
+.copy-button[data-failed] {
+  border-color: var(--danger, #dc2626);
+  color: var(--danger, #dc2626);
+}
+
+.copy-tip {
+  position: absolute;
+  inset-block-end: calc(100% + 4px);
+  inset-inline-end: 0;
+  padding: 0.16rem 0.45rem;
+  border-radius: 6px;
+  background: var(--text, #111827);
+  color: var(--surface, #ffffff);
+  font-size: 0.72rem;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.copy-button[data-copied] + .copy-tip,
+.copy-button[data-failed] + .copy-tip {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .copy-tip {
+    transition: none;
+  }
+}
+
 /* ---------- Forced Colors Mode Accessibility ---------- */
 
 @media (forced-colors: active) {

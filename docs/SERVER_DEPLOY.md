@@ -71,6 +71,24 @@
 
 ## 二、方案一：云服务器 / VPS / NAS（Docker Compose + Nginx HTTPS）
 
+### 极速通道：10 秒预构建 GHCR 镜像部署（推荐，免现场编译）
+
+适用于小内存 VPS / 家庭 NAS（无需拉取源码现场 `docker build`），继续保留只读根文件系统、非 root `appuser`（UID `10001`）与 `cap_drop: ALL` 全部安全加固：
+
+```bash
+mkdir -p /opt/cloudcheck/data && chmod 700 /opt/cloudcheck/data && chown -R 10001:10001 /opt/cloudcheck/data
+cd /opt/cloudcheck
+curl -fsSL -o docker-compose.yml https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/deploy/docker/docker-compose.ghcr.yml
+curl -fsSL -o .env.server https://raw.githubusercontent.com/zimiaonei/lynkco-shizuku-auto/master/.env.server.example
+chmod 600 .env.server
+# 编辑 .env.server 填入下面两条命令生成的随机密钥（切勿复用他人密钥）
+openssl rand -base64 32   # 填入 SERVER_MASTER_KEY
+openssl rand -hex 24     # 填入 SERVER_ADMIN_TOKEN
+docker compose up -d
+```
+
+> 升级预构建镜像：先热备 `data/lynkco_server.db`，再执行 `docker compose pull && docker compose up -d`。如需源码构建（或国内镜像受限），继续使用下方常规步骤。
+
 ### 前置条件
 - 已安装 Docker Engine 与 Docker Compose v2（`docker compose version` 可正常输出）。
 - 已安装 `openssl`（用于生成高熵随机密钥）。
@@ -171,7 +189,7 @@ sudo systemctl status cloudcheck.service --no-pager
 
 ## 四、方案三：Windows 独立窗口桌面版（`.exe` · Edge WebView2 + 托盘常驻）
 
-无需安装 Docker、Python 或 WSL2，下载 [GitHub Releases](https://github.com/zimiaonei/lynkco-shizuku-auto/releases) 中的 `CloudCheck-win-v1.1.4-win64.exe` 直接双击即可运行：
+无需安装 Docker、Python 或 WSL2，下载 [GitHub Releases](https://github.com/zimiaonei/lynkco-shizuku-auto/releases) 中的 `CloudCheck-win-v1.1.5-win64.exe` 直接双击即可运行：
 
 - **独立桌面窗口**：基于 Windows 原生 Edge WebView2（`pywebview`），`1180×780` 独立应用窗口并持久化登录 Cookie 到便携目录 `data/webview_data`；若本机缺少 WebView2 Runtime 或传入 `--browser`，自动优雅降级为默认浏览器模式。
 - **便携数据目录**：优先级为 `--data-dir` > `.exe` 同级目录（若可写） > `%LOCALAPPDATA%\CloudCheck`。
@@ -184,10 +202,26 @@ sudo systemctl status cloudcheck.service --no-pager
 - **支持 CLI 参数**：`--silent`（兼容别名 `--minimized`）、`--browser`、`--no-browser`、`--headless`、`--lan`、`--port <N>`、`--data-dir <PATH>`、`--check-runtime`、`--version`。
 - **源码自行打包与烟测**：
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.4 -TagName win-v1.1.4
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.5 -TagName win-v1.1.5
 # 国内网络加速安装依赖：
-powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.4 -TagName win-v1.1.4 -PipIndexUrl https://mirrors.aliyun.com/pypi/simple/
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.5 -TagName win-v1.1.5 -PipIndexUrl https://mirrors.aliyun.com/pypi/simple/
 ```
+
+---
+
+## 开源自部署安全启用 GRIC 实时车联（Fork + 零明文 X25519）
+
+基础层（签到、分享、售后券巡检、8 个只读车辆档案接口）**零额外密钥、开箱即用**。如需解锁第二层 GRIC 实时车况（电量/油量、续航、里程、胎压、门窗锁态），切勿向他人索要或硬编码 `gricSecret`，请按以下安全流程在自己的 GitHub 仓库内提取：
+
+1. **Fork 本仓库**到自己的 GitHub 账号（免费额度每月 2,000 分钟，单次无头提取约 2–4 分钟，且 `gricSecret` 长期稳定通常只需提取一次）。
+2. **推荐默认使用 L1「免 Token 模式」（零 GitHub 凭据存库，最安全）**：
+   - 登录 `/admin#gric`，点击 **「免 Token 模式 · 生成一次性公钥」**，点击字段旁「复制」按钮取得 `sealed_pub_key` 与纯十六进制 `job_nonce`（私钥仅留服务端内存 30 分钟）；
+   - 打开自己 Fork 仓库的 `Actions → Extract GRIC Telematics Secret (Sealed X25519) → Run workflow`（镜像默认 `31`），填入上述两值运行；
+   - 完成后复制 Summary 中的 `CCSEAL1.…` 密文（公开日志全程零明文），回 `/admin#gric` 粘贴解密入库，内存私钥立即销毁。
+3. **可选使用 L2「一键后台自动提取模式」（点完即可关网页）**：
+   - 创建 GitHub **Fine-grained PAT（细粒度令牌）**，严格最小授权：**仅勾选自己的 Fork 单仓 + 仅给 `Actions: Read and write` + 设置到期时间**；
+   - 在 `/admin#gric` 展开配置填写 `<你的用户名>/lynkco-shizuku-auto`、分支、PAT 与镜像 API（默认 `31`），点击加密保存；
+   - 点击 **「一键云端提取 GRIC 密钥」** 后即可关闭页面或窗口，后台自动轮询回收密文 Artifact、解密入库、尽力删除远端临时 Artifact 并通过站长告警通道（Bark/Webhook）或 Windows 托盘通知结果。
 
 ---
 

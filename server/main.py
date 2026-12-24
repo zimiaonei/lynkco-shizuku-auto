@@ -192,8 +192,15 @@ def create_app(
     secrets_svc = AppSecretsService(db, crypto, clock=clock)
     # 预加载已配置的密钥以注册全局脱敏缓存
     secrets_svc.get_secrets()
-    gric_extract_svc = GricExtractService(db, crypto, secrets_svc, clock=clock)
     admin_alert = AdminAlertService(cfg, db=db, crypto=crypto, clock=clock)
+    gric_extract_svc = GricExtractService(
+        db,
+        crypto,
+        secrets_svc,
+        admin_alert=admin_alert,
+        session_factory=session_factory,
+        clock=clock,
+    )
     ota_svc = OtaUpdateService(
         cfg,
         db,
@@ -255,6 +262,7 @@ def create_app(
             yield
         finally:
             await scheduler.stop()
+            gric_extract_svc.stop_background_poller()
             if log_sink_id is not None:
                 try:
                     logger.remove(log_sink_id)

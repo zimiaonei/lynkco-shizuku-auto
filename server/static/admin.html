@@ -284,13 +284,13 @@
             </div>
 
             <!-- GRIC 实时车联密钥零抓包自动提取（X25519 端到端加密） -->
-            <div style="border-block-start: 1px solid var(--border-subtle, #e5e7eb); padding-block-start: 0.85rem; margin-block-end: 0.9rem;">
+            <div id="gric-extract-section" style="border-block-start: 1px solid var(--border-subtle, #e5e7eb); padding-block-start: 0.85rem; margin-block-end: 0.9rem;">
               <div class="card-head" style="margin-block-end: 0.4rem;">
                 <strong style="font-size: 0.93rem;">GRIC 实时车联密钥自动提取（零抓包 · X25519 端到端加密）</strong>
                 <span id="gric-extract-pat-pill" class="pill">免 Token 模式可用</span>
               </div>
               <p id="gric-extract-status-line" class="hint" style="margin: 0 0 0.65rem;">
-                服务端仅在内存生成一次性 X25519 公私钥，GitHub Actions 无头模拟器提取验证后仅返回 CCSEAL1 密文，全程零明文泄露、零硬编码。
+                一键模式支持点后关闭页面，后台自动轮询回收密文入库并推送站长提醒；免 Token 模式全程零凭据存库。
               </p>
               <progress id="gric-extract-progress" style="inline-size: 100%; margin-block-end: 0.6rem;" hidden></progress>
               <div class="btn-row" style="margin-block-end: 0.65rem;">
@@ -305,11 +305,23 @@
                 <div class="grid-2" style="margin-block-end: 0.55rem;">
                   <div class="field" style="margin-block-end: 0;">
                     <label for="gric-pub-key-out">一次性公钥（sealed_pub_key）</label>
-                    <input type="text" id="gric-pub-key-out" readonly autocorrect="off" autocapitalize="none" spellcheck="false">
+                    <div class="copy-inline-row">
+                      <input type="text" id="gric-pub-key-out" readonly autocorrect="off" autocapitalize="none" spellcheck="false">
+                      <span class="copy-wrap">
+                        <button type="button" id="btn-copy-gric-pub" class="btn-sm btn-ghost copy-button" command="--copy" commandfor="gric-pub-key-out" aria-label="复制一次性公钥">复制</button>
+                        <span class="copy-tip" role="status"></span>
+                      </span>
+                    </div>
                   </div>
                   <div class="field" style="margin-block-end: 0;">
                     <label for="gric-nonce-out">会话 Nonce（job_nonce）</label>
-                    <input type="text" id="gric-nonce-out" readonly autocorrect="off" autocapitalize="none" spellcheck="false">
+                    <div class="copy-inline-row">
+                      <input type="text" id="gric-nonce-out" readonly autocorrect="off" autocapitalize="none" spellcheck="false">
+                      <span class="copy-wrap">
+                        <button type="button" id="btn-copy-gric-nonce" class="btn-sm btn-ghost copy-button" command="--copy" commandfor="gric-nonce-out" aria-label="复制会话 Nonce">复制</button>
+                        <span class="copy-tip" role="status"></span>
+                      </span>
+                    </div>
                   </div>
                 </div>
                 <p class="hint" style="margin: 0 0 0.55rem;">
@@ -345,6 +357,15 @@
                     </div>
                     <input type="password" id="gric-gh-pat" name="github_pat" autocomplete="off" aria-describedby="gric-gh-pat-hint" placeholder="留空不修改；AES-256-GCM 加密存库且绝不回传">
                     <span id="gric-gh-pat-hint" class="hint">令牌仅用于派发工作流与拉取/删除 1 天有效期的加密 Artifact，绝不会发送给 GitHub 以外的任何域名。</span>
+                  </div>
+                  <div class="field">
+                    <label for="gric-sysimg-api">模拟器系统镜像 API（默认 31 已实测支持 ARM64）</label>
+                    <select id="gric-sysimg-api" name="sysimg_api">
+                      <option value="31" selected>Android 12 · API 31（推荐）</option>
+                      <option value="30">Android 11 · API 30</option>
+                      <option value="34">Android 14 · API 34</option>
+                      <option value="33">Android 13 · API 33</option>
+                    </select>
                   </div>
                   <button type="submit" class="btn-sm btn-primary">加密保存 GitHub 提取配置</button>
                 </form>

@@ -4,7 +4,7 @@
   "version": "1.1.2",
   "tag": "server-v1.1.2",
   "publishedAtIso": "2026-12-24T11:59:11Z",
-  "releaseNotes": "feat(cloudcheck): add multi-mirror online OTA and periodic after-sales service voucher auto-claim (v1.1.2)\n\n- Add unified version metadata, 7-mirror manifest checking, SHA-256 verification, SQLite hot backup, rollback, and admin OTA UI/API for CloudCheck Server and Windows Desktop.\n- Add release-server.yml workflow, server bundle packager, CNB asset publisher, and host upgrade CLIs/scripts.\n- Add fixed-entry Lynk & Co coupon center after-sales free voucher read-only check and auto-claim across CLI, Web Server, scheduler, and dashboard UI (free-only, zero Co-point/paid claims, quiet no-new runs, auth/risk halt).",
+  "releaseNotes": "轻云签 CloudCheck Web 服务端 server-v1.1.2\n\n核心更新：\n- 新增 7 路作者可控多镜像在线 OTA（腾讯 CNB → GitCode → jsDelivr 4 节点 → GitHub Raw，零第三方 ghproxy）：管理后台 /admin 支持检查更新、流式下载缓存、SHA-256 校验、升级前 SQLite 热备份、原子切换与一键回滚，提供宿主机安全升级脚本 scripts/server/docker_ota_upgrade.sh 与 CLI 工具 scripts/server/ota_upgrade.py；\n- 新增领券中心「售后服务」固定入口常驻免费券定期只读巡检与自动领取：严禁消耗 Co 积分或触发付费券领取、默认低频巡检且无新券零推送与零日志打扰、单次领取防重与 30 天资格缓存、遇鉴权失效或风控/验证码立即安全中止；\n- 同步更新命令行入口（python -m src.lynkco.coupon --dry-run / --check-only）与全离线单元测试。",
   "artifactFile": "cloudcheck-server-server-v1.1.2.tar.gz",
   "sha256": "96616667e0cbc52c709a8fc5a70ef43e3361f202401bfef9c62dafeb7f27c3a7",
   "bytes": 248904,

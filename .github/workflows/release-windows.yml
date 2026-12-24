@@ -32,6 +32,9 @@ jobs:
   release-windows:
     name: Test, Build Windows EXE & Publish Release
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
     steps:
       - name: Checkout repository (full history for mirror sync)
         uses: actions/checkout@v4

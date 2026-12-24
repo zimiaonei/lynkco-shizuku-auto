@@ -71,6 +71,9 @@ CREATE TABLE IF NOT EXISTS accounts (
     last_coupon_check_status TEXT,
     last_coupon_check_summary TEXT NOT NULL DEFAULT '',
     aftersale_coupon_state_json TEXT NOT NULL DEFAULT '',
+    vehicle_jwt_enc TEXT NOT NULL DEFAULT '',
+    vehicle_jwt_expire_at INTEGER,
+    vehicle_snapshot_json TEXT NOT NULL DEFAULT '',
     schedule_window TEXT NOT NULL DEFAULT 'early_morning',
     assigned_minute_of_day INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'active',
@@ -132,6 +135,9 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("accounts", "last_coupon_check_status", "TEXT"),
     ("accounts", "last_coupon_check_summary", "TEXT NOT NULL DEFAULT ''"),
     ("accounts", "aftersale_coupon_state_json", "TEXT NOT NULL DEFAULT ''"),
+    ("accounts", "vehicle_jwt_enc", "TEXT NOT NULL DEFAULT ''"),
+    ("accounts", "vehicle_jwt_expire_at", "INTEGER"),
+    ("accounts", "vehicle_snapshot_json", "TEXT NOT NULL DEFAULT ''"),
     ("run_logs", "detail_json", "TEXT NOT NULL DEFAULT ''"),
 )
 
@@ -307,6 +313,9 @@ class Database:
                     device_id_enc = '',
                     notify_config_enc = '',
                     aftersale_coupon_state_json = '',
+                    vehicle_jwt_enc = '',
+                    vehicle_jwt_expire_at = NULL,
+                    vehicle_snapshot_json = '',
                     password_hash = ''
                 WHERE id = ?
                 """,

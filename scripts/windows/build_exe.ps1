@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.1.2",
-    [string]$TagName = "win-v1.1.2",
+    [string]$Version = "1.1.3",
+    [string]$TagName = "win-v1.1.3",
     [string]$VenvPath = ".venv-winbuild",
     [string]$PipIndexUrl = "",
     [switch]$SkipSmokeTest,
@@ -88,6 +88,7 @@ try {
         "--hidden-import", "uvicorn.protocols.http.h11_impl",
         "--hidden-import", "uvicorn.lifespan.on",
         "--hidden-import", "pystray._win32",
+        "--hidden-import", "src.lynkco.vehicle",
         "server/desktop_win.py"
     )
     & $VenvPython @PyInstallerArgs

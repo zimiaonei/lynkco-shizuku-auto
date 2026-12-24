@@ -310,6 +310,22 @@
                     <input type="password" id="sec-login-code" name="loginAppCode" autocomplete="off">
                   </div>
                 </div>
+                <div class="grid-2">
+                  <div class="field">
+                    <div class="btn-row" style="justify-content: space-between;">
+                      <label for="sec-gric-secret">GRIC 车联密钥 gricSecret（可选）</label>
+                      <button type="button" id="btn-clear-gric-secret" class="btn-sm btn-ghost" hidden>清空 GRIC</button>
+                    </div>
+                    <input type="password" id="sec-gric-secret" name="gricSecret" autocomplete="off" placeholder="留空不修改；配置后解锁实时车况">
+                  </div>
+                  <div class="field">
+                    <div class="btn-row" style="justify-content: space-between;">
+                      <label for="sec-lynkco-appsecret">access-code appsecret（可选）</label>
+                      <button type="button" id="btn-clear-lynkco-appsecret" class="btn-sm btn-ghost" hidden>清空 appsecret</button>
+                    </div>
+                    <input type="password" id="sec-lynkco-appsecret" name="lynkcoAppsecret" autocomplete="off" placeholder="通常可留空，如上游要求再补录">
+                  </div>
+                </div>
                 <button type="submit" class="btn-primary">加密保存应用密钥</button>
               </form>
             </details>

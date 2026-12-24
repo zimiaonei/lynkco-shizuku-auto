@@ -169,9 +169,16 @@
 
     const sec = ov.secrets || {};
     document.getElementById("ov-secrets").textContent = `签名密钥：${sec.configured ? "已就绪" : "未配置"}`;
+    const gricLabel = sec.has_gric_secret
+      ? `已配置（${sec.gric_source === "db" ? "后台" : "环境变量"}）`
+      : "未配置";
     document.getElementById("secrets-meta-line").textContent = sec.configured
-      ? `来源：${sec.source || "--"} · APK 版本：${sec.apk_version || "未知"} · nativeAppCode：${sec.has_native_app_code ? "有" : "无"} · loginAppCode：${sec.has_login_app_code ? "有" : "无"} · 更新：${sec.updated_at || "--"}`
-      : "当前尚未配置应用签名密钥，请点击上方按钮从官方 CDN 提取或手动导入。";
+      ? `来源：${sec.source || "--"} · APK 版本：${sec.apk_version || "未知"} · nativeAppCode：${sec.has_native_app_code ? "有" : "无"} · loginAppCode：${sec.has_login_app_code ? "有" : "无"} · GRIC 车联密钥：${gricLabel} · 更新：${sec.updated_at || "--"}`
+      : `当前尚未配置应用签名密钥，请点击上方按钮从官方 CDN 提取或手动导入（GRIC 车联密钥：${gricLabel}）。`;
+    const clearGricBtn = document.getElementById("btn-clear-gric-secret");
+    if (clearGricBtn) clearGricBtn.hidden = !sec.gric_secret_in_db;
+    const clearAppSecBtn = document.getElementById("btn-clear-lynkco-appsecret");
+    if (clearAppSecBtn) clearAppSecBtn.hidden = !sec.lynkco_appsecret_in_db;
 
     // Ed25519 公钥元信息
     const pub = ov.invite_crypto || {};
@@ -1030,6 +1037,8 @@
         ["sec-secret", "nativeAppSecret"],
         ["sec-native-code", "nativeAppCode"],
         ["sec-login-code", "loginAppCode"],
+        ["sec-gric-secret", "gricSecret"],
+        ["sec-lynkco-appsecret", "lynkcoAppsecret"],
       ];
       for (const [id, key] of fields) {
         const val = document.getElementById(id).value.trim();
@@ -1047,6 +1056,37 @@
         showToast(err.message, "danger");
       }
     });
+
+    const clearGricBtnEl = document.getElementById("btn-clear-gric-secret");
+    if (clearGricBtnEl) {
+      clearGricBtnEl.addEventListener("click", async () => {
+        try {
+          await apiFetch("/api/admin/secrets/manual", {
+            method: "PUT",
+            body: JSON.stringify({ clear_gric_secret: true }),
+          });
+          await refreshAll();
+          showToast("已清空后台保存的 GRIC 车联密钥", "success");
+        } catch (err) {
+          showToast(err.message, "danger");
+        }
+      });
+    }
+    const clearAppSecBtnEl = document.getElementById("btn-clear-lynkco-appsecret");
+    if (clearAppSecBtnEl) {
+      clearAppSecBtnEl.addEventListener("click", async () => {
+        try {
+          await apiFetch("/api/admin/secrets/manual", {
+            method: "PUT",
+            body: JSON.stringify({ clear_lynkco_appsecret: true }),
+          });
+          await refreshAll();
+          showToast("已清空后台保存的 access-code appsecret", "success");
+        } catch (err) {
+          showToast(err.message, "danger");
+        }
+      });
+    }
 
     document.getElementById("admin-settings-form").addEventListener("submit", async (e) => {
       e.preventDefault();

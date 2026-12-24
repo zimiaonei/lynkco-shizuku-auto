@@ -106,6 +106,16 @@ def _parse_coupon_state_json(raw: Any) -> dict[str, Any]:
     return {"total_claimed_count": total, "last_claimed_items": last_items}
 
 
+def _parse_vehicle_snapshot_json(raw: Any) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(str(raw))
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 class AccountService:
     """个人账号管理、增量设置、导出与物理销毁服务。"""
 
@@ -250,6 +260,8 @@ class AccountService:
         lynkco_logged_out = status == "lynkco_logged_out"
         lynkco_connected = has_lynkco_creds and status not in ("lynkco_logged_out", "auth_invalid")
         coupon_state = _parse_coupon_state_json(row.get("aftersale_coupon_state_json"))
+        vehicle_snapshot = _parse_vehicle_snapshot_json(row.get("vehicle_snapshot_json"))
+        secrets_status = self.secrets_svc.get_status()
         raw_coupon_interval = row.get("aftersale_coupon_interval_hours")
         try:
             coupon_interval = int(raw_coupon_interval) if raw_coupon_interval is not None else 24
@@ -277,6 +289,8 @@ class AccountService:
             "last_coupon_check_summary": str(row.get("last_coupon_check_summary") or ""),
             "aftersale_coupon_total_claimed": coupon_state["total_claimed_count"],
             "aftersale_coupon_last_claimed": coupon_state["last_claimed_items"],
+            "vehicle_snapshot": vehicle_snapshot,
+            "gric_configured": bool(secrets_status.get("has_gric_secret")),
             "last_success_date": row.get("last_success_date"),
             "last_point": row.get("last_point"),
             "last_growth_level": row.get("last_growth_level"),
@@ -627,6 +641,9 @@ class AccountService:
                     device_id_enc = '',
                     token_expire_at = NULL,
                     refresh_expire_at = NULL,
+                    vehicle_jwt_enc = '',
+                    vehicle_jwt_expire_at = NULL,
+                    vehicle_snapshot_json = '',
                     status = ?,
                     auth_invalid_reason = '',
                     auth_invalid_notified = 0,

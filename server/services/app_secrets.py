@@ -15,14 +15,14 @@ from typing import Any, Callable, Mapping
 from server.config import now_shanghai
 from server.crypto import CryptoBox
 from server.db import Database
-from src.lynkco.common import register_secret_value
+from src.lynkco.common import env_value, register_secret_value
 from src.lynkco.keyvault import fetch_app_secrets_from_official_apk
 
 _SYSTEM_SECRETS_TABLE = "system_secrets"
 _SYSTEM_SECRETS_RECORD_ID = "1"
 _SYSTEM_SECRETS_COLUMN = "secrets_enc"
-_OPTIONAL_SECRET_KEYS = ("nativeAppCode", "loginAppCode")
-_SENSITIVE_REGISTER_KEYS = ("nativeAppSecret", "nativeAppCode", "loginAppCode")
+_OPTIONAL_SECRET_KEYS = ("nativeAppCode", "loginAppCode", "gricSecret", "lynkcoAppsecret")
+_SENSITIVE_REGISTER_KEYS = ("nativeAppSecret", "nativeAppCode", "loginAppCode", "gricSecret", "lynkcoAppsecret")
 
 
 def _clean_str(val: Any) -> str:
@@ -109,6 +109,8 @@ class AppSecretsService:
             "nativeAppSecret": _clean_str(raw.get("nativeAppSecret")),
             "nativeAppCode": _clean_str(raw.get("nativeAppCode")),
             "loginAppCode": _clean_str(raw.get("loginAppCode")),
+            "gricSecret": _clean_str(raw.get("gricSecret")),
+            "lynkcoAppsecret": _clean_str(raw.get("lynkcoAppsecret")),
         }
         _register_secrets(normalized)
         if not normalized["nativeAppKey"] or not normalized["nativeAppSecret"]:
@@ -151,26 +153,54 @@ class AppSecretsService:
             )
 
     def get_secrets(self) -> dict[str, str] | None:
-        """读取并解密 `system_secrets`，同时向全局脱敏器注册敏感字段。"""
-        return self._decrypt_row(self._read_row())
+        """读取并解密 `system_secrets`，回退环境变量补全可选 GRIC 密钥，同时登记脱敏器。"""
+        data = self._decrypt_row(self._read_row())
+        if data is None:
+            return None
+        if not data.get("gricSecret"):
+            env_gric = env_value("GEELY_GRIC_SECRET")
+            if env_gric:
+                data["gricSecret"] = env_gric
+                register_secret_value(env_gric)
+        if not data.get("lynkcoAppsecret"):
+            env_as = env_value("GEELY_LYNKCO_APPSECRET")
+            if env_as:
+                data["lynkcoAppsecret"] = env_as
+                register_secret_value(env_as)
+        return data
 
     def get_status(self) -> dict[str, Any]:
         """返回脱敏后的应用密钥配置状态（绝不返回任何明文）。"""
         row = self._read_row()
-        secrets = self._decrypt_row(row) if row is not None else None
-        if row is None or secrets is None:
+        raw_secrets = self._decrypt_row(row) if row is not None else None
+        env_gric = bool(env_value("GEELY_GRIC_SECRET"))
+        env_as = bool(env_value("GEELY_LYNKCO_APPSECRET"))
+        db_gric = bool(raw_secrets and raw_secrets.get("gricSecret"))
+        db_as = bool(raw_secrets and raw_secrets.get("lynkcoAppsecret"))
+        gric_source = "db" if db_gric else ("env" if env_gric else "")
+        if row is None or raw_secrets is None:
             return {
                 "configured": False,
                 "has_native_app_code": False,
                 "has_login_app_code": False,
+                "has_gric_secret": db_gric or env_gric,
+                "has_lynkco_appsecret": db_as or env_as,
+                "gric_source": gric_source,
+                "gric_secret_in_db": db_gric,
+                "lynkco_appsecret_in_db": db_as,
                 "apk_version": str(row["apk_version"] or "") if row is not None else "",
                 "source": str(row["source"] or "") if row is not None else "",
                 "updated_at": str(row["updated_at"] or "") if row is not None else "",
             }
         return {
             "configured": True,
-            "has_native_app_code": bool(secrets.get("nativeAppCode")),
-            "has_login_app_code": bool(secrets.get("loginAppCode")),
+            "has_native_app_code": bool(raw_secrets.get("nativeAppCode")),
+            "has_login_app_code": bool(raw_secrets.get("loginAppCode")),
+            "has_gric_secret": db_gric or env_gric,
+            "has_lynkco_appsecret": db_as or env_as,
+            "gric_source": gric_source,
+            "gric_secret_in_db": db_gric,
+            "lynkco_appsecret_in_db": db_as,
             "apk_version": str(row["apk_version"] or ""),
             "source": str(row["source"] or ""),
             "updated_at": str(row["updated_at"] or ""),
@@ -179,8 +209,7 @@ class AppSecretsService:
     def save_manual(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """
         手动保存或导入应用密钥（支持直接字段、`raw_json` 或 `LYNKCO_APP_SECRETS`）。
-        强制校验 `nativeAppKey` 与 `nativeAppSecret` 非空；未显式传入的可选 `nativeAppCode`/`loginAppCode`
-        保留库中原值不被意外清空。
+        当库中已有 `nativeAppKey`/`nativeAppSecret` 时，支持仅提交或清空可选 `gricSecret`/`lynkcoAppsecret`。
         """
         if not isinstance(payload, Mapping):
             raise TypeError("payload 必须为映射类型")
@@ -195,14 +224,20 @@ class AppSecretsService:
                 )
             )
 
-        existing = self.get_secrets() or {}
+        existing_row = self._read_row()
+        existing = self._decrypt_row(existing_row) or {}
 
-        native_app_key = _clean_str(payload.get("nativeAppKey")) or _clean_str(
+        explicit_key = _clean_str(payload.get("nativeAppKey")) or _clean_str(
             base_json.get("nativeAppKey")
         )
-        native_app_secret = _clean_str(payload.get("nativeAppSecret")) or _clean_str(
+        explicit_secret = _clean_str(payload.get("nativeAppSecret")) or _clean_str(
             base_json.get("nativeAppSecret")
         )
+        has_only_optional_update = not explicit_key and not explicit_secret and bool(
+            existing.get("nativeAppKey") and existing.get("nativeAppSecret")
+        )
+        native_app_key = explicit_key or _clean_str(existing.get("nativeAppKey"))
+        native_app_secret = explicit_secret or _clean_str(existing.get("nativeAppSecret"))
         if not native_app_key or not native_app_secret:
             raise ValueError("nativeAppKey 和 nativeAppSecret 均不能为空")
 
@@ -210,24 +245,37 @@ class AppSecretsService:
             "nativeAppKey": native_app_key,
             "nativeAppSecret": native_app_secret,
         }
+        clear_flags = {
+            "gricSecret": bool(payload.get("clear_gric_secret")),
+            "lynkcoAppsecret": bool(payload.get("clear_lynkco_appsecret")),
+        }
         for opt_key in _OPTIONAL_SECRET_KEYS:
-            if opt_key in payload and payload.get(opt_key) is not None:
+            if clear_flags.get(opt_key):
+                resolved[opt_key] = ""
+            elif opt_key in payload and payload.get(opt_key) is not None:
                 resolved[opt_key] = _clean_str(payload.get(opt_key))
             elif opt_key in base_json and base_json.get(opt_key) is not None:
                 resolved[opt_key] = _clean_str(base_json.get(opt_key))
             else:
                 resolved[opt_key] = _clean_str(existing.get(opt_key))
 
-        apk_version = _clean_str(payload.get("apk_version"))
-        self._upsert_secrets(resolved, apk_version=apk_version, source="manual")
+        apk_version = _clean_str(payload.get("apk_version")) or (
+            str(existing_row["apk_version"] or "") if has_only_optional_update and existing_row is not None else ""
+        )
+        source_val = (
+            str(existing_row["source"] or "manual")
+            if has_only_optional_update and existing_row is not None
+            else "manual"
+        )
+        self._upsert_secrets(resolved, apk_version=apk_version, source=source_val)
         return self.get_status()
 
     def refresh_from_cdn(self, *, session=None) -> dict[str, Any]:
         """
         调用官方 APK 切片提取最新 `nativeAppKey` / `nativeAppSecret`，
-        保留既有可选 `nativeAppCode` / `loginAppCode`，加密入库并返回脱敏状态。
+        保留既有可选 `nativeAppCode` / `loginAppCode` / `gricSecret` / `lynkcoAppsecret`，加密入库并返回脱敏状态。
         """
-        existing = self.get_secrets() or {}
+        existing = self._decrypt_row(self._read_row()) or {}
         fetched = fetch_app_secrets_from_official_apk(session=session)
         native_app_key = _clean_str(fetched.get("nativeAppKey"))
         native_app_secret = _clean_str(fetched.get("nativeAppSecret"))
@@ -239,6 +287,8 @@ class AppSecretsService:
             "nativeAppSecret": native_app_secret,
             "nativeAppCode": _clean_str(existing.get("nativeAppCode")),
             "loginAppCode": _clean_str(existing.get("loginAppCode")),
+            "gricSecret": _clean_str(existing.get("gricSecret")),
+            "lynkcoAppsecret": _clean_str(existing.get("lynkcoAppsecret")),
         }
         apk_version = _clean_str(fetched.get("apkVersion"))
         self._upsert_secrets(merged, apk_version=apk_version, source="cdn")

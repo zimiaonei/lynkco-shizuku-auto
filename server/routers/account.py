@@ -73,6 +73,12 @@ def _build_cooldowns(app_state: Any, account_id: str, *, now_ts: float | None = 
             window_sec=cooldown_sec,
             now_ts=ts,
         ),
+        "vehicle_check_retry_after": app_state.limiter.get_retry_after(
+            f"manual_cd:vehicle_check:{account_id}",
+            limit=1,
+            window_sec=cooldown_sec,
+            now_ts=ts,
+        ),
         "manual_cooldown_sec": cooldown_sec,
         "manual_daily_used": daily_used,
         "manual_daily_limit": daily_limit,
@@ -523,6 +529,44 @@ async def claim_aftersale_coupons(
         "action": "coupon_claim",
         "cooldown_sec": cds["manual_cooldown_sec"],
         "retry_after_sec": cds["coupon_claim_retry_after"],
+        "server_now_ts": cds["server_now_ts"],
+    }
+    return res
+
+
+@router.post("/vehicle/snapshot")
+async def fetch_vehicle_snapshot(
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """只读抓取领克车辆档案、账户扩展参数与可选 GRIC 实时车况（严禁远程写控、不发推送、不写 run_logs）。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    acct_status = str(account.get("status") or "")
+    if acct_status == "lynkco_logged_out":
+        raise ServiceError(
+            409,
+            "lynkco_logged_out",
+            "当前已手动登出领克 App，请先点击「登录领克 App」后再抓取车辆参数",
+        )
+    if acct_status in ("auth_invalid", "disabled_by_admin"):
+        raise ServiceError(
+            409,
+            "account_not_active",
+            f"账号当前状态为 {acct_status}，无法抓取车辆参数",
+        )
+    _enforce_manual_cooldown(
+        st,
+        action="vehicle_check",
+        account_id=account_id,
+        message="车辆参数查询冷却中",
+    )
+    res = await st.executor.run_vehicle_snapshot(account_id)
+    cds = _build_cooldowns(st, account_id)
+    res["cooldown"] = {
+        "action": "vehicle_check",
+        "cooldown_sec": cds["manual_cooldown_sec"],
+        "retry_after_sec": cds["vehicle_check_retry_after"],
         "server_now_ts": cds["server_now_ts"],
     }
     return res

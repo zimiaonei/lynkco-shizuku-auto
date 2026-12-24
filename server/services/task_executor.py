@@ -41,6 +41,7 @@ from src.lynkco.coupon import (
     scan_and_claim_aftersale_coupons,
 )
 from src.lynkco.daily_tasks import run_daily_tasks, run_status_only
+from src.lynkco.vehicle import fetch_vehicle_and_profile_snapshot
 from src.lynkco.notify import (
     _extract_growth,
     _extract_point,
@@ -545,7 +546,13 @@ def _collect_account_secrets(
 ) -> tuple[str, ...]:
     items: list[str] = []
     if secrets:
-        for key in ("nativeAppSecret", "nativeAppCode", "loginAppCode"):
+        for key in (
+            "nativeAppSecret",
+            "nativeAppCode",
+            "loginAppCode",
+            "gricSecret",
+            "lynkcoAppsecret",
+        ):
             val = str(secrets.get(key) or "").strip()
             if val:
                 register_secret_value(val)
@@ -2959,5 +2966,339 @@ class TaskExecutor:
                 "token_status": tok_status,
                 "notify_result": notify_res,
                 "report_markdown": report_md,
+                "steps": steps,
+            }
+
+    async def run_vehicle_snapshot(self, account_id: str) -> dict[str, Any]:
+        """
+        只读采集领克车辆档案、账户扩展参数与可选 GRIC 实时车况：
+        - 走每账号 `asyncio.Lock` 防并发双刷 `refreshToken`；
+        - 命中有效缓存 token 直接复用；上游返回鉴权失效且持有 `refreshToken` 时强刷重试 1 次；
+        - 若换得新 GRIC JWT，经 AES-256-GCM 绑定 AAD 写入 `vehicle_jwt_enc`（绝不返回前端）；
+        - 快照严格脱敏后缓存至 `vehicle_snapshot_json`（不写 `run_logs`、不发推送通知）。
+        """
+        lock = self._get_account_lock(account_id)
+        async with lock:
+            started_mono = time.monotonic()
+            now_dt = self._now_dt()
+            now_ts = now_dt.timestamp()
+            now_iso = now_dt.isoformat()
+            biz_date = today_shanghai_str(self.clock)
+
+            row = self._load_account_row(account_id)
+            if row is None:
+                raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
+            acct_status = str(row.get("status") or "")
+            if acct_status == "lynkco_logged_out":
+                raise ServiceError(
+                    409,
+                    "lynkco_logged_out",
+                    "当前已手动登出领克 App，请先点击「登录领克 App」后再抓取车辆参数",
+                )
+            if acct_status in ("auth_invalid", "disabled_by_admin"):
+                raise ServiceError(
+                    409,
+                    "account_not_active",
+                    f"账号当前状态为 {acct_status}，无法抓取车辆参数",
+                )
+
+            secrets = self.secrets_svc.get_secrets()
+            if not secrets:
+                raise ServiceError(
+                    503,
+                    "system_secrets_not_configured",
+                    "服务端尚未配置领克应用签名密钥，请联系管理员初始化",
+                )
+
+            cached_tok, refresh_tok, device_id, notify_cfg = self._decrypt_account_fields(
+                account_id, row
+            )
+            token_expire_at = row.get("token_expire_at")
+            refresh_expire_at = row.get("refresh_expire_at")
+            device_masked = _mask_device_id(device_id)
+            extra_secrets = _collect_account_secrets(
+                secrets,
+                token=cached_tok,
+                refresh_token=refresh_tok,
+                notify_cfg=notify_cfg,
+            )
+            gric_secret = str(secrets.get("gricSecret") or "").strip()
+            lynkco_appsecret = str(secrets.get("lynkcoAppsecret") or "").strip()
+
+            cached_gric_jwt = ""
+            cached_gric_jwt_exp = 0
+            raw_jwt_enc = str(row.get("vehicle_jwt_enc") or "")
+            if raw_jwt_enc:
+                try:
+                    cached_gric_jwt = self.crypto.decrypt_field(
+                        raw_jwt_enc,
+                        table="accounts",
+                        record_id=account_id,
+                        column="vehicle_jwt_enc",
+                    )
+                    if cached_gric_jwt:
+                        register_secret_value(cached_gric_jwt)
+                        extra_secrets = tuple(dict.fromkeys((*extra_secrets, cached_gric_jwt)))
+                except Exception:
+                    cached_gric_jwt = ""
+            raw_jwt_exp = row.get("vehicle_jwt_expire_at")
+            if raw_jwt_exp is not None:
+                try:
+                    cached_gric_jwt_exp = int(raw_jwt_exp)
+                except (TypeError, ValueError):
+                    cached_gric_jwt_exp = 0
+
+            steps: list[dict[str, Any]] = []
+            token_refreshed = False
+
+            def _record_step(
+                phase: str,
+                label: str,
+                ok: bool,
+                *,
+                duration_ms: int = 0,
+                summary: str = "",
+                params: dict[str, Any] | None = None,
+            ) -> None:
+                steps.append(
+                    {
+                        "step": len(steps) + 1,
+                        "phase": phase,
+                        "label": label,
+                        "ok": bool(ok),
+                        "duration_ms": max(0, int(duration_ms)),
+                        "timestamp": self._now_dt().strftime("%H:%M:%S"),
+                        "summary": redact_text(summary, extra_secrets=extra_secrets),
+                        "params": _redact_obj(params or {}, extra_secrets),
+                    }
+                )
+
+            def _token_status() -> dict[str, Any]:
+                return {
+                    "source": "refreshed" if token_refreshed else "cache",
+                    "refreshed": token_refreshed,
+                    "token_expires_in_sec": _expires_in_sec(token_expire_at, float(now_ts)),
+                    "refresh_expires_in_sec": _expires_in_sec(refresh_expire_at, float(now_ts)),
+                    "device_id_masked": device_masked,
+                }
+
+            valid_cached = lynkco_login._cached_token_valid(
+                cached_tok, token_expire_at, now_ms=float(now_ts) * 1000.0
+            )
+            used_cached = bool(valid_cached)
+            active_token = valid_cached
+            t_auth = time.monotonic()
+            if active_token:
+                _record_step(
+                    "AUTH",
+                    "复用本地未过期 Token",
+                    True,
+                    duration_ms=int((time.monotonic() - t_auth) * 1000),
+                    summary="命中缓存登录态，跳过续期请求",
+                    params={"token_source": "cache", "device_id": device_masked},
+                )
+            elif refresh_tok and device_id:
+                try:
+                    refreshed = await self._refresh_and_persist(
+                        account_id,
+                        refresh_tok,
+                        device_id,
+                        secrets=secrets,
+                    )
+                except _AccountDeletedDuringExecution:
+                    raise ServiceError(404, "account_not_found", "账号不存在或已销毁") from None
+                except Exception as exc:
+                    kind, msg = _classify_exception(exc, extra_secrets)
+                    if kind == "gateway_error":
+                        raise ServiceError(502, "gateway_error", f"上游网关异常：{msg}") from None
+                    raise ServiceError(401, "auth_invalid", f"领克登录态已失效：{msg}") from None
+                active_token = refreshed["token"]
+                refresh_tok = refreshed["refreshToken"]
+                token_refreshed = True
+                token_expire_at = refreshed.get("expireAt") or token_expire_at
+                refresh_expire_at = refreshed.get("refreshExpireAt") or refresh_expire_at
+                extra_secrets = _collect_account_secrets(
+                    secrets,
+                    token=active_token,
+                    refresh_token=refresh_tok,
+                    notify_cfg=notify_cfg,
+                )
+                if cached_gric_jwt:
+                    extra_secrets = tuple(dict.fromkeys((*extra_secrets, cached_gric_jwt)))
+                _record_step(
+                    "AUTH",
+                    "自动续期 Token",
+                    True,
+                    duration_ms=int((time.monotonic() - t_auth) * 1000),
+                    summary="已通过 refreshToken 续期并原子回写密文",
+                    params={"token_source": "refreshed", "device_id": device_masked},
+                )
+            else:
+                raise ServiceError(401, "auth_invalid", "缺少有效领克登录凭据，请重新登录领克 App")
+
+            def _invoke_fetch(tok: str, jwt_val: str, jwt_exp_val: int) -> dict[str, Any]:
+                return self._call_with_session(
+                    lambda sess: fetch_vehicle_and_profile_snapshot(
+                        token=tok,
+                        device_id=device_id,
+                        secrets=secrets,
+                        gric_secret=gric_secret,
+                        lynkco_appsecret=lynkco_appsecret,
+                        cached_gric_jwt=jwt_val,
+                        cached_gric_jwt_exp=jwt_exp_val,
+                        session=sess,
+                        include_gric=True,
+                        now_ts=now_ts,
+                    ),
+                    observe_gateway=True,
+                )
+
+            t_fetch = time.monotonic()
+            try:
+                raw_snap = await asyncio.to_thread(
+                    _invoke_fetch, active_token, cached_gric_jwt, cached_gric_jwt_exp
+                )
+            except Exception as exc:
+                kind, msg = _classify_exception(exc, extra_secrets)
+                if kind == "gateway_error":
+                    raise ServiceError(502, "gateway_error", f"上游网关异常：{msg}") from None
+                raise ServiceError(502, "vehicle_fetch_failed", f"抓取车辆参数失败：{msg}") from None
+
+            if not raw_snap.get("ok") and raw_snap.get("error_kind") == "auth_invalid":
+                if used_cached and not token_refreshed and refresh_tok and device_id:
+                    t_r2 = time.monotonic()
+                    try:
+                        refreshed = await self._refresh_and_persist(
+                            account_id,
+                            refresh_tok,
+                            device_id,
+                            secrets=secrets,
+                        )
+                    except _AccountDeletedDuringExecution:
+                        raise ServiceError(404, "account_not_found", "账号不存在或已销毁") from None
+                    except Exception as r_exc:
+                        rk, rm = _classify_exception(r_exc, extra_secrets)
+                        if rk == "gateway_error":
+                            raise ServiceError(502, "gateway_error", f"上游网关异常：{rm}") from None
+                        raise ServiceError(401, "auth_invalid", f"领克登录态已失效：{rm}") from None
+                    active_token = refreshed["token"]
+                    refresh_tok = refreshed["refreshToken"]
+                    token_refreshed = True
+                    token_expire_at = refreshed.get("expireAt") or token_expire_at
+                    refresh_expire_at = refreshed.get("refreshExpireAt") or refresh_expire_at
+                    extra_secrets = _collect_account_secrets(
+                        secrets, token=active_token, refresh_token=refresh_tok, notify_cfg=notify_cfg
+                    )
+                    if cached_gric_jwt:
+                        extra_secrets = tuple(dict.fromkeys((*extra_secrets, cached_gric_jwt)))
+                    _record_step(
+                        "AUTH",
+                        "接口鉴权失效，强刷重试",
+                        True,
+                        duration_ms=int((time.monotonic() - t_r2) * 1000),
+                        summary="上游返回登录态失效，已强刷并重试一次",
+                        params={"token_source": "refreshed_after_retry", "device_id": device_masked},
+                    )
+                    t_fetch = time.monotonic()
+                    try:
+                        raw_snap = await asyncio.to_thread(
+                            _invoke_fetch, active_token, cached_gric_jwt, cached_gric_jwt_exp
+                        )
+                    except Exception as exc2:
+                        k2, m2 = _classify_exception(exc2, extra_secrets)
+                        if k2 == "gateway_error":
+                            raise ServiceError(502, "gateway_error", f"上游网关异常：{m2}") from None
+                        raise ServiceError(502, "vehicle_fetch_failed", f"抓取车辆参数失败：{m2}") from None
+                if not raw_snap.get("ok") and raw_snap.get("error_kind") == "auth_invalid":
+                    err_msg = redact_text(
+                        str(raw_snap.get("error_message") or "登录态已失效"),
+                        extra_secrets=extra_secrets,
+                    )
+                    raise ServiceError(401, "auth_invalid", f"领克登录态已失效：{err_msg}")
+
+            fetch_ms = int((time.monotonic() - t_fetch) * 1000)
+            new_gric_jwt = str(raw_snap.pop("new_gric_jwt", "") or "")
+            new_gric_jwt_exp = int(raw_snap.pop("new_gric_jwt_exp", 0) or 0)
+            gric_jwt_updated = bool(raw_snap.pop("gric_jwt_updated", False))
+            if new_gric_jwt:
+                register_secret_value(new_gric_jwt)
+                extra_secrets = tuple(dict.fromkeys((*extra_secrets, new_gric_jwt)))
+
+            raw_snap.pop("ok", None)
+            safe_snapshot = _redact_obj(raw_snap, extra_secrets)
+            ep_statuses = safe_snapshot.get("endpoint_statuses") or {}
+            ok_cnt = sum(1 for v in ep_statuses.values() if isinstance(v, Mapping) and v.get("ok"))
+            total_ep = len(ep_statuses)
+            gric_info = safe_snapshot.get("gric") or {}
+            vehicles_list = safe_snapshot.get("vehicles") or []
+
+            _record_step(
+                "VEHICLE_DIRECT",
+                "直连采集车辆档案与账户扩展",
+                ok_cnt > 0,
+                duration_ms=fetch_ms,
+                summary=f"接口成功 {ok_cnt}/{total_ep}，识别车辆 {len(vehicles_list)} 辆",
+                params={"endpoint_statuses": ep_statuses},
+            )
+            _record_step(
+                "GRIC_TELEMATICS",
+                "GRIC 实时车联状态",
+                gric_info.get("status") in ("ok", "not_configured"),
+                duration_ms=0,
+                summary=str(gric_info.get("message") or gric_info.get("status") or ""),
+                params={"status": gric_info.get("status"), "jwt_updated": gric_jwt_updated},
+            )
+
+            snap_json = json.dumps(safe_snapshot, ensure_ascii=False, separators=(",", ":"))
+            with self.db.transaction() as conn:
+                if gric_jwt_updated and new_gric_jwt:
+                    jwt_enc = self.crypto.encrypt_field(
+                        new_gric_jwt,
+                        table="accounts",
+                        record_id=account_id,
+                        column="vehicle_jwt_enc",
+                    )
+                    cur = conn.execute(
+                        """
+                        UPDATE accounts
+                        SET vehicle_jwt_enc = ?,
+                            vehicle_jwt_expire_at = ?,
+                            vehicle_snapshot_json = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (jwt_enc, new_gric_jwt_exp or None, snap_json, now_iso, account_id),
+                    )
+                else:
+                    cur = conn.execute(
+                        """
+                        UPDATE accounts
+                        SET vehicle_snapshot_json = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (snap_json, now_iso, account_id),
+                    )
+                if cur.rowcount == 0:
+                    raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
+
+            summary_parts = [f"已采集 {len(vehicles_list)} 辆车辆档案（直连 {ok_cnt}/{total_ep} 成功）"]
+            if gric_info.get("status") == "ok":
+                summary_parts.append("GRIC 实时车况已同步")
+            elif gric_info.get("status") == "not_configured":
+                summary_parts.append("GRIC 未配置（可于 /admin 补录 gricSecret 解锁实时车况）")
+            else:
+                summary_parts.append(f"GRIC 暂不可用")
+
+            return {
+                "mode": "vehicle_snapshot",
+                "account_id": account_id,
+                "biz_date": biz_date,
+                "checked_at": now_iso,
+                "duration_ms": int((time.monotonic() - started_mono) * 1000),
+                "snapshot": safe_snapshot,
+                "gric_configured": bool(gric_secret),
+                "summary": redact_text("；".join(summary_parts), extra_secrets=extra_secrets),
+                "token_status": _token_status(),
                 "steps": steps,
             }

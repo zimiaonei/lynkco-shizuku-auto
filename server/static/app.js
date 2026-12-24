@@ -34,6 +34,7 @@
       test_notify: { deadline: 0, totalSec: 180 },
       coupon_check: { deadline: 0, totalSec: 180 },
       coupon_claim: { deadline: 0, totalSec: 180 },
+      vehicle_check: { deadline: 0, totalSec: 180 },
     },
     cooldownBannerAction: "",
     cooldownBannerPrefix: "",
@@ -368,13 +369,14 @@
             test_notify: "测试推送",
             coupon_check: "售后券检查",
             coupon_claim: "售后券领取",
+            vehicle_check: "车辆参数查询",
           };
           announcer.textContent = `${nameMap[action] || "操作"}冷却已结束，可重新触发`;
         }
       }
       const lockedByStatus =
         state.account &&
-        (((action === "run_now" || action === "coupon_claim") &&
+        (((action === "run_now" || action === "coupon_claim" || action === "vehicle_check") &&
           (state.account.status === "auth_invalid" ||
             state.account.status === "lynkco_logged_out" ||
             state.account.status === "disabled_by_admin")) ||
@@ -492,6 +494,7 @@
     const remNotify = renderActionCooldownButton("test_notify", "btn-test-notify", "cd-badge-test-notify");
     const remCouponCheck = renderActionCooldownButton("coupon_check", "btn-coupon-check", "cd-badge-coupon-check");
     const remCouponClaim = renderActionCooldownButton("coupon_claim", "btn-coupon-claim", "cd-badge-coupon-claim");
+    const remVehicle = renderActionCooldownButton("vehicle_check", "btn-vehicle-refresh", "cd-badge-vehicle-check");
 
     // 4. 429 限流提示条本身同步跳秒，绝不静态卡死
     const cdBanner = document.getElementById("cooldown-live-banner");
@@ -503,6 +506,7 @@
         test_notify: remNotify,
         coupon_check: remCouponCheck,
         coupon_claim: remCouponClaim,
+        vehicle_check: remVehicle,
       };
       const curRem = mapRem[state.cooldownBannerAction] ?? 0;
       if (curRem > 0) {
@@ -870,6 +874,134 @@
     }
   }
 
+  function renderVehicleCard(snapshot, gricConfigured) {
+    const pill = document.getElementById("vehicle-gric-pill");
+    const updatedEl = document.getElementById("vehicle-updated-at");
+    const wrap = document.getElementById("vehicle-content-wrap");
+    if (!pill || !updatedEl || !wrap) return;
+
+    const gric = (snapshot && snapshot.gric) || {};
+    pill.className = "pill";
+    if (gric.status === "ok") {
+      pill.textContent = "GRIC 实时车况已连通";
+      pill.classList.add("pill-success");
+    } else if (gricConfigured) {
+      pill.textContent = gric.status === "error" ? "GRIC 暂不可用" : "GRIC 已配置待采集";
+      pill.classList.add(gric.status === "error" ? "pill-warning" : "pill-brand");
+    } else {
+      pill.textContent = "GRIC 未配置（仅直连档案）";
+    }
+
+    if (!snapshot || typeof snapshot !== "object") {
+      updatedEl.textContent = "尚未采集";
+      wrap.hidden = true;
+      wrap.replaceChildren();
+      return;
+    }
+
+    updatedEl.textContent = snapshot.checked_at ? `采集于 ${formatIsoShort(snapshot.checked_at)}` : "已采集";
+    wrap.replaceChildren();
+    wrap.hidden = false;
+
+    const addKv = (dl, label, val, extraClass = "") => {
+      const item = document.createElement("div");
+      item.className = "vehicle-kv-item";
+      const dt = document.createElement("dt");
+      dt.textContent = label;
+      const dd = document.createElement("dd");
+      if (extraClass) dd.className = extraClass;
+      dd.textContent = val !== null && val !== undefined && val !== "" ? String(val) : "--";
+      item.append(dt, dd);
+      dl.append(item);
+    };
+
+    // 1. 车辆档案卡片列表
+    const vehicles = Array.isArray(snapshot.vehicles) ? snapshot.vehicles : [];
+    if (vehicles.length > 0) {
+      const grid = document.createElement("div");
+      grid.className = "vehicle-grid";
+      for (const v of vehicles) {
+        const card = document.createElement("article");
+        card.className = "vehicle-item-card";
+        const heading = document.createElement("h4");
+        heading.textContent = v.vehicle_type_name || v.item_name || v.vehicle_type || "领克车辆";
+        const dl = document.createElement("dl");
+        dl.className = "vehicle-kv-grid";
+        addKv(dl, "脱敏车架号", v.vin_masked, "mono");
+        addKv(dl, "车身颜色", v.color_name || v.color_code);
+        addKv(dl, "年款 / 配置", [v.year_edition_name, v.sale_version_name, v.appearance_name].filter(Boolean).join(" · ") || v.item_name);
+        addKv(dl, "动力 / 驱动", [v.engine_name, v.transmission_name].filter(Boolean).join(" · "));
+        addKv(dl, "类目", v.category_path);
+        if (v.sim_cert) {
+          addKv(dl, "SIM 实名状态", `${v.sim_cert.auth_result || v.sim_cert.auth_status || "--"}${v.sim_cert.auth_date ? `（${v.sim_cert.auth_date.slice(0, 10)}）` : ""}`);
+        }
+        card.append(heading, dl);
+        grid.append(card);
+      }
+      wrap.append(grid);
+    }
+
+    // 2. 账户扩展参数
+    const prof = snapshot.profile || {};
+    const counts = prof.counts || {};
+    const exp = prof.expiring_energy || {};
+    const profCard = document.createElement("article");
+    profCard.className = "vehicle-item-card";
+    const profTitle = document.createElement("h4");
+    profTitle.textContent = "账户与卡券扩展参数（直连）";
+    const profDl = document.createElement("dl");
+    profDl.className = "vehicle-kv-grid";
+    addKv(profDl, "昵称", prof.display_name);
+    addKv(profDl, "认证车主", prof.is_car_owner === true ? "是" : prof.is_car_owner === false ? "否" : "--");
+    addKv(profDl, "会员等级", [prof.member_level, prof.vehicle_identify].filter(Boolean).join(" · "));
+    addKv(profDl, "持有卡券总数", counts.coupon_count !== null && counts.coupon_count !== undefined ? `${counts.coupon_count} 张` : "--", "tnum");
+    addKv(profDl, "勋章 / 粉丝 / 关注", `${counts.medal_count ?? "--"} / ${counts.fans_count ?? "--"} / ${counts.focus_count ?? "--"}`, "tnum");
+    addKv(profDl, "即将过期积分", exp.point !== null && exp.point !== undefined ? `${exp.point} 分${exp.expired_date ? `（${exp.expired_date}）` : ""}` : "--", "tnum");
+    profCard.append(profTitle, profDl);
+    wrap.append(profCard);
+
+    // 3. GRIC 实时车况子面板
+    const gricCard = document.createElement("article");
+    gricCard.className = "vehicle-item-card";
+    const gricTitle = document.createElement("h4");
+    gricTitle.textContent = "GRIC 实时车况";
+    gricCard.append(gricTitle);
+
+    if (gric.status === "ok" && gric.vehicle_status) {
+      const vs = gric.vehicle_status;
+      const energy = vs.energy || {};
+      const chg = vs.charging || {};
+      const sec = vs.security || {};
+      const cli = vs.climate || {};
+      const maint = vs.maintenance || {};
+      const tires = vs.tires || {};
+      const pos = vs.position || {};
+      const gricDl = document.createElement("dl");
+      gricDl.className = "vehicle-kv-grid";
+      if (energy.soc_pct !== null && energy.soc_pct !== undefined) addKv(gricDl, "动力电池 SOC", `${energy.soc_pct}%`, "tnum");
+      if (energy.ev_range_km !== null && energy.ev_range_km !== undefined) addKv(gricDl, "纯电续航", `${energy.ev_range_km} km`, "tnum");
+      if (energy.fuel_level_pct !== null && energy.fuel_level_pct !== undefined) addKv(gricDl, "油量", `${energy.fuel_level_pct}%`, "tnum");
+      if (energy.total_range_km !== null && energy.total_range_km !== undefined) addKv(gricDl, "综合续航", `${energy.total_range_km} km`, "tnum");
+      if (energy.odometer_km !== null && energy.odometer_km !== undefined) addKv(gricDl, "总里程", `${energy.odometer_km} km`, "tnum");
+      addKv(gricDl, "充电状态", chg.is_charging === true ? "充电中" : chg.is_charging === false ? "未充电" : chg.status || "--");
+      addKv(gricDl, "中控锁", sec.central_locked === true ? "已锁车" : sec.central_locked === false ? "未锁车" : "--");
+      addKv(gricDl, "门 / 窗未关数", `${sec.doors_open_count ?? 0} / ${sec.windows_open_count ?? 0}`, "tnum");
+      addKv(gricDl, "车内 / 车外温度", `${cli.interior_temp_c ?? "--"}°C / ${cli.exterior_temp_c ?? "--"}°C`, "tnum");
+      const fmtTire = (t) => (t && t.pressure_bar !== null && t.pressure_bar !== undefined ? `${t.pressure_bar}` : "--");
+      addKv(gricDl, "胎压（前左/前右/后左/后右）", `${fmtTire(tires.fl)} / ${fmtTire(tires.fr)} / ${fmtTire(tires.rl)} / ${fmtTire(tires.rr)}`, "tnum");
+      addKv(gricDl, "距下次保养", `${maint.distance_to_service_km ?? "--"} km / ${maint.days_to_service ?? "--"} 天`, "tnum");
+      addKv(gricDl, "未读车联消息 / 定位", `${gric.unread_car_messages ?? "--"} 条 / ${pos.located ? "已定位(已脱敏)" : "无"}`);
+      gricCard.append(gricDl);
+    } else {
+      const hint = document.createElement("p");
+      hint.className = "hint";
+      hint.style.margin = "0";
+      hint.textContent = gric.message || "暂未配置 GRIC 密钥（可在管理后台补录 gricSecret 解锁实时车况）。";
+      gricCard.append(hint);
+    }
+    wrap.append(gricCard);
+  }
+
   function renderTelemetryConsole(payload) {
     state.lastTelemetry = payload;
     const panel = document.getElementById("telemetry-panel");
@@ -894,24 +1026,29 @@
     const isRun = mode === "run_now";
     const isCoupon = mode === "coupon_check" || mode === "coupon_claim";
     const isCouponClaim = mode === "coupon_claim";
+    const isVehicle = mode === "vehicle_snapshot";
     modePill.textContent = isRun
       ? "立即签到执行"
       : mode === "test_notify"
         ? "推送通道测试"
-        : isCouponClaim
-          ? "售后服务券领取"
-          : mode === "coupon_check"
-            ? "售后服务券体检"
-            : "只读状态检查";
+        : isVehicle
+          ? "车辆与账户参数"
+          : isCouponClaim
+            ? "售后服务券领取"
+            : mode === "coupon_check"
+              ? "售后服务券体检"
+              : "只读状态检查";
     titleEl.textContent = isRun
       ? "签到与分享全链路诊断"
       : mode === "test_notify"
         ? "多渠道推送诊断结果"
-        : isCouponClaim
-          ? "售后服务券扫描与领取报告"
-          : mode === "coupon_check"
-            ? "售后服务券只读体检报告"
-            : "账户状态只读体检报告";
+        : isVehicle
+          ? "车辆档案与 GRIC 车联只读诊断"
+          : isCouponClaim
+            ? "售后服务券扫描与领取报告"
+            : mode === "coupon_check"
+              ? "售后服务券只读体检报告"
+              : "账户状态只读体检报告";
     durPill.textContent = `${payload.duration_ms ?? 0} ms`;
     timeLabel.textContent = (payload.executed_at || payload.checked_at || "").replace("T", " ").slice(0, 19);
 
@@ -941,6 +1078,10 @@
         statusPill.textContent = claimableCnt > 0 ? `✓ 可领 ${claimableCnt} 张` : "○ 暂无新可领券";
         statusPill.classList.add(claimableCnt > 0 ? "pill-success" : "pill-brand");
       }
+    } else if (isVehicle) {
+      const gricSt = payload.snapshot?.gric?.status;
+      statusPill.textContent = gricSt === "ok" ? "✓ 直连+GRIC" : gricSt === "not_configured" ? "○ 仅直连" : "⚠ 部分可用";
+      statusPill.classList.add(gricSt === "ok" ? "pill-success" : gricSt === "not_configured" ? "pill-brand" : "pill-warning");
     } else if (mode === "test_notify") {
       statusPill.textContent = payload.any_sent ? "✓ 推送已发出" : "⚠ 未配置渠道";
       statusPill.classList.add(payload.any_sent ? "pill-success" : "pill-warning");
@@ -970,6 +1111,33 @@
       }
       tasksWrap.hidden = true;
       stepsWrap.hidden = true;
+      return;
+    }
+
+    if (isVehicle) {
+      const snap = payload.snapshot || {};
+      const ep = snap.endpoint_statuses || {};
+      const epKeys = Object.keys(ep);
+      const okCnt = epKeys.filter((k) => ep[k]?.ok).length;
+      const prof = snap.profile || {};
+      const counts = prof.counts || {};
+      paramsGrid.append(
+        createParamCell("直连+车联接口", `${okCnt} / ${epKeys.length} 成功`, "tnum"),
+        createParamCell("识别车辆数", `${(snap.vehicles || []).length} 辆`, "tnum"),
+        createParamCell("持有卡券总数", counts.coupon_count !== null && counts.coupon_count !== undefined ? `${counts.coupon_count} 张` : "--", "tnum"),
+        createParamCell("认证车主", prof.is_car_owner === true ? "是" : prof.is_car_owner === false ? "否" : "--"),
+        createParamCell("GRIC 状态", snap.gric?.status || "--"),
+        createParamCell("Token 来源", formatTokenSourceLabel(tok.source)),
+        createParamCell("Token 剩余寿命", formatDurationHuman(tok.token_expires_in_sec)),
+        createParamCell("设备标识（脱敏）", tok.device_id_masked || "--", "mono")
+      );
+      tasksWrap.hidden = true;
+      if (Array.isArray(payload.steps) && payload.steps.length > 0) {
+        stepsWrap.hidden = false;
+        renderStepsInto(stepsList, payload.steps);
+      } else {
+        stepsWrap.hidden = true;
+      }
       return;
     }
 
@@ -1342,6 +1510,7 @@
       setActionCooldown("test_notify", cds.test_notify_retry_after, cds.manual_cooldown_sec);
       setActionCooldown("coupon_check", cds.coupon_check_retry_after, cds.manual_cooldown_sec);
       setActionCooldown("coupon_claim", cds.coupon_claim_retry_after, cds.manual_cooldown_sec);
+      setActionCooldown("vehicle_check", cds.vehicle_check_retry_after, cds.manual_cooldown_sec);
       const remDaily = Math.max(0, (cds.manual_daily_limit ?? 5) - (cds.manual_daily_used ?? 0));
       document.getElementById("manual-quota-pill").textContent =
         `今日手动余量 ${remDaily} / ${cds.manual_daily_limit ?? 5}`;
@@ -1389,6 +1558,7 @@
         couponSummaryEl.textContent = "仅巡检「领券中心 · 售后服务」固定入口的免费券，严禁消耗 Co客积分或触碰付费券；可在「调度、推送与外观」开启定期巡检。";
       }
     }
+    renderVehicleCard(acc.vehicle_snapshot || null, Boolean(acc.gric_configured));
 
     const ch = acc.notify_channels || {};
     const channelLabels = [
@@ -2663,6 +2833,43 @@
         renderLiveTimers();
       }
     });
+
+    // 车辆档案与可选 GRIC 实时车联：只读抓取
+    const vehBtn = document.getElementById("btn-vehicle-refresh");
+    if (vehBtn) {
+      vehBtn.addEventListener("click", async () => {
+        vehBtn.dataset.busy = "1";
+        vehBtn.disabled = true;
+        showToast("正在只读抓取车辆档案、账户扩展与 GRIC 车联参数…", "info");
+        try {
+          const res = await apiFetch("/api/account/vehicle/snapshot", { method: "POST" });
+          if (res.cooldown) {
+            if (res.cooldown.server_now_ts) syncServerClock(res.cooldown.server_now_ts);
+            setActionCooldown("vehicle_check", res.cooldown.retry_after_sec, res.cooldown.cooldown_sec);
+          }
+          renderVehicleCard(res.snapshot || null, Boolean(res.gric_configured));
+          renderTelemetryConsole(res);
+          showToast(res.summary || "车辆参数采集完成", "success");
+        } catch (err) {
+          if (err.status === 429 && err.detail?.retry_after) {
+            if (err.detail.server_now_ts) syncServerClock(err.detail.server_now_ts);
+            showLiveCooldownBanner("vehicle_check", "车辆参数查询冷却中", err.detail.retry_after);
+          }
+          showToast(err.message, "danger");
+          if (err.code === "auth_invalid" || err.code === "lynkco_logged_out") {
+            openLynkcoAuthModal({
+              fromLogin: false,
+              title: err.code === "auth_invalid" ? "领克登录态已失效 · 请重新登录" : "登录领克 App",
+              reason: err.message,
+              level: err.code === "auth_invalid" ? "danger" : "warning",
+            });
+          }
+        } finally {
+          delete vehBtn.dataset.busy;
+          renderLiveTimers();
+        }
+      });
+    }
 
     // 复制脱敏诊断报告
     document.getElementById("btn-copy-telemetry").addEventListener("click", async () => {

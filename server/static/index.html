@@ -517,6 +517,27 @@
         </div>
       </section>
 
+      <!-- 车辆档案、账户扩展与可选 GRIC 实时车联参数（严格只读） -->
+      <section class="card" style="margin-block-start: 0.95rem;" aria-label="车辆档案与车联参数">
+        <div class="card-head" style="margin-block-end: 0.55rem;">
+          <div class="btn-row">
+            <h3 style="margin: 0;">车辆档案与车联参数</h3>
+            <span id="vehicle-gric-pill" class="pill">GRIC 未配置</span>
+          </div>
+          <span id="vehicle-updated-at" class="hint mono tnum">尚未采集</span>
+        </div>
+        <p id="vehicle-summary-line" class="muted" style="margin: 0 0 0.75rem; font-size: 0.86rem;">
+          使用现有登录态直连读取车辆档案、SIM 实名、会员等级、卡券总数与即将过期 Co客积分（严格剥离隐私字段，不含远程控车与原始 GPS）；在管理后台配置 gricSecret 后可解锁实时电量/油量、续航、里程、胎压与门窗锁态。
+        </p>
+        <div class="action-deck">
+          <button type="button" id="btn-vehicle-refresh" class="btn-cooldown">
+            <span class="btn-label">只读抓取车辆与账户参数</span>
+            <span id="cd-badge-vehicle-check" class="cd-badge" hidden>00:00</span>
+          </button>
+        </div>
+        <div id="vehicle-content-wrap" class="vehicle-content-wrap" hidden></div>
+      </section>
+
       <!-- 只读检查 / 立即签到 详细参数与步骤日志诊断终端 -->
       <section id="telemetry-panel" class="telemetry-panel" style="margin-block-start: 0.95rem;" aria-label="实时诊断参数与步骤日志" hidden>
         <div class="telemetry-head">

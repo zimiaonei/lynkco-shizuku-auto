@@ -850,6 +850,10 @@ class AdminSecretsManualRequest(BaseModel):
     nativeAppSecret: str | None = None
     nativeAppCode: str | None = None
     loginAppCode: str | None = None
+    gricSecret: str | None = None
+    lynkcoAppsecret: str | None = None
+    clear_gric_secret: bool = False
+    clear_lynkco_appsecret: bool = False
 
     @field_validator("raw_json")
     @classmethod
@@ -863,7 +867,14 @@ class AdminSecretsManualRequest(BaseModel):
             raise ValueError("raw_json 体积过大")
         return cleaned
 
-    @field_validator("nativeAppKey", "nativeAppSecret", "nativeAppCode", "loginAppCode")
+    @field_validator(
+        "nativeAppKey",
+        "nativeAppSecret",
+        "nativeAppCode",
+        "loginAppCode",
+        "gricSecret",
+        "lynkcoAppsecret",
+    )
     @classmethod
     def _v_secret_field(cls, v: str | None) -> str | None:
         if v is None:

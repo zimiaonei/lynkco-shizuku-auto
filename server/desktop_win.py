@@ -1244,6 +1244,7 @@ def check_runtime_dependencies() -> tuple[bool, list[str]]:
         "PIL",
         "webview",
         "src.lynkco.coupon",
+        "src.lynkco.vehicle",
         "server.version",
         "server.services.ota_service",
     )

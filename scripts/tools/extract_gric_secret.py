@@ -382,15 +382,16 @@ def _download_file(url: str, dest: Path, *, timeout: int = 180, max_total_sec: i
         cmd = [
             "aria2c",
             "-x", "16", "-s", "16", "-k", "4M",
+            "--disable-ipv6=true",
             "--file-allocation=none",
             "--allow-overwrite=true",
             "--auto-file-renaming=false",
             "--console-log-level=notice",
             "--summary-interval=15",
-            "--connect-timeout=20",
-            "--timeout=30",
+            "--connect-timeout=10",
+            "--timeout=15",
             "--lowest-speed-limit=10K",
-            "--max-tries=5",
+            "--max-tries=2",
             "--retry-wait=3",
             f"--user-agent={_CHROME_UA}",
             "-d", str(dest.parent),
@@ -413,7 +414,7 @@ def _download_file(url: str, dest: Path, *, timeout: int = 180, max_total_sec: i
         remaining = max(30, int(max_total_sec - (time.time() - t0)))
         print(f"    [curl] 尝试下载: {dest.name} (限时 {remaining}s)", flush=True)
         curl_cmd = [
-            "curl", "-fSL",
+            "curl", "-4", "-fSL",
             "--connect-timeout", "20",
             "--speed-limit", "10240",
             "--speed-time", "45",
@@ -769,7 +770,50 @@ def _print_emulator_log_tail(emu_log: Path, lines: int = 40) -> None:
         pass
 
 
-def _dump_single_round(adb_bin: str, pid: str, snap_dir: Path, seq: int) -> list[Path]:
+def _extract_utf16be_ascii(blob: bytes) -> bytes:
+    runs = re.findall(rb"(?:\x00[\x20-\x7e]){8,}", blob)
+    if not runs:
+        return b""
+    return b"\n".join(r[1::2] for r in runs)
+
+
+def _dump_hprof_fallback(adb_bin: str, pid: str, snap_dir: Path, seq: int) -> Path | None:
+    remote = "/data/local/tmp/cc_heap.hprof"
+    try:
+        _adb(adb_bin, "shell", "rm", "-f", remote, timeout=10)
+        _adb(adb_bin, "shell", "am", "dumpheap", pid, remote, timeout=30)
+        last_sz = -1
+        stable = 0
+        for _ in range(8):
+            time.sleep(1.5)
+            sz_raw = str(_adb(adb_bin, "shell", f"stat -c %s {remote} 2>/dev/null", timeout=10)).strip()
+            if sz_raw.isdigit():
+                sz = int(sz_raw)
+                if sz > 100000:
+                    if sz == last_sz:
+                        stable += 1
+                        if stable >= 1:
+                            break
+                    else:
+                        stable = 0
+                    last_sz = sz
+        if last_sz <= 100000:
+            print(f"    [diag] HPROF 未生成或过小 (size={last_sz})", flush=True)
+            return None
+        raw = _adb(adb_bin, "exec-out", f"cat {remote} 2>/dev/null", binary=True, timeout=90)
+        _adb(adb_bin, "shell", "rm", "-f", remote, timeout=10)
+        if not isinstance(raw, bytes) or len(raw) <= 100000:
+            return None
+        out_p = snap_dir / f"hprof_{seq:03d}.bin"
+        out_p.write_bytes(raw)
+        print(f"    [*] HPROF 堆快照完成 ({len(raw) / 1048576:.1f} MB)", flush=True)
+        return out_p
+    except Exception as exc:
+        print(f"    [diag] HPROF 回退异常（忽略）: {str(exc)[:160]}", flush=True)
+        return None
+
+
+def _dump_single_round(adb_bin: str, pid: str, snap_dir: Path, seq: int) -> tuple[list[Path], int]:
     maps = str(_adb(adb_bin, "shell", "cat", f"/proc/{pid}/maps"))
     regions: list[tuple[int, int]] = []
     for line in maps.splitlines():
@@ -777,10 +821,14 @@ def _dump_single_round(adb_bin: str, pid: str, snap_dir: Path, seq: int) -> list
         if m and "dalvik-main space" in m.group(4) and m.group(3).startswith("rw"):
             regions.append((int(m.group(1), 16), int(m.group(2), 16)))
     regions.sort(key=lambda r: r[1] - r[0], reverse=True)
+    if seq == 1:
+        desc = [f"{s:#x}-{e:#x}({(e - s) / 1048576:.1f}MB)" for s, e in regions[:4]]
+        print(f"    [*] 首轮 dalvik-main space 匹配 {len(regions)} 个区域: {desc}", flush=True)
     bs = 32 * 1048576
     round_cap = 512 * 1048576
     written = 0
     files: list[Path] = []
+    diag_done = False
     for start, end in regions[:4]:
         hi = end
         while hi > start and written < round_cap:
@@ -792,19 +840,32 @@ def _dump_single_round(adb_bin: str, pid: str, snap_dir: Path, seq: int) -> list
                 data = _adb(
                     adb_bin,
                     "exec-out",
-                    f"dd if=/proc/{pid}/mem bs=4096 skip={skip} count={cnt}",
+                    f"dd if=/proc/{pid}/mem bs=4096 skip={skip} count={cnt} 2>/dev/null",
                     binary=True,
                     timeout=120,
                 )
             except Exception:
                 break
-            if isinstance(data, bytes) and data:
+            if isinstance(data, bytes) and len(data) >= 4096:
                 out_p = snap_dir / f"heap_{seq:03d}_{lo:x}.bin"
                 chunk = data[: cnt * 4096]
                 out_p.write_bytes(chunk)
                 files.append(out_p)
                 written += len(chunk)
-    return files
+            else:
+                if seq == 1 and not diag_done:
+                    diag_done = True
+                    diag = str(
+                        _adb(
+                            adb_bin,
+                            "shell",
+                            f"dd if=/proc/{pid}/mem bs=4096 skip={skip} count=1 2>&1 | head -c 240",
+                            timeout=15,
+                        )
+                    )
+                    print(f"    [diag] dd 首块探测 (skip={skip}, len={len(data) if isinstance(data, bytes) else -1}): {diag!r}", flush=True)
+                break
+    return files, written
 
 
 def _trim_counter(counter: Counter[str], keep: int = 500) -> Counter[str]:
@@ -846,6 +907,13 @@ def _cmd_auto_ci(args: argparse.Namespace) -> int:
         _adb(adb_bin, "root")
         time.sleep(2)
         _adb(adb_bin, "wait-for-device")
+        try:
+            _adb(adb_bin, "shell", "setenforce", "0", timeout=10)
+        except Exception:
+            pass
+        uid_out = str(_adb(adb_bin, "shell", "id", timeout=10)).strip()
+        se_out = str(_adb(adb_bin, "shell", "getenforce", timeout=10)).strip()
+        print(f"[*] adb 权限校验: id={uid_out} | selinux={se_out}", flush=True)
 
         found_secret = ""
         verified_by = ""
@@ -915,33 +983,51 @@ def _cmd_auto_ci(args: argparse.Namespace) -> int:
                     if cur_pid is None:
                         print(f"    [*] 第 {round_idx}/8 轮前主进程无法恢复，结束采样。", flush=True)
                         break
-                    round_files = _dump_single_round(adb_bin, cur_pid, snap_dir, round_idx)
+                    round_files, round_bytes = _dump_single_round(adb_bin, cur_pid, snap_dir, round_idx)
+                    extra_hprof: Path | None = None
+                    if round_bytes < 1048576 or (round_idx in (2, 4, 6) and not found_secret):
+                        extra_hprof = _dump_hprof_fallback(adb_bin, cur_pid, snap_dir, round_idx)
+                        if extra_hprof is not None:
+                            round_files.append(extra_hprof)
                     total_chunks += len(round_files)
-                    print(f"    [*] 第 {round_idx}/8 轮流式快照完成（PID={cur_pid}, {len(round_files)} 块，累计 {total_chunks} 块）", flush=True)
+                    round_hex_hits = 0
                     new_tier1: list[str] = []
                     for p in round_files:
                         try:
-                            blob = p.read_bytes()
+                            raw_blob = p.read_bytes()
                         finally:
                             p.unlink(missing_ok=True)
-                        sts_hits = [(sts, blob, off + len(sts)) for sts, off in extract_sts_candidates(blob)]
-                        if sts_hits:
-                            hit = verify_sts_self(sts_hits)
-                            if hit:
-                                found_secret = hit
-                                verified_by = "sts_self_verify"
-                                break
-                        for cand in collect_cfg_anchor_candidates([blob], extra_anchors=runtime_anchors):
-                            if cand not in seen_tier1:
-                                seen_tier1.add(cand)
-                                new_tier1.append(cand)
-                        for m in HEX32_RE.finditer(blob):
-                            val = m.group(0).decode("ascii")
-                            global_hex_counter[val] += 1
-                        if len(global_hex_counter) > 5000:
-                            global_hex_counter = _trim_counter(global_hex_counter, keep=500)
+                        scan_blobs = [raw_blob]
+                        if p.name.startswith("hprof_"):
+                            utf16_ascii = _extract_utf16be_ascii(raw_blob)
+                            if utf16_ascii:
+                                scan_blobs.append(utf16_ascii)
+                        for blob in scan_blobs:
+                            sts_hits = [(sts, blob, off + len(sts)) for sts, off in extract_sts_candidates(blob)]
+                            if sts_hits:
+                                hit = verify_sts_self(sts_hits)
+                                if hit:
+                                    found_secret = hit
+                                    verified_by = "sts_self_verify"
+                                    break
+                            for cand in collect_cfg_anchor_candidates([blob], extra_anchors=runtime_anchors):
+                                if cand not in seen_tier1:
+                                    seen_tier1.add(cand)
+                                    new_tier1.append(cand)
+                            for m in HEX32_RE.finditer(blob):
+                                val = m.group(0).decode("ascii")
+                                global_hex_counter[val] += 1
+                                round_hex_hits += 1
+                            if len(global_hex_counter) > 5000:
+                                global_hex_counter = _trim_counter(global_hex_counter, keep=500)
+                        if found_secret:
+                            break
                     for p in round_files:
                         p.unlink(missing_ok=True)
+                    print(
+                        f"    [*] 第 {round_idx}/8 轮流式快照完成（PID={cur_pid}, {len(round_files)} 块, dd={round_bytes / 1048576:.1f}MB, hex32={round_hex_hits}, 累计锚点={len(seen_tier1)}, 去重hex32={len(global_hex_counter)}）",
+                        flush=True,
+                    )
                     if found_secret:
                         break
                     if new_tier1 and online_budget > 0:

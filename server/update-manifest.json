@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
   "target": "server",
-  "version": "1.1.4",
-  "tag": "server-v1.1.4",
-  "publishedAtIso": "2026-12-24T13:28:25Z",
-  "releaseNotes": "轻云签 CloudCheck Web 服务端 server-v1.1.4\n\n核心更新：\n- 新增 GRIC 实时车联密钥云端零明文提取（L2 一键自动回收 + L1 免 PAT 加密粘贴）：采用内存一次性 X25519 + HKDF-SHA256 + AES-256-GCM 密文信封（CCSEAL1.，30 分钟自动销毁、用完即毁），配套 GitHub Actions 无头模拟器与无 HAR 双接口验签自证，GitHub 日志与 Artifact 全程零明文，公网与内网均无需反向回调；\n- 新增车辆档案与 GRIC 车联静默定时刷新（12V 蓄电池安全）：默认关闭，支持 2/6/12/24 小时刷新间隔，全程零唤醒车辆、零 run_logs 与常规推送打扰，失败 30 分钟退避并接入全局熔断；\n- 修复短 X-DEVICE-ID 触发 GRIC 网关 00A02 拦截问题，并在 scripts/server/docker_ota_upgrade.sh 中新增升级前文件时间戳刷新以规避 Docker BuildKit mtime=0 陈旧缓存。",
-  "artifactFile": "cloudcheck-server-server-v1.1.4.tar.gz",
-  "sha256": "62930d3059a77d3085e900e9c7625a40382353ef8005b88059f0b3de2fb75985",
-  "bytes": 285158,
+  "version": "1.1.5",
+  "tag": "server-v1.1.5",
+  "publishedAtIso": "2026-12-24T15:09:05Z",
+  "releaseNotes": "feat(v1.1.5): support dynamic GRIC tspHost/v3 telemetry, auto-polling extractor, and GHCR Docker publish",
+  "artifactFile": "cloudcheck-server-server-v1.1.5.tar.gz",
+  "sha256": "081aeae3c0240656d1a5064359d801fdc9d35c50ae145882cdf7216beeb59a05",
+  "bytes": 290888,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.4/cloudcheck-server-server-v1.1.4.tar.gz"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.5/cloudcheck-server-server-v1.1.5.tar.gz"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.4/cloudcheck-server-server-v1.1.4.tar.gz"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.5/cloudcheck-server-server-v1.1.5.tar.gz"
     }
   ],
   "minPython": "3.12",
-  "packageFile": "cloudcheck-server-server-v1.1.4.tar.gz",
+  "packageFile": "cloudcheck-server-server-v1.1.5.tar.gz",
   "requirementsSha256": "89ef41593087776d7994548dc6f8bba8f275b9f1b2abe813a5dc82b42b2d1f52"
 }

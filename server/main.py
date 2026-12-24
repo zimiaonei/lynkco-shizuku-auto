@@ -38,6 +38,7 @@ from server.services.admin_alert import AdminAlertService
 from server.services.app_secrets import AppSecretsService
 from server.services.auth_service import AuthService
 from server.services.errors import ServiceError
+from server.services.gric_extract import GricExtractService
 from server.services.ota_service import OtaUpdateService
 from server.services.scheduler import StaggeredScheduler
 from server.services.task_executor import TaskExecutor
@@ -191,6 +192,7 @@ def create_app(
     secrets_svc = AppSecretsService(db, crypto, clock=clock)
     # 预加载已配置的密钥以注册全局脱敏缓存
     secrets_svc.get_secrets()
+    gric_extract_svc = GricExtractService(db, crypto, secrets_svc, clock=clock)
     admin_alert = AdminAlertService(cfg, db=db, crypto=crypto, clock=clock)
     ota_svc = OtaUpdateService(
         cfg,
@@ -272,6 +274,7 @@ def create_app(
     app_instance.state.invite_crypto = invite_crypto
     app_instance.state.limiter = limiter
     app_instance.state.secrets_svc = secrets_svc
+    app_instance.state.gric_extract_svc = gric_extract_svc
     app_instance.state.admin_alert = admin_alert
     app_instance.state.ota_svc = ota_svc
     app_instance.state.version = APP_VERSION

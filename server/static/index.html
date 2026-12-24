@@ -523,6 +523,7 @@
           <div class="btn-row">
             <h3 style="margin: 0;">车辆档案与车联参数</h3>
             <span id="vehicle-gric-pill" class="pill">GRIC 未配置</span>
+            <span id="vehicle-auto-pill" class="pill">定时关闭</span>
           </div>
           <span id="vehicle-updated-at" class="hint mono tnum">尚未采集</span>
         </div>
@@ -689,6 +690,36 @@
                     <option value="168">每 7 天检查一次</option>
                   </select>
                 </div>
+              </div>
+            </fieldset>
+
+            <fieldset class="radio-group" style="margin-block-end: 1rem; padding: 0.85rem 1rem;">
+              <legend>车辆与车联参数定时自动刷新（零唤醒、不耗电瓶）</legend>
+              <div class="field" style="margin-block-end: 0.65rem;">
+                <div class="check-row">
+                  <input type="checkbox" id="set-auto-vehicle" name="auto_refresh_vehicle" aria-describedby="set-auto-vehicle-hint">
+                  <label for="set-auto-vehicle" style="font-weight: 500; cursor: pointer;">启用定时只读刷新车辆与 GRIC 实时车况</label>
+                </div>
+                <span id="set-auto-vehicle-hint" class="hint">仅只读拉取云端最后上报快照，绝不发送车辆唤醒或心跳请求；常规刷新静默更新卡片、不写运行日志也不推送打扰。</span>
+              </div>
+              <div class="btn-row" role="group" aria-label="刷新间隔">
+                <span class="hint" style="margin-inline-end: 0.35rem;">刷新周期：</span>
+                <label class="check-row" style="margin: 0;">
+                  <input type="radio" id="veh-iv-2" name="vehicle_refresh_interval_hours" value="2">
+                  <span>每 2 小时</span>
+                </label>
+                <label class="check-row" style="margin: 0;">
+                  <input type="radio" id="veh-iv-6" name="vehicle_refresh_interval_hours" value="6" checked>
+                  <span>每 6 小时（推荐）</span>
+                </label>
+                <label class="check-row" style="margin: 0;">
+                  <input type="radio" id="veh-iv-12" name="vehicle_refresh_interval_hours" value="12">
+                  <span>每 12 小时</span>
+                </label>
+                <label class="check-row" style="margin: 0;">
+                  <input type="radio" id="veh-iv-24" name="vehicle_refresh_interval_hours" value="24">
+                  <span>每 24 小时</span>
+                </label>
               </div>
             </fieldset>
 

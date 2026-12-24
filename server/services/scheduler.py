@@ -288,6 +288,63 @@ class StaggeredScheduler:
 
         return due_ids
 
+    def _find_due_vehicle_accounts(self, *, now_ts: int) -> list[str]:
+        """查询到达车辆与 GRIC 车联参数定时只读刷新时间的活跃账号 ID 列表（零唤醒）。"""
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, vehicle_refresh_interval_hours, last_vehicle_check_at,
+                       last_vehicle_check_status, subscription_expires_at
+                FROM accounts
+                WHERE status = 'active'
+                  AND auto_refresh_vehicle = 1
+                ORDER BY created_at ASC
+                """
+            ).fetchall()
+
+        due_ids: list[str] = []
+        enforce_sub = self.config.run_mode == "public"
+        for row in rows:
+            if enforce_sub:
+                raw_sub_exp = row["subscription_expires_at"]
+                if raw_sub_exp:
+                    try:
+                        exp_dt = datetime.fromisoformat(str(raw_sub_exp).strip())
+                        if exp_dt.tzinfo is None:
+                            exp_dt = exp_dt.replace(tzinfo=SHANGHAI_TZ)
+                        if exp_dt.timestamp() <= float(now_ts):
+                            continue
+                    except ValueError:
+                        pass
+
+            raw_last = str(row["last_vehicle_check_at"] or "").strip()
+            if not raw_last:
+                due_ids.append(str(row["id"]))
+                continue
+            try:
+                last_dt = datetime.fromisoformat(raw_last)
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=SHANGHAI_TZ)
+            except ValueError:
+                due_ids.append(str(row["id"]))
+                continue
+
+            last_status = str(row["last_vehicle_check_status"] or "")
+            if last_status == "failed":
+                if (float(now_ts) - last_dt.timestamp()) >= 1800.0:
+                    due_ids.append(str(row["id"]))
+                continue
+
+            raw_interval = row["vehicle_refresh_interval_hours"]
+            try:
+                interval_hours = max(2, int(raw_interval)) if raw_interval is not None else 6
+            except (TypeError, ValueError):
+                interval_hours = 6
+            if (float(now_ts) - last_dt.timestamp()) >= float(interval_hours * 3600):
+                due_ids.append(str(row["id"]))
+
+        return due_ids
+
     async def _trip_circuit_breaker(
         self,
         *,
@@ -354,6 +411,8 @@ class StaggeredScheduler:
                     "executed": 0,
                     "coupon_due_count": 0,
                     "coupon_executed": 0,
+                    "vehicle_due_count": 0,
+                    "vehicle_executed": 0,
                     "error_count": 0,
                     "circuit_breaker_tripped": False,
                     "circuit_breaker_reason": "",
@@ -367,7 +426,8 @@ class StaggeredScheduler:
                 now_minute_cst=now_minute_cst,
             )
             due_coupon_ids = self._find_due_coupon_accounts(now_ts=now_ts)
-            if not due_items and not due_coupon_ids:
+            due_vehicle_ids = self._find_due_vehicle_accounts(now_ts=now_ts)
+            if not due_items and not due_coupon_ids and not due_vehicle_ids:
                 return {
                     "paused": False,
                     "biz_date": today_cst,
@@ -375,6 +435,8 @@ class StaggeredScheduler:
                     "executed": 0,
                     "coupon_due_count": 0,
                     "coupon_executed": 0,
+                    "vehicle_due_count": 0,
+                    "vehicle_executed": 0,
                     "error_count": 0,
                     "circuit_breaker_tripped": False,
                     "circuit_breaker_reason": "",
@@ -392,6 +454,7 @@ class StaggeredScheduler:
             trip_reason = ""
             rolled_back_accounts: list[str] = []
             coupon_executed = 0
+            vehicle_executed = 0
 
             for idx, (account_id, trigger_source) in enumerate(due_items):
                 if self._is_paused() or (
@@ -570,6 +633,95 @@ class StaggeredScheduler:
                             )
                             break
 
+            # 车辆与 GRIC 车联参数定期只读刷新（零唤醒、不写 run_logs、常规不发推送，共享熔断）
+            if not tripped and due_vehicle_ids:
+                for v_idx, account_id in enumerate(due_vehicle_ids):
+                    if self._is_paused() or (
+                        self._stop_event is not None and self._stop_event.is_set()
+                    ):
+                        break
+                    if is_public and (outcomes or coupon_executed > 0 or v_idx > 0):
+                        await self._sleep(self._rng.uniform(*_PUBLIC_ACCOUNT_GAP_RANGE))
+                        if self._is_paused() or (
+                            self._stop_event is not None and self._stop_event.is_set()
+                        ):
+                            break
+                    try:
+                        v_res = await self.executor.run_vehicle_snapshot(
+                            account_id,
+                            trigger_source="vehicle_scheduled",
+                        )
+                    except Exception as exc:
+                        safe_err = redact_text(str(exc) or exc.__class__.__name__)
+                        logger.warning(
+                            "调度刷新账号 {} 车辆参数异常（已隔离）: {}",
+                            account_id,
+                            safe_err,
+                        )
+                        error_count += 1
+                        continue
+
+                    v_kind = str((v_res or {}).get("outcome_kind") or "")
+                    v_summary = str((v_res or {}).get("summary") or "")
+                    if v_kind == "skipped":
+                        continue
+                    vehicle_executed += 1
+
+                    if v_kind == "gateway_error":
+                        if account_id not in self._consecutive_gateway_accounts:
+                            self._consecutive_gateway_accounts.append(account_id)
+                        if len(self._consecutive_gateway_accounts) >= _GATEWAY_CIRCUIT_THRESHOLD:
+                            tripped = True
+                            trip_reason = (
+                                f"全局熔断：连续 {_GATEWAY_CIRCUIT_THRESHOLD} 个不同账号遭遇上游网关/网络异常，"
+                                "已自动暂停后台调度等待管理员排查"
+                            )
+                            await self._trip_circuit_breaker(
+                                pause_reason=trip_reason,
+                                alert_title="轻云签 · 全局熔断告警（网关异常）",
+                                alert_body=(
+                                    f"### 调度器已自动暂停\n"
+                                    f"- 触发原因：{trip_reason}\n"
+                                    f"- 业务日期：{today_cst}\n"
+                                    f"- 最近异常摘要：{v_summary}\n"
+                                    f"- 账号处理：涉及账号均保持 `active`，未被误标失效。"
+                                ),
+                            )
+                            break
+                        continue
+
+                    self._consecutive_gateway_accounts.clear()
+
+                    if v_kind == "auth_invalid":
+                        cur_ts = float(now_shanghai(self.clock).timestamp())
+                        cutoff = cur_ts - _MASS_AUTH_WINDOW_SEC
+                        self._mass_auth_invalid_window = [
+                            (ts, aid) for ts, aid in self._mass_auth_invalid_window if ts >= cutoff
+                        ]
+                        self._mass_auth_invalid_window.append((cur_ts, account_id))
+                        distinct_ids = list(
+                            dict.fromkeys(aid for _, aid in self._mass_auth_invalid_window)
+                        )
+                        if len(distinct_ids) >= _MASS_AUTH_CIRCUIT_THRESHOLD:
+                            tripped = True
+                            trip_reason = (
+                                f"全局熔断：10 分钟内累计 {len(distinct_ids)} 个不同账号返回登录态失效，"
+                                "疑似应用签名密钥更新或网关风控，已暂停调度并回滚误标账号"
+                            )
+                            rolled_back_accounts = await self._trip_circuit_breaker(
+                                pause_reason=trip_reason,
+                                alert_title="轻云签 · 全局熔断告警（群体鉴权失效）",
+                                alert_body=(
+                                    f"### 调度器已自动暂停并回滚\n"
+                                    f"- 触发原因：{trip_reason}\n"
+                                    f"- 业务日期：{today_cst}\n"
+                                    f"- 已安全回滚账号数：{len(distinct_ids)}\n"
+                                    f"- 建议操作：登录 `/admin` 检查应用签名密钥（必要时一键 CDN 刷新）后恢复调度。"
+                                ),
+                                rollback_account_ids=distinct_ids,
+                            )
+                            break
+
             return {
                 "paused": False,
                 "biz_date": today_cst,
@@ -577,6 +729,8 @@ class StaggeredScheduler:
                 "executed": len(outcomes),
                 "coupon_due_count": len(due_coupon_ids),
                 "coupon_executed": coupon_executed,
+                "vehicle_due_count": len(due_vehicle_ids),
+                "vehicle_executed": vehicle_executed,
                 "error_count": error_count,
                 "circuit_breaker_tripped": tripped,
                 "circuit_breaker_reason": trip_reason,

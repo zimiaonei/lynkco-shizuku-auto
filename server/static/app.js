@@ -1558,6 +1558,21 @@
         couponSummaryEl.textContent = "仅巡检「领券中心 · 售后服务」固定入口的免费券，严禁消耗 Co客积分或触碰付费券；可在「调度、推送与外观」开启定期巡检。";
       }
     }
+    const autoVehicleBox = document.getElementById("set-auto-vehicle");
+    if (autoVehicleBox) autoVehicleBox.checked = Boolean(acc.auto_refresh_vehicle);
+    const vehIvVal = String(acc.vehicle_refresh_interval_hours ?? 6);
+    const vehRadio = document.querySelector(`input[name="vehicle_refresh_interval_hours"][value="${vehIvVal}"]`);
+    if (vehRadio) vehRadio.checked = true;
+    const vehAutoPill = document.getElementById("vehicle-auto-pill");
+    if (vehAutoPill) {
+      vehAutoPill.className = "pill";
+      if (acc.auto_refresh_vehicle) {
+        vehAutoPill.textContent = `每 ${acc.vehicle_refresh_interval_hours ?? 6} 小时自动刷新`;
+        vehAutoPill.classList.add("pill-success");
+      } else {
+        vehAutoPill.textContent = "定时关闭";
+      }
+    }
     renderVehicleCard(acc.vehicle_snapshot || null, Boolean(acc.gric_configured));
 
     const ch = acc.notify_channels || {};
@@ -2927,11 +2942,16 @@
       const win = document.getElementById("set-window").value;
       const delayParsed = Number.parseInt(document.getElementById("set-energy-delay").value, 10);
       const intervalParsed = Number.parseInt(document.getElementById("set-coupon-interval").value, 10);
+      const vehRadioChecked = document.querySelector('input[name="vehicle_refresh_interval_hours"]:checked');
+      const vehIvParsed = vehRadioChecked ? Number.parseInt(vehRadioChecked.value, 10) : 6;
+      const autoVehBox = document.getElementById("set-auto-vehicle");
       const payload = {
         do_share: document.getElementById("set-do-share").checked,
         energy_delay_sec: Number.isNaN(delayParsed) ? 5 : delayParsed,
         auto_claim_aftersale_coupon: document.getElementById("set-auto-coupon").checked,
         aftersale_coupon_interval_hours: Number.isNaN(intervalParsed) ? 24 : intervalParsed,
+        auto_refresh_vehicle: Boolean(autoVehBox && autoVehBox.checked),
+        vehicle_refresh_interval_hours: [2, 6, 12, 24].includes(vehIvParsed) ? vehIvParsed : 6,
         schedule_window: win,
       };
       if (win === "custom") payload.custom_hhmm = document.getElementById("set-custom-hhmm").value.trim();

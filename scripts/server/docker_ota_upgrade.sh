@@ -56,7 +56,14 @@ else
     echo "跳过 git pull（非 Git 仓或已设置 SKIP_GIT_PULL=1）。"
 fi
 
-echo "[3/4] 重建并平滑启动 Docker 容器（保持 read_only 与非 root 加固）..."
+echo "[3/4] 刷新文件时间戳（规避 BuildKit mtime=0 传输缓存）并重建 Docker 容器..."
+find src server -type f -exec touch {} + 2>/dev/null || true
+if [[ -f "requirements-server.txt" ]]; then
+    touch requirements-server.txt 2>/dev/null || true
+fi
+if [[ -f "scripts/server/ota_upgrade.py" ]]; then
+    touch scripts/server/ota_upgrade.py 2>/dev/null || true
+fi
 if [[ -n "${PIP_INDEX_URL:-}" ]]; then
     PIP_INDEX_URL="${PIP_INDEX_URL}" docker compose up -d --build
 else

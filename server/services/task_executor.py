@@ -2969,14 +2969,21 @@ class TaskExecutor:
                 "steps": steps,
             }
 
-    async def run_vehicle_snapshot(self, account_id: str) -> dict[str, Any]:
+    async def run_vehicle_snapshot(
+        self,
+        account_id: str,
+        *,
+        trigger_source: str = "manual",
+    ) -> dict[str, Any]:
         """
         只读采集领克车辆档案、账户扩展参数与可选 GRIC 实时车况：
         - 走每账号 `asyncio.Lock` 防并发双刷 `refreshToken`；
         - 命中有效缓存 token 直接复用；上游返回鉴权失效且持有 `refreshToken` 时强刷重试 1 次；
-        - 若换得新 GRIC JWT，经 AES-256-GCM 绑定 AAD 写入 `vehicle_jwt_enc`（绝不返回前端）；
-        - 快照严格脱敏后缓存至 `vehicle_snapshot_json`（不写 `run_logs`、不发推送通知）。
+        - 严禁发送唤醒/心跳请求（12V 蓄电池安全），不写 `run_logs`、常规刷新不发推送通知；
+        - `trigger_source == "vehicle_scheduled"` 时遇网关异常仅落 `failed` 供退避重试，
+          确认鉴权失效时标记 `auth_invalid` 并遵循 `auth_invalid_notified` 单次告警。
         """
+        is_scheduled = trigger_source == "vehicle_scheduled"
         lock = self._get_account_lock(account_id)
         async with lock:
             started_mono = time.monotonic()
@@ -2985,10 +2992,25 @@ class TaskExecutor:
             now_iso = now_dt.isoformat()
             biz_date = today_shanghai_str(self.clock)
 
+            def _skipped_veh(reason: str) -> dict[str, Any]:
+                return {
+                    "mode": "vehicle_snapshot",
+                    "outcome_kind": "skipped",
+                    "account_id": account_id,
+                    "biz_date": biz_date,
+                    "checked_at": now_iso,
+                    "duration_ms": int((time.monotonic() - started_mono) * 1000),
+                    "summary": redact_text(reason),
+                }
+
             row = self._load_account_row(account_id)
             if row is None:
+                if is_scheduled:
+                    return _skipped_veh("账号不存在或已销毁")
                 raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
             acct_status = str(row.get("status") or "")
+            if is_scheduled and acct_status != "active":
+                return _skipped_veh(f"账号状态为 {acct_status}，跳过定时车况刷新")
             if acct_status == "lynkco_logged_out":
                 raise ServiceError(
                     409,
@@ -3004,6 +3026,8 @@ class TaskExecutor:
 
             secrets = self.secrets_svc.get_secrets()
             if not secrets:
+                if is_scheduled:
+                    return _skipped_veh("服务端尚未配置领克应用签名密钥")
                 raise ServiceError(
                     503,
                     "system_secrets_not_configured",
@@ -3082,6 +3106,78 @@ class TaskExecutor:
                     "device_id_masked": device_masked,
                 }
 
+            async def _handle_veh_gateway_error(raw_msg: str) -> dict[str, Any]:
+                safe_err = redact_text(raw_msg, extra_secrets=extra_secrets)[:300]
+                if not is_scheduled:
+                    raise ServiceError(502, "gateway_error", f"上游网关异常：{safe_err}")
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                        SET last_vehicle_check_at = ?,
+                            last_vehicle_check_status = 'failed',
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now_iso, now_iso, account_id),
+                    )
+                return {
+                    "mode": "vehicle_snapshot",
+                    "outcome_kind": "gateway_error",
+                    "account_id": account_id,
+                    "biz_date": biz_date,
+                    "checked_at": now_iso,
+                    "duration_ms": int((time.monotonic() - started_mono) * 1000),
+                    "summary": f"定时车况刷新网关异常: {safe_err}",
+                    "steps": steps,
+                }
+
+            async def _handle_veh_auth_invalid(raw_msg: str) -> dict[str, Any]:
+                safe_err = redact_text(raw_msg, extra_secrets=extra_secrets)[:300]
+                if not is_scheduled:
+                    raise ServiceError(401, "auth_invalid", f"领克登录态已失效：{safe_err}")
+                already_notified = int(row.get("auth_invalid_notified") or 0) == 1
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                        SET status = 'auth_invalid',
+                            auth_invalid_reason = ?,
+                            auth_invalid_notified = 1,
+                            retry_after_ts = NULL,
+                            last_vehicle_check_at = ?,
+                            last_vehicle_check_status = 'auth_invalid',
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (safe_err, now_iso, now_iso, account_id),
+                    )
+                if not already_notified:
+                    body = (
+                        f"### 登录态失效告警\n"
+                        f"- 账号：`{row.get('display_label') or account_id}`\n"
+                        f"- 场景：定时车辆与车联参数刷新\n"
+                        f"- 原因：{safe_err}\n"
+                        f"- 处理建议：请访问网页控制台重新登录领克账号。"
+                    )
+                    await self._send_account_notify(
+                        "轻云签 · 登录态失效告警",
+                        body,
+                        notify_cfg,
+                        level="timeSensitive",
+                        extra_secrets=extra_secrets,
+                    )
+                return {
+                    "mode": "vehicle_snapshot",
+                    "outcome_kind": "auth_invalid",
+                    "account_id": account_id,
+                    "biz_date": biz_date,
+                    "checked_at": now_iso,
+                    "duration_ms": int((time.monotonic() - started_mono) * 1000),
+                    "summary": f"定时车况刷新鉴权失效: {safe_err}",
+                    "steps": steps,
+                }
+
             valid_cached = lynkco_login._cached_token_valid(
                 cached_tok, token_expire_at, now_ms=float(now_ts) * 1000.0
             )
@@ -3106,12 +3202,14 @@ class TaskExecutor:
                         secrets=secrets,
                     )
                 except _AccountDeletedDuringExecution:
+                    if is_scheduled:
+                        return _skipped_veh("账号在执行期间已被销毁")
                     raise ServiceError(404, "account_not_found", "账号不存在或已销毁") from None
                 except Exception as exc:
                     kind, msg = _classify_exception(exc, extra_secrets)
                     if kind == "gateway_error":
-                        raise ServiceError(502, "gateway_error", f"上游网关异常：{msg}") from None
-                    raise ServiceError(401, "auth_invalid", f"领克登录态已失效：{msg}") from None
+                        return await _handle_veh_gateway_error(msg)
+                    return await _handle_veh_auth_invalid(msg)
                 active_token = refreshed["token"]
                 refresh_tok = refreshed["refreshToken"]
                 token_refreshed = True
@@ -3134,7 +3232,7 @@ class TaskExecutor:
                     params={"token_source": "refreshed", "device_id": device_masked},
                 )
             else:
-                raise ServiceError(401, "auth_invalid", "缺少有效领克登录凭据，请重新登录领克 App")
+                return await _handle_veh_auth_invalid("缺少有效领克登录凭据，请重新登录领克 App")
 
             def _invoke_fetch(tok: str, jwt_val: str, jwt_exp_val: int) -> dict[str, Any]:
                 return self._call_with_session(
@@ -3161,7 +3259,9 @@ class TaskExecutor:
             except Exception as exc:
                 kind, msg = _classify_exception(exc, extra_secrets)
                 if kind == "gateway_error":
-                    raise ServiceError(502, "gateway_error", f"上游网关异常：{msg}") from None
+                    return await _handle_veh_gateway_error(msg)
+                if is_scheduled:
+                    return await _handle_veh_gateway_error(f"抓取车辆参数失败：{msg}")
                 raise ServiceError(502, "vehicle_fetch_failed", f"抓取车辆参数失败：{msg}") from None
 
             if not raw_snap.get("ok") and raw_snap.get("error_kind") == "auth_invalid":
@@ -3175,12 +3275,14 @@ class TaskExecutor:
                             secrets=secrets,
                         )
                     except _AccountDeletedDuringExecution:
+                        if is_scheduled:
+                            return _skipped_veh("账号在执行期间已被销毁")
                         raise ServiceError(404, "account_not_found", "账号不存在或已销毁") from None
                     except Exception as r_exc:
                         rk, rm = _classify_exception(r_exc, extra_secrets)
                         if rk == "gateway_error":
-                            raise ServiceError(502, "gateway_error", f"上游网关异常：{rm}") from None
-                        raise ServiceError(401, "auth_invalid", f"领克登录态已失效：{rm}") from None
+                            return await _handle_veh_gateway_error(rm)
+                        return await _handle_veh_auth_invalid(rm)
                     active_token = refreshed["token"]
                     refresh_tok = refreshed["refreshToken"]
                     token_refreshed = True
@@ -3207,14 +3309,13 @@ class TaskExecutor:
                     except Exception as exc2:
                         k2, m2 = _classify_exception(exc2, extra_secrets)
                         if k2 == "gateway_error":
-                            raise ServiceError(502, "gateway_error", f"上游网关异常：{m2}") from None
+                            return await _handle_veh_gateway_error(m2)
+                        if is_scheduled:
+                            return await _handle_veh_gateway_error(f"抓取车辆参数失败：{m2}")
                         raise ServiceError(502, "vehicle_fetch_failed", f"抓取车辆参数失败：{m2}") from None
                 if not raw_snap.get("ok") and raw_snap.get("error_kind") == "auth_invalid":
-                    err_msg = redact_text(
-                        str(raw_snap.get("error_message") or "登录态已失效"),
-                        extra_secrets=extra_secrets,
-                    )
-                    raise ServiceError(401, "auth_invalid", f"领克登录态已失效：{err_msg}")
+                    err_msg = str(raw_snap.get("error_message") or "登录态已失效")
+                    return await _handle_veh_auth_invalid(err_msg)
 
             fetch_ms = int((time.monotonic() - t_fetch) * 1000)
             new_gric_jwt = str(raw_snap.pop("new_gric_jwt", "") or "")
@@ -3249,6 +3350,12 @@ class TaskExecutor:
                 params={"status": gric_info.get("status"), "jwt_updated": gric_jwt_updated},
             )
 
+            gric_st = str(gric_info.get("status") or "")
+            veh_check_status = (
+                "ok"
+                if gric_st == "ok"
+                else ("direct_only" if gric_st == "not_configured" else "gric_unavailable")
+            )
             snap_json = json.dumps(safe_snapshot, ensure_ascii=False, separators=(",", ":"))
             with self.db.transaction() as conn:
                 if gric_jwt_updated and new_gric_jwt:
@@ -3264,22 +3371,28 @@ class TaskExecutor:
                         SET vehicle_jwt_enc = ?,
                             vehicle_jwt_expire_at = ?,
                             vehicle_snapshot_json = ?,
+                            last_vehicle_check_at = ?,
+                            last_vehicle_check_status = ?,
                             updated_at = ?
                         WHERE id = ?
                         """,
-                        (jwt_enc, new_gric_jwt_exp or None, snap_json, now_iso, account_id),
+                        (jwt_enc, new_gric_jwt_exp or None, snap_json, now_iso, veh_check_status, now_iso, account_id),
                     )
                 else:
                     cur = conn.execute(
                         """
                         UPDATE accounts
                         SET vehicle_snapshot_json = ?,
+                            last_vehicle_check_at = ?,
+                            last_vehicle_check_status = ?,
                             updated_at = ?
                         WHERE id = ?
                         """,
-                        (snap_json, now_iso, account_id),
+                        (snap_json, now_iso, veh_check_status, now_iso, account_id),
                     )
                 if cur.rowcount == 0:
+                    if is_scheduled:
+                        return _skipped_veh("账号在执行期间已被销毁")
                     raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
 
             summary_parts = [f"已采集 {len(vehicles_list)} 辆车辆档案（直连 {ok_cnt}/{total_ep} 成功）"]
@@ -3288,10 +3401,11 @@ class TaskExecutor:
             elif gric_info.get("status") == "not_configured":
                 summary_parts.append("GRIC 未配置（可于 /admin 补录 gricSecret 解锁实时车况）")
             else:
-                summary_parts.append(f"GRIC 暂不可用")
+                summary_parts.append("GRIC 暂不可用")
 
             return {
                 "mode": "vehicle_snapshot",
+                "outcome_kind": "success",
                 "account_id": account_id,
                 "biz_date": biz_date,
                 "checked_at": now_iso,

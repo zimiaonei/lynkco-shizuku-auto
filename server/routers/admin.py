@@ -20,6 +20,9 @@ from server.invite_crypto import (
 from server.models import (
     AdminAccountPatchRequest,
     AdminAlertChannelsUpdateRequest,
+    AdminGricExtractConfigRequest,
+    AdminGricExtractStartRequest,
+    AdminGricExtractUnsealRequest,
     AdminInviteCreateRequest,
     AdminInviteInspectRequest,
     AdminInvitePatchRequest,
@@ -261,6 +264,9 @@ def admin_overview(
             "pause_reason": pause_reason,
         },
         "secrets": st.secrets_svc.get_status(),
+        "gric_extract": st.gric_extract_svc.get_status(poll=False)
+        if getattr(st, "gric_extract_svc", None) is not None
+        else None,
         "invite_crypto": pub_info,
         "admin_alert": st.admin_alert.get_status(),
         "ota": ota_summary,
@@ -301,6 +307,87 @@ def save_secrets_manual(
         return st.secrets_svc.save_manual(req.model_dump())
     except ValueError as exc:
         raise ServiceError(400, "invalid_secrets", redact_text(str(exc))) from None
+
+
+@router.get("/secrets/gric-extract/status")
+async def get_gric_extract_status(
+    request: Request,
+    poll: int = 0,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """查询 GRIC 密钥云端自动提取配置与当前内存会话状态（传 `poll=1` 触发拉取运行进度与密文）。"""
+    svc = request.app.state.gric_extract_svc
+    http_sess = get_http_session(request)
+    if poll:
+        return await asyncio.to_thread(svc.get_status, poll=True, session=http_sess)
+    return svc.get_status(poll=False)
+
+
+@router.put("/secrets/gric-extract/config")
+def save_gric_extract_config(
+    req: AdminGricExtractConfigRequest,
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """加密保存或清空用于 L2 一键提取的 GitHub 仓库/分支/细粒度 PAT（绝不回传明文）。"""
+    svc = request.app.state.gric_extract_svc
+    try:
+        cfg = svc.save_github_config(
+            github_repo=req.github_repo,
+            github_ref=req.github_ref,
+            github_pat=req.github_pat,
+            clear_pat=req.clear_pat,
+        )
+        return {"ok": True, "config": cfg}
+    except ValueError as exc:
+        raise ServiceError(400, "invalid_gric_extract_config", redact_text(str(exc))) from None
+
+
+@router.post("/secrets/gric-extract/start")
+async def start_gric_extract(
+    req: AdminGricExtractStartRequest,
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """发起一次性 X25519 加密提取会话（`auto` 派发云端工作流，`manual` 仅生成公钥供免 Token 粘贴）。"""
+    svc = request.app.state.gric_extract_svc
+    try:
+        if req.mode == "manual":
+            return svc.start_manual_session()
+        http_sess = get_http_session(request)
+        return await asyncio.to_thread(
+            svc.start_auto_extract,
+            sysimg_api=req.sysimg_api,
+            apk_version=req.apk_version,
+            session=http_sess,
+        )
+    except ValueError as exc:
+        raise ServiceError(400, "invalid_gric_extract_request", redact_text(str(exc))) from None
+    except RuntimeError as exc:
+        raise ServiceError(400, "gric_extract_start_failed", redact_text(str(exc))) from None
+
+
+@router.post("/secrets/gric-extract/unseal")
+def unseal_gric_extract(
+    req: AdminGricExtractUnsealRequest,
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """用内存中的一次性 X25519 私钥解包 `CCSEAL1.` 密文并加密写入 `system_secrets`。"""
+    svc = request.app.state.gric_extract_svc
+    try:
+        return svc.unseal_and_save(req.sealed_envelope)
+    except ValueError as exc:
+        raise ServiceError(400, "gric_unseal_failed", redact_text(str(exc))) from None
+
+
+@router.post("/secrets/gric-extract/cancel")
+def cancel_gric_extract(
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """取消当前提取会话并销毁内存中的一次性私钥。"""
+    return request.app.state.gric_extract_svc.cancel_session()
 
 
 @router.get("/invites/public-key")

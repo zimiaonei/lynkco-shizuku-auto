@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag name (e.g. server-v1.1.3)"
+        description: "Release tag name (e.g. server-v1.1.4)"
         required: true
         type: string
       release_notes:
@@ -54,6 +54,7 @@ jobs:
           python -m unittest tests/test_ota_scripts.py -v
           python -m unittest tests/test_aftersale_coupon.py -v
           python -m unittest tests/test_vehicle_module.py -v
+          python -m unittest tests/test_gric_extract.py -v
 
       - name: Package server tarball & checksum
         id: pkg
@@ -64,7 +65,7 @@ jobs:
           set -euo pipefail
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           if [ -z "$TAG" ] || [ "$TAG" = "master" ]; then
-            TAG="server-v1.1.3"
+            TAG="server-v1.1.4"
           fi
           VER="${TAG#server-v}"
           python scripts/ota/package_server_bundle.py --tag "$TAG" --output-dir dist

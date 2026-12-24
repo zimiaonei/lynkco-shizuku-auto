@@ -74,6 +74,10 @@ CREATE TABLE IF NOT EXISTS accounts (
     vehicle_jwt_enc TEXT NOT NULL DEFAULT '',
     vehicle_jwt_expire_at INTEGER,
     vehicle_snapshot_json TEXT NOT NULL DEFAULT '',
+    auto_refresh_vehicle INTEGER NOT NULL DEFAULT 0,
+    vehicle_refresh_interval_hours INTEGER NOT NULL DEFAULT 6,
+    last_vehicle_check_at TEXT,
+    last_vehicle_check_status TEXT,
     schedule_window TEXT NOT NULL DEFAULT 'early_morning',
     assigned_minute_of_day INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'active',
@@ -138,6 +142,10 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("accounts", "vehicle_jwt_enc", "TEXT NOT NULL DEFAULT ''"),
     ("accounts", "vehicle_jwt_expire_at", "INTEGER"),
     ("accounts", "vehicle_snapshot_json", "TEXT NOT NULL DEFAULT ''"),
+    ("accounts", "auto_refresh_vehicle", "INTEGER NOT NULL DEFAULT 0"),
+    ("accounts", "vehicle_refresh_interval_hours", "INTEGER NOT NULL DEFAULT 6"),
+    ("accounts", "last_vehicle_check_at", "TEXT"),
+    ("accounts", "last_vehicle_check_status", "TEXT"),
     ("run_logs", "detail_json", "TEXT NOT NULL DEFAULT ''"),
 )
 

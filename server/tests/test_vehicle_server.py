@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from datetime import datetime, timedelta
+import io
 import json
 from pathlib import Path
 import sqlite3
@@ -11,6 +12,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import MagicMock, patch
+import zipfile
 
 from fastapi.testclient import TestClient
 
@@ -19,10 +21,14 @@ from server.crypto import CryptoBox
 from server.db import Database
 from server.legal import LEGAL_VERSION
 from server.main import create_app
-from server.routers import CSRF_COOKIE_NAME, USER_COOKIE_NAME
+from server.routers import ADMIN_COOKIE_NAME, CSRF_COOKIE_NAME, USER_COOKIE_NAME
+from server.services.admin_alert import AdminAlertService
 from server.services.app_secrets import AppSecretsService
 from server.services.errors import encrypt_account_credentials
+from server.services.scheduler import StaggeredScheduler
+from server.services.task_executor import TaskExecutor
 from src.lynkco import common
+from src.lynkco.gric_seal import seal_gric_payload
 
 
 class _FakeClock:
@@ -118,6 +124,14 @@ def _user_cookies(crypto: CryptoBox, clock: _FakeClock, account_id: str = "veh-a
     return {USER_COOKIE_NAME: sess_tok, CSRF_COOKIE_NAME: csrf_tok}, {"X-CSRF-Token": csrf_tok}
 
 
+def _admin_cookies(crypto: CryptoBox, clock: _FakeClock) -> tuple[dict[str, str], dict[str, str]]:
+    sess_tok = crypto.sign_session(
+        {"role": "admin", "sub": "admin", "tv": 1, "exp": int(clock().timestamp()) + 3600}
+    )
+    csrf_tok = crypto.issue_csrf_token()
+    return {ADMIN_COOKIE_NAME: sess_tok, CSRF_COOKIE_NAME: csrf_tok}, {"X-CSRF-Token": csrf_tok}
+
+
 class TestVehicleServerIntegration(unittest.TestCase):
     def setUp(self) -> None:
         common.clear_registered_secrets()
@@ -180,7 +194,15 @@ class TestVehicleServerIntegration(unittest.TestCase):
         db.init_schema()
         with db.connect() as c:
             cols = {r["name"] for r in c.execute("PRAGMA table_info(accounts)").fetchall()}
-            for needed in ("vehicle_jwt_enc", "vehicle_jwt_expire_at", "vehicle_snapshot_json"):
+            for needed in (
+                "vehicle_jwt_enc",
+                "vehicle_jwt_expire_at",
+                "vehicle_snapshot_json",
+                "auto_refresh_vehicle",
+                "vehicle_refresh_interval_hours",
+                "last_vehicle_check_at",
+                "last_vehicle_check_status",
+            ):
                 self.assertIn(needed, cols)
             cnt = c.execute("SELECT COUNT(*) FROM accounts WHERE id='old1'").fetchone()[0]
             self.assertEqual(cnt, 1)
@@ -322,11 +344,221 @@ class TestVehicleServerIntegration(unittest.TestCase):
         app_js = Path("server/static/app.js").read_text(encoding="utf-8")
         adm_js = Path("server/static/admin.js").read_text(encoding="utf-8")
         self.assertIn("btn-vehicle-refresh", idx_html)
+        self.assertIn("set-auto-vehicle", idx_html)
         self.assertIn("sec-gric-secret", adm_html)
+        self.assertIn("btn-gric-auto-extract", adm_html)
+        self.assertIn("gric-unseal-form", adm_html)
         self.assertNotIn("onclick=", idx_html.lower())
         self.assertNotIn("onclick=", adm_html.lower())
         self.assertNotIn(".innerHTML", app_js)
         self.assertNotIn(".innerHTML", adm_js)
+
+    def test_vehicle_periodic_scheduler_and_settings_validation(self) -> None:
+        import asyncio
+
+        _seed_account(self.db, self.crypto, self.clock)
+        http_sess = MagicMock()
+
+        def _req(method, url, **kwargs):
+            if url.endswith("/app/car/afterSale/vehicleFile"):
+                return _mock_resp({"code": "success", "data": [{"vin": "L6T79999X9P999999", "vehicleTypeName": "领克08"}]})
+            return _mock_resp({"code": "success", "data": {}})
+
+        http_sess.request.side_effect = _req
+        app = create_app(
+            self.cfg,
+            clock=self.clock,
+            session_factory=lambda: http_sess,
+            start_scheduler=False,
+        )
+        client = TestClient(app, base_url="https://testserver")
+        cookies, csrf_hdr = _user_cookies(self.crypto, self.clock)
+
+        # 非法周期（1 小时）被 Pydantic 拒绝
+        r_bad = client.put(
+            "/api/account/settings",
+            cookies=cookies,
+            headers=csrf_hdr,
+            json={"auto_refresh_vehicle": True, "vehicle_refresh_interval_hours": 1},
+        )
+        self.assertEqual(r_bad.status_code, 422)
+
+        # 合法开启 6 小时定时刷新
+        r_ok = client.put(
+            "/api/account/settings",
+            cookies=cookies,
+            headers=csrf_hdr,
+            json={"auto_refresh_vehicle": True, "vehicle_refresh_interval_hours": 6},
+        )
+        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+        self.assertTrue(r_ok.json()["auto_refresh_vehicle"])
+        self.assertEqual(r_ok.json()["vehicle_refresh_interval_hours"], 6)
+
+        # 避免 daily_tasks 到点干扰本次只测车辆刷新
+        with self.db.transaction() as c:
+            c.execute(
+                "UPDATE accounts SET last_success_date = ? WHERE id = 'veh-acc-1'",
+                (self.clock().strftime("%Y-%m-%d"),),
+            )
+
+        executor = TaskExecutor(
+            self.cfg,
+            self.db,
+            self.crypto,
+            self.secrets_svc,
+            clock=self.clock,
+            session_factory=lambda: http_sess,
+        )
+        sched = StaggeredScheduler(
+            self.cfg,
+            self.db,
+            executor,
+            AdminAlertService(self.cfg, db=self.db, crypto=self.crypto, clock=self.clock),
+            clock=self.clock,
+        )
+
+        # 首次 tick 触发车辆刷新（零 run_logs）
+        t1 = asyncio.run(sched.run_tick())
+        self.assertEqual(t1["vehicle_due_count"], 1)
+        self.assertEqual(t1["vehicle_executed"], 1)
+        with self.db.connect() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM run_logs").fetchone()[0], 0)
+            row = c.execute("SELECT last_vehicle_check_status FROM accounts WHERE id='veh-acc-1'").fetchone()
+            self.assertEqual(row["last_vehicle_check_status"], "direct_only")
+
+        # 1 小时后尚未满 6 小时间隔，跳过
+        self.clock.advance(3600)
+        t2 = asyncio.run(sched.run_tick())
+        self.assertEqual(t2["vehicle_due_count"], 0)
+        self.assertEqual(t2["vehicle_executed"], 0)
+
+        # 再推进 5 小时 1 分钟后再次触发
+        self.clock.advance(5 * 3600 + 60)
+        t3 = asyncio.run(sched.run_tick())
+        self.assertEqual(t3["vehicle_due_count"], 1)
+        self.assertEqual(t3["vehicle_executed"], 1)
+
+    def test_admin_gric_extract_l1_manual_and_l2_auto_poll(self) -> None:
+        gh_pat = "github_pat_TEST_ENTROPY_0123456789ABCDEF"
+        extracted_secret = "abcdef01234567899876543210fedcba"
+        http_sess = MagicMock()
+        app = create_app(
+            self.cfg,
+            clock=self.clock,
+            session_factory=lambda: http_sess,
+            start_scheduler=False,
+        )
+        client = TestClient(app, base_url="https://testserver")
+        cookies, csrf_hdr = _admin_cookies(self.crypto, self.clock)
+
+        # --- L1 免 Token 模式：生成公钥 -> 外部封包 -> 解密入库 ---
+        r_m = client.post(
+            "/api/admin/secrets/gric-extract/start",
+            cookies=cookies,
+            headers=csrf_hdr,
+            json={"mode": "manual"},
+        )
+        self.assertEqual(r_m.status_code, 200, r_m.text)
+        m_sess = r_m.json()["session"]
+        self.assertEqual(m_sess["state"], "awaiting_paste")
+        sealed_l1 = seal_gric_payload(
+            m_sess["sealed_pub_key"],
+            {"gricSecret": extracted_secret, "apkVersion": "4.3.3", "verifiedBy": "online_dual_probe_no_har"},
+            job_nonce=m_sess["job_nonce"],
+        )
+        r_unseal = client.post(
+            "/api/admin/secrets/gric-extract/unseal",
+            cookies=cookies,
+            headers=csrf_hdr,
+            json={"sealed_envelope": sealed_l1},
+        )
+        self.assertEqual(r_unseal.status_code, 200, r_unseal.text)
+        self.assertTrue(r_unseal.json()["secrets"]["has_gric_secret"])
+        self.assertNotIn(extracted_secret, json.dumps(r_unseal.json()))
+        self.assertEqual(self.secrets_svc.get_secrets()["gricSecret"], extracted_secret)
+
+        # 重复解包应失败（内存私钥已销毁）
+        r_replay = client.post(
+            "/api/admin/secrets/gric-extract/unseal",
+            cookies=cookies,
+            headers=csrf_hdr,
+            json={"sealed_envelope": sealed_l1},
+        )
+        self.assertEqual(r_replay.status_code, 400)
+
+        # --- L2 一键云端模式：保存 PAT -> 派发 -> 轮询拉取加密 Artifact 自动入库 ---
+        self.secrets_svc.save_manual({"clear_gric_secret": True})
+        r_cfg = client.put(
+            "/api/admin/secrets/gric-extract/config",
+            cookies=cookies,
+            headers=csrf_hdr,
+            json={"github_repo": "zimiaonei/lynkco-shizuku-auto", "github_ref": "master", "github_pat": gh_pat},
+        )
+        self.assertEqual(r_cfg.status_code, 200, r_cfg.text)
+        self.assertTrue(r_cfg.json()["config"]["has_github_pat"])
+        self.assertNotIn(gh_pat, r_cfg.text)
+
+        http_sess.post.return_value = _mock_resp({}, 204)
+        r_auto = client.post(
+            "/api/admin/secrets/gric-extract/start",
+            cookies=cookies,
+            headers=csrf_hdr,
+            json={"mode": "auto", "sysimg_api": "33"},
+        )
+        self.assertEqual(r_auto.status_code, 200, r_auto.text)
+        a_sess = r_auto.json()["session"]
+        self.assertEqual(a_sess["state"], "queued")
+
+        secret_l2 = "1234567890abcdefabcdef0123456789"
+        sealed_l2 = seal_gric_payload(
+            a_sess["sealed_pub_key"],
+            {"gricSecret": secret_l2, "apkVersion": "4.3.3", "verifiedBy": "online_dual_probe_no_har"},
+            job_nonce=a_sess["job_nonce"],
+        )
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w") as zf:
+            zf.writestr(
+                f"gric-sealed-{a_sess['job_nonce']}.json",
+                json.dumps({"sealed_envelope": sealed_l2}),
+            )
+        zip_bytes = zbuf.getvalue()
+        art_name = f"gric-sealed-{a_sess['job_nonce']}"
+        created_iso = self.clock().isoformat()
+
+        def _gh_get(url, **kwargs):
+            if url.endswith("/runs"):
+                return _mock_resp(
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 99001,
+                                "created_at": created_iso,
+                                "status": "completed",
+                                "conclusion": "success",
+                                "html_url": "https://github.com/zimiaonei/lynkco-shizuku-auto/actions/runs/99001",
+                            }
+                        ]
+                    }
+                )
+            if url.endswith("/99001/artifacts"):
+                return _mock_resp({"artifacts": [{"id": 771, "name": art_name, "size_in_bytes": len(zip_bytes)}]})
+            if url.endswith("/artifacts/771/zip"):
+                zr = MagicMock()
+                zr.status_code = 200
+                zr.content = zip_bytes
+                return zr
+            raise AssertionError(f"Unexpected GH GET: {url}")
+
+        http_sess.get.side_effect = _gh_get
+        http_sess.delete.return_value = _mock_resp({}, 204)
+
+        r_poll = client.get("/api/admin/secrets/gric-extract/status?poll=1", cookies=cookies)
+        self.assertEqual(r_poll.status_code, 200, r_poll.text)
+        self.assertEqual(r_poll.json()["session"]["state"], "completed")
+        self.assertNotIn(secret_l2, r_poll.text)
+        self.assertNotIn(gh_pat, r_poll.text)
+        self.assertEqual(self.secrets_svc.get_secrets()["gricSecret"], secret_l2)
+        self.assertEqual(http_sess.delete.call_count, 1)
 
 
 if __name__ == "__main__":

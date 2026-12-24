@@ -291,6 +291,14 @@ class AccountService:
             "aftersale_coupon_last_claimed": coupon_state["last_claimed_items"],
             "vehicle_snapshot": vehicle_snapshot,
             "gric_configured": bool(secrets_status.get("has_gric_secret")),
+            "auto_refresh_vehicle": bool(row.get("auto_refresh_vehicle") or 0),
+            "vehicle_refresh_interval_hours": int(
+                row["vehicle_refresh_interval_hours"]
+                if row.get("vehicle_refresh_interval_hours") is not None
+                else 6
+            ),
+            "last_vehicle_check_at": row.get("last_vehicle_check_at"),
+            "last_vehicle_check_status": row.get("last_vehicle_check_status"),
             "last_success_date": row.get("last_success_date"),
             "last_point": row.get("last_point"),
             "last_growth_level": row.get("last_growth_level"),
@@ -391,6 +399,15 @@ class AccountService:
             if req.aftersale_coupon_interval_hours is not None:
                 new_coupon_interval = int(req.aftersale_coupon_interval_hours)
 
+            new_auto_vehicle = int(row.get("auto_refresh_vehicle") or 0)
+            if req.auto_refresh_vehicle is not None:
+                new_auto_vehicle = 1 if req.auto_refresh_vehicle else 0
+
+            raw_veh_interval = row.get("vehicle_refresh_interval_hours")
+            new_vehicle_interval = int(raw_veh_interval) if raw_veh_interval is not None else 6
+            if req.vehicle_refresh_interval_hours is not None:
+                new_vehicle_interval = int(req.vehicle_refresh_interval_hours)
+
             cur_window = str(row["schedule_window"])
             new_window = cur_window
             new_minute = int(row["assigned_minute_of_day"])
@@ -481,6 +498,8 @@ class AccountService:
                     energy_delay_sec = ?,
                     auto_claim_aftersale_coupon = ?,
                     aftersale_coupon_interval_hours = ?,
+                    auto_refresh_vehicle = ?,
+                    vehicle_refresh_interval_hours = ?,
                     schedule_window = ?,
                     assigned_minute_of_day = ?,
                     notify_config_enc = ?,
@@ -494,6 +513,8 @@ class AccountService:
                     new_delay,
                     new_auto_coupon,
                     new_coupon_interval,
+                    new_auto_vehicle,
+                    new_vehicle_interval,
                     new_window,
                     new_minute,
                     new_notify_enc,
@@ -644,6 +665,8 @@ class AccountService:
                     vehicle_jwt_enc = '',
                     vehicle_jwt_expire_at = NULL,
                     vehicle_snapshot_json = '',
+                    last_vehicle_check_at = NULL,
+                    last_vehicle_check_status = NULL,
                     status = ?,
                     auth_invalid_reason = '',
                     auth_invalid_notified = 0,

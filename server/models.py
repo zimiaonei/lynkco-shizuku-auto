@@ -307,6 +307,18 @@ def validate_aftersale_coupon_interval_hours(value: int) -> int:
     return value
 
 
+VALID_VEHICLE_REFRESH_INTERVALS = (2, 6, 12, 24)
+
+
+def validate_vehicle_refresh_interval_hours(value: int) -> int:
+    """校验车辆/车联参数定时自动刷新间隔小时数（仅允许 2 / 6 / 12 / 24）。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("vehicle_refresh_interval_hours 必须为整数")
+    if value not in VALID_VEHICLE_REFRESH_INTERVALS:
+        raise ValueError("vehicle_refresh_interval_hours 仅支持 2 / 6 / 12 / 24 小时")
+    return value
+
+
 def _strip_required_str(value: str, *, field_name: str, max_length: int) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{field_name} 必须为字符串")
@@ -570,6 +582,8 @@ class AccountSettingsUpdateRequest(BaseModel):
     energy_delay_sec: int | None = Field(default=None, ge=0, le=300)
     auto_claim_aftersale_coupon: bool | None = None
     aftersale_coupon_interval_hours: int | None = None
+    auto_refresh_vehicle: bool | None = None
+    vehicle_refresh_interval_hours: int | None = None
     schedule_window: str | None = None
     custom_hhmm: str | None = None
     paused: bool | None = None
@@ -590,6 +604,11 @@ class AccountSettingsUpdateRequest(BaseModel):
     @classmethod
     def _v_coupon_interval(cls, v: int | None) -> int | None:
         return validate_aftersale_coupon_interval_hours(v) if v is not None else None
+
+    @field_validator("vehicle_refresh_interval_hours")
+    @classmethod
+    def _v_vehicle_interval(cls, v: int | None) -> int | None:
+        return validate_vehicle_refresh_interval_hours(v) if v is not None else None
 
     @field_validator("schedule_window")
     @classmethod
@@ -908,3 +927,67 @@ class AdminOtaApplyRequest(BaseModel):
 class AdminOtaSettingsRequest(BaseModel):
     auto_check_enabled: bool | None = None
     notify_admin_on_update: bool | None = None
+
+
+class AdminGricExtractConfigRequest(BaseModel):
+    github_repo: str | None = None
+    github_ref: str | None = None
+    github_pat: str | None = None
+    clear_pat: bool = False
+
+    @field_validator("github_repo")
+    @classmethod
+    def _v_repo(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        _ensure_no_control_chars(v, field_name="github_repo")
+        cleaned = v.strip()
+        if cleaned and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", cleaned):
+            raise ValueError("github_repo 须为 owner/repo 格式")
+        return cleaned
+
+    @field_validator("github_ref")
+    @classmethod
+    def _v_ref(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        _ensure_no_control_chars(v, field_name="github_ref")
+        cleaned = v.strip()
+        if cleaned and not re.fullmatch(r"[A-Za-z0-9_./-]{1,128}", cleaned):
+            raise ValueError("github_ref 分支名格式非法")
+        return cleaned
+
+    @field_validator("github_pat")
+    @classmethod
+    def _v_pat(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        _ensure_no_control_chars(v, field_name="github_pat")
+        cleaned = v.strip()
+        if len(cleaned) > 256:
+            raise ValueError("github_pat 长度过长")
+        return cleaned
+
+
+class AdminGricExtractStartRequest(BaseModel):
+    mode: Literal["auto", "manual"] = "auto"
+    sysimg_api: Literal["33", "31", "30"] = "33"
+    apk_version: str = ""
+
+    @field_validator("apk_version")
+    @classmethod
+    def _v_apk_ver(cls, v: str) -> str:
+        _ensure_no_control_chars(v, field_name="apk_version")
+        cleaned = v.strip()
+        if cleaned and not re.fullmatch(r"v?\d+\.\d+\.\d+", cleaned, flags=re.IGNORECASE):
+            raise ValueError("apk_version 格式须为 X.Y.Z")
+        return cleaned
+
+
+class AdminGricExtractUnsealRequest(BaseModel):
+    sealed_envelope: str
+
+    @field_validator("sealed_envelope")
+    @classmethod
+    def _v_sealed(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="sealed_envelope", max_length=4096)

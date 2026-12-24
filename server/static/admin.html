@@ -283,6 +283,74 @@
               <button type="button" id="btn-refresh-cdn" class="btn-primary">一键从官方 CDN 切片提取</button>
             </div>
 
+            <!-- GRIC 实时车联密钥零抓包自动提取（X25519 端到端加密） -->
+            <div style="border-block-start: 1px solid var(--border-subtle, #e5e7eb); padding-block-start: 0.85rem; margin-block-end: 0.9rem;">
+              <div class="card-head" style="margin-block-end: 0.4rem;">
+                <strong style="font-size: 0.93rem;">GRIC 实时车联密钥自动提取（零抓包 · X25519 端到端加密）</strong>
+                <span id="gric-extract-pat-pill" class="pill">免 Token 模式可用</span>
+              </div>
+              <p id="gric-extract-status-line" class="hint" style="margin: 0 0 0.65rem;">
+                服务端仅在内存生成一次性 X25519 公私钥，GitHub Actions 无头模拟器提取验证后仅返回 CCSEAL1 密文，全程零明文泄露、零硬编码。
+              </p>
+              <progress id="gric-extract-progress" style="inline-size: 100%; margin-block-end: 0.6rem;" hidden></progress>
+              <div class="btn-row" style="margin-block-end: 0.65rem;">
+                <button type="button" id="btn-gric-auto-extract" class="btn-sm btn-primary">一键云端提取 GRIC 密钥</button>
+                <button type="button" id="btn-gric-manual-seal" class="btn-sm">免 Token 模式 · 生成一次性公钥</button>
+                <a id="gric-run-link" href="#" target="_blank" rel="noopener noreferrer" class="btn-sm btn-ghost" hidden>查看运行日志</a>
+                <button type="button" id="btn-gric-extract-cancel" class="btn-sm btn-ghost" hidden>取消并销毁私钥</button>
+              </div>
+
+              <!-- L1 免 Token 粘贴解包面板 -->
+              <div id="gric-manual-panel" style="padding: 0.75rem; border: 1px solid var(--border-subtle, #e5e7eb); border-radius: 8px; margin-block-end: 0.65rem;" hidden>
+                <div class="grid-2" style="margin-block-end: 0.55rem;">
+                  <div class="field" style="margin-block-end: 0;">
+                    <label for="gric-pub-key-out">一次性公钥（sealed_pub_key）</label>
+                    <input type="text" id="gric-pub-key-out" readonly autocorrect="off" autocapitalize="none" spellcheck="false">
+                  </div>
+                  <div class="field" style="margin-block-end: 0;">
+                    <label for="gric-nonce-out">会话 Nonce（job_nonce）</label>
+                    <input type="text" id="gric-nonce-out" readonly autocorrect="off" autocapitalize="none" spellcheck="false">
+                  </div>
+                </div>
+                <p class="hint" style="margin: 0 0 0.55rem;">
+                  第 1 步：打开 <a id="gric-workflow-link" href="https://github.com/zimiaonei/lynkco-shizuku-auto/actions/workflows/extract-gric-secret.yml" target="_blank" rel="noopener noreferrer">extract-gric-secret.yml 工作流</a>，点击 Run workflow 填入上方两值；第 2 步：运行完成后复制页面 Summary 中的 <code class="mono">CCSEAL1.…</code> 密文粘贴到下方解密入库。
+                </p>
+                <form id="gric-unseal-form" method="POST" action="/api/admin/secrets/gric-extract/unseal">
+                  <div class="field">
+                    <label for="gric-sealed-input">粘贴 CCSEAL1 加密信封</label>
+                    <textarea id="gric-sealed-input" name="sealed_envelope" required placeholder="CCSEAL1.…" autocorrect="off" autocapitalize="none" spellcheck="false"></textarea>
+                  </div>
+                  <button type="submit" class="btn-sm btn-primary">端到端解密并加密入库</button>
+                </form>
+              </div>
+
+              <!-- L2 可选 GitHub 细粒度 PAT 配置 -->
+              <details id="gric-gh-config-details" class="panel-details">
+                <summary><span>可选：配置 GitHub 细粒度 PAT（开启上方「一键云端提取」）</span></summary>
+                <form id="gric-gh-config-form" method="POST" action="/api/admin/secrets/gric-extract/config">
+                  <div class="grid-2">
+                    <div class="field">
+                      <label for="gric-gh-repo">GitHub 仓库（owner/repo）</label>
+                      <input type="text" id="gric-gh-repo" name="github_repo" placeholder="zimiaonei/lynkco-shizuku-auto" autocorrect="off" autocapitalize="none" spellcheck="false">
+                    </div>
+                    <div class="field">
+                      <label for="gric-gh-ref">分支名</label>
+                      <input type="text" id="gric-gh-ref" name="github_ref" placeholder="master" autocorrect="off" autocapitalize="none" spellcheck="false">
+                    </div>
+                  </div>
+                  <div class="field">
+                    <div class="btn-row" style="justify-content: space-between;">
+                      <label for="gric-gh-pat">细粒度 PAT（仅需本仓库 Actions: Read &amp; Write）</label>
+                      <button type="button" id="btn-clear-gric-pat" class="btn-sm btn-ghost" hidden>清空 PAT</button>
+                    </div>
+                    <input type="password" id="gric-gh-pat" name="github_pat" autocomplete="off" aria-describedby="gric-gh-pat-hint" placeholder="留空不修改；AES-256-GCM 加密存库且绝不回传">
+                    <span id="gric-gh-pat-hint" class="hint">令牌仅用于派发工作流与拉取/删除 1 天有效期的加密 Artifact，绝不会发送给 GitHub 以外的任何域名。</span>
+                  </div>
+                  <button type="submit" class="btn-sm btn-primary">加密保存 GitHub 提取配置</button>
+                </form>
+              </details>
+            </div>
+
             <details class="panel-details">
               <summary><span>手动导入 / 覆盖 LYNKCO_APP_SECRETS（JSON 或分字段）</span></summary>
               <form id="manual-secrets-form" method="POST" action="/api/admin/secrets/manual">

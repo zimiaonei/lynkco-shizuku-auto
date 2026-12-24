@@ -1245,8 +1245,10 @@ def check_runtime_dependencies() -> tuple[bool, list[str]]:
         "webview",
         "src.lynkco.coupon",
         "src.lynkco.vehicle",
+        "src.lynkco.gric_seal",
         "server.version",
         "server.services.ota_service",
+        "server.services.gric_extract",
     )
     if os.name == "nt":
         required_modules = (*required_modules, "clr")

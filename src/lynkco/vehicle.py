@@ -383,6 +383,16 @@ def decode_jwt_exp(jwt_token: str) -> int:
         return 0
 
 
+def _normalize_gric_device_id(device_id: str) -> str:
+    """确保 GRIC `X-DEVICE-ID` 长度满足网关下限（>= 18 字符，避免 `00A02` 校验失败）。"""
+    cleaned = str(device_id or "").strip()
+    if len(cleaned) >= 18:
+        return cleaned
+    if cleaned:
+        return hashlib.sha256(f"lynkco-gric-device:{cleaned}".encode("utf-8")).hexdigest()[:32]
+    return "00000000000000000000000000000000"
+
+
 def _build_gric_headers(
     *,
     authorization: str = "",
@@ -404,7 +414,7 @@ def _build_gric_headers(
         "x-app-id": app_id,
         "x-app-version": app_version,
         "x-device-brand": "Apple",
-        "x-device-id": device_id,
+        "x-device-id": _normalize_gric_device_id(device_id),
         "x-device-model": "iPhone15,3",
         "x-device-os-version": "18.0",
         "x-platform": "iOS",

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag name (e.g. win-v1.1.3)"
+        description: "Release tag name (e.g. win-v1.1.4)"
         required: true
         type: string
       release_notes:
@@ -57,7 +57,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s server/tests -p "test_*.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m unittest tests/test_aftersale_coupon.py tests/test_ota_scripts.py tests/test_vehicle_module.py -v
+          python -m unittest tests/test_aftersale_coupon.py tests/test_ota_scripts.py tests/test_vehicle_module.py tests/test_gric_extract.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build single-file Windows EXE and run smoke test

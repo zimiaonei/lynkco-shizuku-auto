@@ -8,6 +8,7 @@
   let currentOtaState = null;
   let otaPollTimer = null;
   let otaRestartTimer = null;
+  let gricPollTimer = null;
 
   const PLAN_DEFAULT_DAYS = {
     monthly: 31,
@@ -201,8 +202,102 @@
       : "注册要求邀请码";
 
     renderAdminAlertStatus(ov.admin_alert || {});
+    if (ov.gric_extract) {
+      renderGricExtractState(ov.gric_extract);
+    }
     if (ov.ota) {
       renderOtaState(ov.ota);
+    }
+  }
+
+  function stopGricPolling() {
+    if (gricPollTimer) {
+      clearInterval(gricPollTimer);
+      gricPollTimer = null;
+    }
+  }
+
+  function startGricPolling() {
+    if (gricPollTimer) return;
+    gricPollTimer = setInterval(async () => {
+      try {
+        const res = await apiFetch("/api/admin/secrets/gric-extract/status?poll=1");
+        renderGricExtractState(res);
+        const st = res && res.session && res.session.state;
+        if (st === "completed") {
+          stopGricPolling();
+          showToast("GRIC 密钥已端到端解密并加密入库，第二层实时车况已解锁！", "success");
+          await refreshAll();
+        } else if (st === "failed" || st === "expired") {
+          stopGricPolling();
+          showToast((res.session && res.session.message) || "GRIC 云端提取未成功", "warning");
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    }, 5000);
+  }
+
+  function renderGricExtractState(data) {
+    const patPill = document.getElementById("gric-extract-pat-pill");
+    const statusLine = document.getElementById("gric-extract-status-line");
+    const progEl = document.getElementById("gric-extract-progress");
+    const cancelBtn = document.getElementById("btn-gric-extract-cancel");
+    const manualPanel = document.getElementById("gric-manual-panel");
+    const pubOut = document.getElementById("gric-pub-key-out");
+    const nonceOut = document.getElementById("gric-nonce-out");
+    const wfLink = document.getElementById("gric-workflow-link");
+    const runLink = document.getElementById("gric-run-link");
+    const repoInput = document.getElementById("gric-gh-repo");
+    const refInput = document.getElementById("gric-gh-ref");
+    const clearPatBtn = document.getElementById("btn-clear-gric-pat");
+    if (!patPill || !statusLine) return;
+
+    const cfg = (data && data.config) || {};
+    const sess = (data && data.session) || null;
+    if (cfg.has_github_pat) {
+      patPill.textContent = `一键云端就绪（${cfg.pat_source === "db" ? "后台PAT" : "环境变量"}）`;
+      patPill.className = "pill pill-success";
+    } else {
+      patPill.textContent = "免 Token 模式可用";
+      patPill.className = "pill";
+    }
+    if (repoInput && !repoInput.value && cfg.github_repo) repoInput.value = cfg.github_repo;
+    if (refInput && !refInput.value && cfg.github_ref) refInput.value = cfg.github_ref;
+    if (clearPatBtn) clearPatBtn.hidden = !cfg.pat_in_db;
+    if (wfLink && cfg.workflow_url) wfLink.href = cfg.workflow_url;
+
+    const st = (sess && sess.state) || "idle";
+    const active = st === "awaiting_paste" || st === "queued" || st === "in_progress";
+    if (cancelBtn) cancelBtn.hidden = !active;
+    if (progEl) progEl.hidden = !(st === "queued" || st === "in_progress");
+    if (runLink) {
+      if (sess && sess.run_url) {
+        runLink.href = sess.run_url;
+        runLink.hidden = false;
+      } else {
+        runLink.hidden = true;
+      }
+    }
+    if (manualPanel) {
+      const showManual = Boolean(sess && sess.mode === "manual" && st === "awaiting_paste");
+      manualPanel.hidden = !showManual;
+      if (showManual) {
+        if (pubOut) pubOut.value = sess.sealed_pub_key || "";
+        if (nonceOut) nonceOut.value = sess.job_nonce || "";
+      }
+    }
+
+    if (sess && sess.message) {
+      statusLine.textContent = sess.message;
+    } else {
+      statusLine.textContent = "服务端仅在内存生成一次性 X25519 公私钥，GitHub Actions 无头模拟器提取验证后仅返回 CCSEAL1 密文，全程零明文泄露、零硬编码。";
+    }
+
+    if (sess && sess.mode === "auto" && (st === "queued" || st === "in_progress")) {
+      startGricPolling();
+    } else {
+      stopGricPolling();
     }
   }
 
@@ -1082,6 +1177,122 @@
           });
           await refreshAll();
           showToast("已清空后台保存的 access-code appsecret", "success");
+        } catch (err) {
+          showToast(err.message, "danger");
+        }
+      });
+    }
+
+    // GRIC 密钥云端自动提取（L2 一键 / L1 免 Token 一次性 X25519 信封）
+    const gricAutoBtn = document.getElementById("btn-gric-auto-extract");
+    if (gricAutoBtn) {
+      gricAutoBtn.addEventListener("click", async () => {
+        gricAutoBtn.disabled = true;
+        try {
+          const res = await apiFetch("/api/admin/secrets/gric-extract/start", {
+            method: "POST",
+            body: JSON.stringify({ mode: "auto", sysimg_api: "33" }),
+          });
+          renderGricExtractState(res);
+          showToast("已派发云端无头模拟器提取任务，正在自动轮询进度…", "success");
+        } catch (err) {
+          const detailsEl = document.getElementById("gric-gh-config-details");
+          if (detailsEl && err.message && err.message.includes("PAT")) {
+            detailsEl.open = true;
+          }
+          showToast(err.message, "warning");
+        } finally {
+          gricAutoBtn.disabled = false;
+        }
+      });
+    }
+
+    const gricManualBtn = document.getElementById("btn-gric-manual-seal");
+    if (gricManualBtn) {
+      gricManualBtn.addEventListener("click", async () => {
+        try {
+          const res = await apiFetch("/api/admin/secrets/gric-extract/start", {
+            method: "POST",
+            body: JSON.stringify({ mode: "manual" }),
+          });
+          renderGricExtractState(res);
+          showToast("已生成一次性 X25519 公钥与 Nonce（私钥仅留内存 30 分钟）", "success");
+        } catch (err) {
+          showToast(err.message, "danger");
+        }
+      });
+    }
+
+    const gricCancelBtn = document.getElementById("btn-gric-extract-cancel");
+    if (gricCancelBtn) {
+      gricCancelBtn.addEventListener("click", async () => {
+        try {
+          const res = await apiFetch("/api/admin/secrets/gric-extract/cancel", { method: "POST" });
+          renderGricExtractState(res);
+          showToast("已取消提取并销毁内存私钥", "info");
+        } catch (err) {
+          showToast(err.message, "danger");
+        }
+      });
+    }
+
+    const gricUnsealForm = document.getElementById("gric-unseal-form");
+    if (gricUnsealForm) {
+      gricUnsealForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!gricUnsealForm.reportValidity()) return;
+        const input = document.getElementById("gric-sealed-input");
+        try {
+          const res = await apiFetch("/api/admin/secrets/gric-extract/unseal", {
+            method: "POST",
+            body: JSON.stringify({ sealed_envelope: input.value.trim() }),
+          });
+          input.value = "";
+          renderGricExtractState(res);
+          await refreshAll();
+          showToast("GRIC 密钥已端到端解密并加密入库！", "success");
+        } catch (err) {
+          showToast(err.message, "danger");
+        }
+      });
+    }
+
+    const gricCfgForm = document.getElementById("gric-gh-config-form");
+    if (gricCfgForm) {
+      gricCfgForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const payload = {
+          github_repo: document.getElementById("gric-gh-repo").value.trim(),
+          github_ref: document.getElementById("gric-gh-ref").value.trim(),
+        };
+        const patInput = document.getElementById("gric-gh-pat");
+        if (patInput.value.trim()) payload.github_pat = patInput.value.trim();
+        try {
+          await apiFetch("/api/admin/secrets/gric-extract/config", {
+            method: "PUT",
+            body: JSON.stringify(payload),
+          });
+          patInput.value = "";
+          const st = await apiFetch("/api/admin/secrets/gric-extract/status");
+          renderGricExtractState(st);
+          showToast("GitHub 云端提取配置已加密保存", "success");
+        } catch (err) {
+          showToast(err.message, "danger");
+        }
+      });
+    }
+
+    const clearGricPatBtn = document.getElementById("btn-clear-gric-pat");
+    if (clearGricPatBtn) {
+      clearGricPatBtn.addEventListener("click", async () => {
+        try {
+          await apiFetch("/api/admin/secrets/gric-extract/config", {
+            method: "PUT",
+            body: JSON.stringify({ clear_pat: true }),
+          });
+          const st = await apiFetch("/api/admin/secrets/gric-extract/status");
+          renderGricExtractState(st);
+          showToast("已清空后台保存的 GitHub PAT", "success");
         } catch (err) {
           showToast(err.message, "danger");
         }

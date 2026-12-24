@@ -1,21 +1,27 @@
 {
   "schemaVersion": 1,
   "target": "windows_desktop",
-  "version": "1.1.1",
-  "tag": "win-v1.1.1",
-  "publishedAtIso": "2026-12-19T07:47:18Z",
-  "minOs": "Windows 10 x64",
-  "releaseNotes": "轻云签 CloudCheck Windows win-v1.1.1\n\n核心更新：\n- 登录平台时新增单次只读领克 App 登录态探测（零写操作、不触发签到与推送），识别被手机官方 App 顶下线或已登出状态；\n- 控制台支持手动检测登录态、随时手动登出领克 App（物理清空云端凭据且保留平台设置与日志）与随时免密码重登；\n- Edge WebView2 独立桌面窗口、开机静默自启动、关闭最小化到托盘与重复双击唤醒窗口。",
-  "artifactFile": "CloudCheck-win-v1.1.1-win64.exe",
-  "exeFile": "CloudCheck-win-v1.1.1-win64.exe",
-  "sha256": "b96dc407220b2774bf494593570eb7f751c586acd1e02a7cc10115ae6e649d6e",
-  "bytes": 32259849,
+  "version": "1.1.2",
+  "tag": "win-v1.1.2",
+  "publishedAtIso": "2026-12-24T12:08:24Z",
+  "releaseNotes": "轻云签 CloudCheck Windows win-v1.1.2\n\n核心更新：\n- 新增 Windows 独立桌面版应用内 7 路作者可控多镜像在线 OTA（腾讯 CNB → GitCode → jsDelivr 4 节点 → GitHub Raw，零第三方 ghproxy）：支持检测更新、流式下载校验 SHA-256、无黑框 PowerShell 原地备份替换与失败自动回滚重启，托盘菜单与 /admin 双入口；\n- 新增领券中心「售后服务」固定入口常驻免费券定期只读巡检与自动领取：严禁消耗 Co 积分或触发付费券领取、默认低频巡检且无新券零推送与零日志打扰、单次领取防重与 30 天资格缓存、遇鉴权失效或风控/验证码立即安全中止。",
+  "artifactFile": "CloudCheck-win-v1.1.2-win64.exe",
+  "sha256": "438db5ed40df332bfcc2557f4b4169c210a6ead2235ccc5f03eed73c5651f7d9",
+  "bytes": 32367316,
   "mirrors": [
+    {
+      "id": "cnb-release",
+      "name": "腾讯 CNB Release（国内骨干直连）",
+      "region": "cn",
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.2/CloudCheck-win-v1.1.2-win64.exe"
+    },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.1/CloudCheck-win-v1.1.1-win64.exe"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.2/CloudCheck-win-v1.1.2-win64.exe"
     }
-  ]
+  ],
+  "minOs": "Windows 10 x64",
+  "exeFile": "CloudCheck-win-v1.1.2-win64.exe"
 }

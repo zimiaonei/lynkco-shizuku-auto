@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
   "target": "server",
-  "version": "1.1.3",
-  "tag": "server-v1.1.3",
-  "publishedAtIso": "2026-12-24T12:47:47Z",
-  "releaseNotes": "轻云签 CloudCheck Web 服务端 server-v1.1.3\n\n核心更新：\n- 新增只读车辆档案与账户扩展参数采集（零额外密钥，现有领克 Token 直接可用）：接入 8 个只读接口，展示车主认证、脱敏 VIN、车型外观配置、SIM 实名状态、会员等级、即将过期能量与卡券/勋章计数，严格剥离手机号、证件号、邮箱、实名、原始 VIN 等隐私字段；\n- 新增吉利 GRIC 实时车联只读链路（零硬编码密钥，零新增依赖）：支持在管理后台 /admin 或通过 GEELY_GRIC_SECRET 环境变量热配 gricSecret 后解锁实时电量/油量、续航、里程、胎压、门窗锁态与车联未读消息，7 天 GRIC JWT 采用 AES-256-GCM 绑定 AAD 加密缓存且自动剥离原始 GPS 坐标；\n- 控制台新增「车辆档案与车联参数」只读卡片，支持独立防刷冷却、手动登出领克及物理销毁账号时联动擦除车联密文与快照。",
-  "artifactFile": "cloudcheck-server-server-v1.1.3.tar.gz",
-  "sha256": "3c6a5bcc9bc8f64f2417803ad14fa7466dc44b5fbbae9239dbeee71d83aa58c3",
-  "bytes": 270455,
+  "version": "1.1.4",
+  "tag": "server-v1.1.4",
+  "publishedAtIso": "2026-12-24T13:28:25Z",
+  "releaseNotes": "轻云签 CloudCheck Web 服务端 server-v1.1.4\n\n核心更新：\n- 新增 GRIC 实时车联密钥云端零明文提取（L2 一键自动回收 + L1 免 PAT 加密粘贴）：采用内存一次性 X25519 + HKDF-SHA256 + AES-256-GCM 密文信封（CCSEAL1.，30 分钟自动销毁、用完即毁），配套 GitHub Actions 无头模拟器与无 HAR 双接口验签自证，GitHub 日志与 Artifact 全程零明文，公网与内网均无需反向回调；\n- 新增车辆档案与 GRIC 车联静默定时刷新（12V 蓄电池安全）：默认关闭，支持 2/6/12/24 小时刷新间隔，全程零唤醒车辆、零 run_logs 与常规推送打扰，失败 30 分钟退避并接入全局熔断；\n- 修复短 X-DEVICE-ID 触发 GRIC 网关 00A02 拦截问题，并在 scripts/server/docker_ota_upgrade.sh 中新增升级前文件时间戳刷新以规避 Docker BuildKit mtime=0 陈旧缓存。",
+  "artifactFile": "cloudcheck-server-server-v1.1.4.tar.gz",
+  "sha256": "62930d3059a77d3085e900e9c7625a40382353ef8005b88059f0b3de2fb75985",
+  "bytes": 285158,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.3/cloudcheck-server-server-v1.1.3.tar.gz"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.4/cloudcheck-server-server-v1.1.4.tar.gz"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.3/cloudcheck-server-server-v1.1.3.tar.gz"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.4/cloudcheck-server-server-v1.1.4.tar.gz"
     }
   ],
   "minPython": "3.12",
-  "packageFile": "cloudcheck-server-server-v1.1.3.tar.gz",
+  "packageFile": "cloudcheck-server-server-v1.1.4.tar.gz",
   "requirementsSha256": "89ef41593087776d7994548dc6f8bba8f275b9f1b2abe813a5dc82b42b2d1f52"
 }

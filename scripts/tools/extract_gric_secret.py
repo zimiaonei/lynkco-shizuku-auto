@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -24,11 +25,13 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 from typing import Any, Mapping
+from urllib.parse import urlparse
 import urllib.request
 import zipfile
 
@@ -373,6 +376,179 @@ _CHROME_UA = (
 )
 
 
+def _collect_candidate_ips(host: str) -> list[str]:
+    ips: list[str] = []
+    seen: set[str] = set()
+
+    def _add(ip_str: str) -> None:
+        cleaned = str(ip_str or "").strip()
+        if not cleaned or cleaned in seen:
+            return
+        try:
+            socket.inet_pton(socket.AF_INET, cleaned)
+            seen.add(cleaned)
+            ips.append(cleaned)
+        except OSError:
+            try:
+                socket.inet_pton(socket.AF_INET6, cleaned)
+                seen.add(cleaned)
+                ips.append(cleaned)
+            except OSError:
+                pass
+
+    try:
+        for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM):
+            _add(info[4][0])
+    except Exception:
+        pass
+
+    for doh_url in (
+        f"https://dns.google/resolve?name={host}&type=A",
+        f"https://223.5.5.5/resolve?name={host}&type=A",
+    ):
+        try:
+            resp = requests.get(doh_url, timeout=5)
+            if resp.status_code == 200:
+                for ans in resp.json().get("Answer") or []:
+                    if ans.get("type") == 1:
+                        _add(ans.get("data"))
+        except Exception:
+            pass
+
+    ipv4 = [ip for ip in ips if ":" not in ip]
+    ipv6 = [ip for ip in ips if ":" in ip]
+    return (ipv4 + ipv6)[:16]
+
+
+def _resolve_arg(host: str, port: int, ip: str) -> str:
+    return f"{host}:{port}:[{ip}]" if ":" in ip else f"{host}:{port}:{ip}"
+
+
+def _probe_live_ip_and_size(url: str, host: str, port: int, ips: list[str]) -> tuple[str, int, bool] | None:
+    for ip in ips:
+        res_spec = _resolve_arg(host, port, ip)
+        try:
+            proc = subprocess.run(
+                [
+                    "curl", "-fsI",
+                    "--connect-timeout", "6",
+                    "--max-time", "10",
+                    "--resolve", res_spec,
+                    "-A", _CHROME_UA,
+                    url,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=12,
+            )
+            if proc.returncode != 0:
+                continue
+            headers_txt = proc.stdout or ""
+            status_ok = any(line.startswith("HTTP/") and " 200" in line for line in headers_txt.splitlines())
+            if not status_ok:
+                continue
+            cl = 0
+            supports_ranges = False
+            for line in headers_txt.splitlines():
+                low = line.lower()
+                if low.startswith("content-length:"):
+                    val = line.split(":", 1)[1].strip()
+                    if val.isdigit():
+                        cl = int(val)
+                elif low.startswith("accept-ranges:") and "bytes" in low:
+                    supports_ranges = True
+            print(
+                f"    [*] 命中可用边缘节点 {host} -> {ip} (size={cl // 1048576} MB, ranges={supports_ranges})",
+                flush=True,
+            )
+            return ip, cl, supports_ranges
+        except Exception:
+            continue
+    return None
+
+
+def _download_curl_pinned(
+    url: str,
+    dest: Path,
+    host: str,
+    port: int,
+    ip: str,
+    total_size: int,
+    supports_ranges: bool,
+    max_total_sec: int,
+) -> bool:
+    res_spec = _resolve_arg(host, port, ip)
+    if supports_ranges and total_size >= 16 * 1048576:
+        parts_count = 8
+        part_size = total_size // parts_count
+        ranges: list[tuple[int, int, Path]] = []
+        for idx in range(parts_count):
+            start = idx * part_size
+            end = (total_size - 1) if idx == parts_count - 1 else (start + part_size - 1)
+            ranges.append((start, end, dest.parent / f"{dest.name}.part{idx}"))
+
+        def _fetch_part(item: tuple[int, int, Path]) -> bool:
+            start, end, part_path = item
+            part_path.unlink(missing_ok=True)
+            cmd = [
+                "curl", "-fsSL",
+                "--connect-timeout", "10",
+                "--speed-limit", "10240",
+                "--speed-time", "30",
+                "--max-time", str(max(30, max_total_sec)),
+                "--retry", "2",
+                "--resolve", res_spec,
+                "-A", _CHROME_UA,
+                "-r", f"{start}-{end}",
+                "-o", str(part_path),
+                url,
+            ]
+            try:
+                proc = subprocess.run(cmd, timeout=max(40, max_total_sec + 10))
+                return proc.returncode == 0 and part_path.is_file() and part_path.stat().st_size == (end - start + 1)
+            except Exception:
+                return False
+
+        try:
+            with ThreadPoolExecutor(max_workers=parts_count) as pool:
+                results = list(pool.map(_fetch_part, ranges))
+            if all(results):
+                with dest.open("wb") as out:
+                    for _, _, part_path in ranges:
+                        out.write(part_path.read_bytes())
+                if dest.stat().st_size == total_size:
+                    return True
+            dest.unlink(missing_ok=True)
+            return False
+        finally:
+            for _, _, part_path in ranges:
+                part_path.unlink(missing_ok=True)
+
+    cmd = [
+        "curl", "-fSL",
+        "--connect-timeout", "10",
+        "--speed-limit", "10240",
+        "--speed-time", "30",
+        "--max-time", str(max(30, max_total_sec)),
+        "--retry", "2",
+        "--resolve", res_spec,
+        "-A", _CHROME_UA,
+        "-o", str(dest),
+        url,
+    ]
+    try:
+        proc = subprocess.run(cmd, timeout=max(40, max_total_sec + 10))
+        ok = proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 0
+        if ok and total_size > 0 and dest.stat().st_size != total_size:
+            ok = False
+        if not ok:
+            dest.unlink(missing_ok=True)
+        return ok
+    except Exception:
+        dest.unlink(missing_ok=True)
+        return False
+
+
 def _download_file(url: str, dest: Path, *, timeout: int = 180, max_total_sec: int = 360) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
@@ -382,7 +558,6 @@ def _download_file(url: str, dest: Path, *, timeout: int = 180, max_total_sec: i
         cmd = [
             "aria2c",
             "-x", "16", "-s", "16", "-k", "4M",
-            "--disable-ipv6=true",
             "--file-allocation=none",
             "--allow-overwrite=true",
             "--auto-file-renaming=false",
@@ -404,21 +579,49 @@ def _download_file(url: str, dest: Path, *, timeout: int = 180, max_total_sec: i
                 mb = dest.stat().st_size / 1048576.0
                 print(f"    [OK] 下载完成: {dest.name} ({mb:.1f} MB, {time.time() - t0:.1f}s)", flush=True)
                 return
-            print(f"    [回退] aria2c 退出码 {proc.returncode}，尝试 curl ...", flush=True)
+            print(f"    [回退] aria2c 退出码 {proc.returncode}，尝试多 DNS 边缘探测 + curl ...", flush=True)
         except subprocess.TimeoutExpired:
-            print(f"    [回退] aria2c 超过总超时 {max_total_sec}s，尝试 curl ...", flush=True)
+            print(f"    [回退] aria2c 超过总超时 {max_total_sec}s，尝试多 DNS 边缘探测 + curl ...", flush=True)
         dest.unlink(missing_ok=True)
         Path(str(dest) + ".aria2").unlink(missing_ok=True)
 
     if shutil.which("curl"):
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if host:
+            cand_ips = _collect_candidate_ips(host)
+            print(f"    [dns] {host} 解析到 {len(cand_ips)} 个候选节点 IP", flush=True)
+            tried_ips: set[str] = set()
+            for attempt in range(3):
+                remaining_ips = [ip for ip in cand_ips if ip not in tried_ips]
+                if not remaining_ips:
+                    break
+                hit = _probe_live_ip_and_size(url, host, port, remaining_ips)
+                if hit is None:
+                    break
+                ip, total_size, supports_ranges = hit
+                tried_ips.add(ip)
+                remaining = max(30, int(max_total_sec - (time.time() - t0)))
+                print(
+                    f"    [curl-pinned] 第 {attempt + 1}/3 次尝试 ({'8 线程分片' if supports_ranges and total_size >= 16 * 1048576 else '单线程'}) IP={ip}",
+                    flush=True,
+                )
+                if _download_curl_pinned(url, dest, host, port, ip, total_size, supports_ranges, remaining):
+                    mb = dest.stat().st_size / 1048576.0
+                    print(f"    [OK] 下载完成: {dest.name} ({mb:.1f} MB, {time.time() - t0:.1f}s)", flush=True)
+                    return
+                print(f"    [回退] 边缘节点 {ip} 下载未完成，尝试下一个可用节点 ...", flush=True)
+
         remaining = max(30, int(max_total_sec - (time.time() - t0)))
-        print(f"    [curl] 尝试下载: {dest.name} (限时 {remaining}s)", flush=True)
+        print(f"    [curl] 尝试常规下载: {dest.name} (限时 {remaining}s)", flush=True)
         curl_cmd = [
-            "curl", "-4", "-fSL",
-            "--connect-timeout", "20",
+            "curl", "-fSL",
+            "--connect-timeout", "15",
             "--speed-limit", "10240",
             "--speed-time", "45",
             "--max-time", str(remaining),
+            "--retry", "2",
             "-A", _CHROME_UA,
             "-o", str(dest),
             url,
@@ -435,7 +638,7 @@ def _download_file(url: str, dest: Path, *, timeout: int = 180, max_total_sec: i
         dest.unlink(missing_ok=True)
 
     req = urllib.request.Request(url, headers={"User-Agent": _CHROME_UA})
-    sock_timeout = min(timeout, 45)
+    sock_timeout = min(timeout, 15)
     with urllib.request.urlopen(req, timeout=sock_timeout) as resp, dest.open("wb") as out:
         total = int(resp.headers.get("Content-Length") or 0)
         done = 0

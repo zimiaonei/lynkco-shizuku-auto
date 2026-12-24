@@ -79,12 +79,17 @@ B64_SIG_RE = re.compile(rb"[A-Za-z0-9+/]{43}=")
 KEY32_PRINTABLE_RE = re.compile(rb"[!-~]{32}")
 HEX32_RE = re.compile(rb"(?<![0-9a-fA-F-])[0-9a-f]{32}(?![0-9a-fA-F-])")
 CFG_ANCHORS = (
+    b"GEELYCNCH001M0001",
+    b"gric-api.geely.com",
+    b"gric-hf-api.geely.com",
     b"sdk_gphone64_x86_64",
     b"sdk_gphone_x86_64",
     b"sdk_gphone64_arm64",
+    b"sdk_gphone",
     b"emulator64_x86_64_arm64",
     b"generic_x86_64_arm64",
     b"Android 12 (API 31)",
+    b"Android 12",
     b"Android 11 (API 30)",
     b"Android 14 (API 34)",
     b"Android 13 (API 33)",
@@ -1021,24 +1026,26 @@ def _dump_single_round(adb_bin: str, pid: str, snap_dir: Path, seq: int) -> tupl
     regions: list[tuple[int, int]] = []
     for line in maps.splitlines():
         m = re.match(r"([0-9a-f]+)-([0-9a-f]+) (rw\S*) \S+ \S+ \S+\s*(.*)", line)
-        if m and "dalvik-main space" in m.group(4) and m.group(3).startswith("rw"):
+        if m and ("dalvik-main space" in m.group(4) or "dalvik-non moving space" in m.group(4)) and m.group(3).startswith("rw"):
             regions.append((int(m.group(1), 16), int(m.group(2), 16)))
     regions.sort(key=lambda r: r[1] - r[0], reverse=True)
     if seq == 1:
         desc = [f"{s:#x}-{e:#x}({(e - s) / 1048576:.1f}MB)" for s, e in regions[:4]]
-        print(f"    [*] 首轮 dalvik-main space 匹配 {len(regions)} 个区域: {desc}", flush=True)
+        print(f"    [*] 首轮 dalvik 堆匹配 {len(regions)} 个区域: {desc}", flush=True)
     bs = 32 * 1048576
     round_cap = 512 * 1048576
     written = 0
     files: list[Path] = []
     diag_done = False
     for start, end in regions[:4]:
-        hi = end
-        while hi > start and written < round_cap:
-            lo = max(start, hi - bs)
-            hi = lo
+        lo = start
+        zero_streak = 0
+        while lo < end and written < round_cap:
+            hi = min(end, lo + bs)
             skip = lo // 4096
-            cnt = (min(end, lo + bs) - lo) // 4096
+            cnt = (hi - lo) // 4096
+            cur_lo = lo
+            lo = hi
             try:
                 data = _adb(
                     adb_bin,
@@ -1050,8 +1057,14 @@ def _dump_single_round(adb_bin: str, pid: str, snap_dir: Path, seq: int) -> tupl
             except Exception:
                 break
             if isinstance(data, bytes) and len(data) >= 4096:
-                out_p = snap_dir / f"heap_{seq:03d}_{lo:x}.bin"
                 chunk = data[: cnt * 4096]
+                if chunk.count(0) == len(chunk):
+                    zero_streak += 1
+                    if zero_streak >= 4:
+                        break
+                    continue
+                zero_streak = 0
+                out_p = snap_dir / f"heap_{seq:03d}_{cur_lo:x}.bin"
                 out_p.write_bytes(chunk)
                 files.append(out_p)
                 written += len(chunk)
@@ -1122,8 +1135,9 @@ def _cmd_auto_ci(args: argparse.Namespace) -> int:
         verified_by = ""
         seen_tier1: set[str] = set()
         global_hex_counter: Counter[str] = Counter()
-        online_budget = 30
+        online_budget = 60
         total_chunks = 0
+        all_anchors = tuple(dict.fromkeys(CFG_ANCHORS + runtime_anchors))
 
         print(f"[*] 启动领克 App: {LYNKCO_ACTIVITY}", flush=True)
         _adb(adb_bin, "shell", "am", "start", "-n", LYNKCO_ACTIVITY)
@@ -1188,12 +1202,13 @@ def _cmd_auto_ci(args: argparse.Namespace) -> int:
                         break
                     round_files, round_bytes = _dump_single_round(adb_bin, cur_pid, snap_dir, round_idx)
                     extra_hprof: Path | None = None
-                    if round_bytes < 1048576 or (round_idx in (2, 4, 6) and not found_secret):
+                    if round_bytes < 1048576:
                         extra_hprof = _dump_hprof_fallback(adb_bin, cur_pid, snap_dir, round_idx)
                         if extra_hprof is not None:
                             round_files.append(extra_hprof)
                     total_chunks += len(round_files)
                     round_hex_hits = 0
+                    round_anchor_hits: Counter[str] = Counter()
                     new_tier1: list[str] = []
                     for p in round_files:
                         try:
@@ -1213,6 +1228,10 @@ def _cmd_auto_ci(args: argparse.Namespace) -> int:
                                     found_secret = hit
                                     verified_by = "sts_self_verify"
                                     break
+                            for anc in all_anchors:
+                                c_anc = blob.count(anc)
+                                if c_anc:
+                                    round_anchor_hits[anc.decode("ascii", errors="ignore")] += c_anc
                             for cand in collect_cfg_anchor_candidates([blob], extra_anchors=runtime_anchors):
                                 if cand not in seen_tier1:
                                     seen_tier1.add(cand)
@@ -1228,7 +1247,7 @@ def _cmd_auto_ci(args: argparse.Namespace) -> int:
                     for p in round_files:
                         p.unlink(missing_ok=True)
                     print(
-                        f"    [*] 第 {round_idx}/8 轮流式快照完成（PID={cur_pid}, {len(round_files)} 块, dd={round_bytes / 1048576:.1f}MB, hex32={round_hex_hits}, 累计锚点={len(seen_tier1)}, 去重hex32={len(global_hex_counter)}）",
+                        f"    [*] 第 {round_idx}/8 轮流式快照完成（PID={cur_pid}, {len(round_files)} 块, dd_nz={round_bytes / 1048576:.1f}MB, hex32={round_hex_hits}, 锚点命中={dict(round_anchor_hits)}, 累计Tier1={len(seen_tier1)}, 去重hex32={len(global_hex_counter)}）",
                         flush=True,
                     )
                     if found_secret:
@@ -1236,7 +1255,7 @@ def _cmd_auto_ci(args: argparse.Namespace) -> int:
                     if new_tier1 and online_budget > 0:
                         batch = new_tier1[:online_budget]
                         print(f"    [*] 第 {round_idx} 轮新增 Tier1 锚点候选 {len(batch)} 个（剩余预算 {online_budget}）", flush=True)
-                        res1 = verify_candidates_online(batch, max_candidates=len(batch), delay_sec=0.35)
+                        res1 = verify_candidates_online(batch, max_candidates=len(batch), delay_sec=0.25)
                         online_budget -= int(res1.get("tested") or 0)
                         if res1["found"]:
                             found_secret = res1["secret"]
@@ -1265,7 +1284,7 @@ def _cmd_auto_ci(args: argparse.Namespace) -> int:
         if not found_secret:
             tier2 = [k for k, _ in global_hex_counter.most_common(500) if k not in seen_tier1][:30]
             print(f"[*] Tier2 受限兜底候选数：{len(tier2)}", flush=True)
-            res2 = verify_candidates_online(tier2, max_candidates=30, delay_sec=0.35)
+            res2 = verify_candidates_online(tier2, max_candidates=30, delay_sec=0.25)
             if res2["found"]:
                 found_secret = res2["secret"]
                 verified_by = res2["verified_by"]

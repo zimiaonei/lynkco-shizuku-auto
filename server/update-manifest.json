@@ -4,7 +4,7 @@
   "version": "1.1.15",
   "tag": "server-v1.1.15",
   "publishedAtIso": "2026-12-25T23:04:49Z",
-  "releaseNotes": "feat(v1.1.15): redesign remote control & driving trip charts and optimize full-stack performance",
+  "releaseNotes": "轻云签 CloudCheck server-v1.1.15：重构行车能耗与速度原生 SVG 图表及远程车控 3 分区界面；启用 GZip 压缩、缓存脱敏正则、复用 X25519 解封与 HTTP 会话池并并行采集只读车辆快照。",
   "artifactFile": "cloudcheck-server-server-v1.1.15.tar.gz",
   "sha256": "e26354548375d04907ddf396404fcd76829f191e588b4a8ab5da4922e7a3ab07",
   "bytes": 398484,

@@ -1353,33 +1353,38 @@
     if (latRaw === null || latRaw === undefined || latRaw === "" || lngRaw === null || lngRaw === undefined || lngRaw === "") {
       return null;
     }
-    const lat = Number(latRaw);
-    const lng = Number(lngRaw);
+    let lat = Number(latRaw);
+    let lng = Number(lngRaw);
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+    if ((Math.abs(lat) > 90 || Math.abs(lng) > 180) && Math.max(Math.abs(lat), Math.abs(lng)) >= 10000) {
+      lat /= 3600000;
+      lng /= 3600000;
+    }
     if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
     if (lat === 0 && lng === 0) return null;
     return { lat, lng };
   }
 
-  function createMapLinks(lat, lng, label = "车辆位置") {
+  function createMapLinks(lat, lng, label = "车辆位置", opts = {}) {
     const wrap = document.createElement("div");
     wrap.className = "map-links";
     const safeLat = lat.toFixed(6);
     const safeLng = lng.toFixed(6);
+    const wgsSuffix = opts && opts.marsCoordinates === false ? "&coordinate=wgs84" : "";
 
     const amap = document.createElement("a");
     amap.className = "map-link-btn";
-    amap.href = `https://uri.amap.com/marker?position=${encodeURIComponent(`${safeLng},${safeLat}`)}&name=${encodeURIComponent(label)}`;
+    amap.href = `https://uri.amap.com/marker?position=${encodeURIComponent(`${safeLng},${safeLat}`)}&name=${encodeURIComponent(label)}${wgsSuffix}`;
     amap.target = "_blank";
     amap.rel = "noopener noreferrer";
-    amap.textContent = "↗ 高德地图查看";
+    amap.textContent = `↗ 高德地图（${label}）`;
 
     const osm = document.createElement("a");
     osm.className = "map-link-btn";
     osm.href = `https://www.openstreetmap.org/?mlat=${encodeURIComponent(safeLat)}&mlon=${encodeURIComponent(safeLng)}#map=16/${encodeURIComponent(safeLat)}/${encodeURIComponent(safeLng)}`;
     osm.target = "_blank";
     osm.rel = "noopener noreferrer";
-    osm.textContent = "↗ OpenStreetMap";
+    osm.textContent = `↗ OSM（${label}）`;
 
     wrap.append(amap, osm);
     return wrap;
@@ -2493,32 +2498,38 @@
 
       let sc = validateLatLng(trip.startLat ?? trip.startLatitude ?? trip.start_lat, trip.startLng ?? trip.startLongitude ?? trip.start_lng);
       let ec = validateLatLng(trip.endLat ?? trip.endLatitude ?? trip.end_lat, trip.endLng ?? trip.endLongitude ?? trip.end_lng);
-      if ((!sc || !ec) && Array.isArray(trip.trackPoints) && trip.trackPoints.length > 0) {
+      let startMars = trip.marsCoordinates;
+      let endMars = trip.marsCoordinates;
+      if (Array.isArray(trip.trackPoints) && trip.trackPoints.length > 0) {
         const firstPt = trip.trackPoints[0];
         const lastPt = trip.trackPoints[trip.trackPoints.length - 1];
-        if (!sc && firstPt && typeof firstPt === "object") {
-          sc = validateLatLng(firstPt.latitude ?? firstPt.lat, firstPt.longitude ?? firstPt.lng);
+        if (firstPt && typeof firstPt === "object") {
+          if (startMars === undefined && firstPt.marsCoordinates !== undefined) startMars = firstPt.marsCoordinates;
+          if (!sc) sc = validateLatLng(firstPt.latitude ?? firstPt.lat, firstPt.longitude ?? firstPt.lng);
         }
-        if (!ec && lastPt && typeof lastPt === "object") {
-          ec = validateLatLng(lastPt.latitude ?? lastPt.lat, lastPt.longitude ?? lastPt.lng);
+        if (lastPt && typeof lastPt === "object") {
+          if (endMars === undefined && lastPt.marsCoordinates !== undefined) endMars = lastPt.marsCoordinates;
+          if (!ec) ec = validateLatLng(lastPt.latitude ?? lastPt.lat, lastPt.longitude ?? lastPt.lng);
         }
       }
       if (sc || ec) {
         const row = document.createElement("div");
         row.className = "map-links";
         if (sc) {
+          const wgsSuffix = startMars === false ? "&coordinate=wgs84" : "";
           const a = document.createElement("a");
           a.className = "map-link-btn";
-          a.href = `https://uri.amap.com/marker?position=${encodeURIComponent(`${sc.lng.toFixed(6)},${sc.lat.toFixed(6)}`)}&name=${encodeURIComponent("行程起点")}`;
+          a.href = `https://uri.amap.com/marker?position=${encodeURIComponent(`${sc.lng.toFixed(6)},${sc.lat.toFixed(6)}`)}&name=${encodeURIComponent("行程起点")}${wgsSuffix}`;
           a.target = "_blank";
           a.rel = "noopener noreferrer";
           a.textContent = "起点地图";
           row.append(a);
         }
         if (ec) {
+          const wgsSuffix = endMars === false ? "&coordinate=wgs84" : "";
           const a = document.createElement("a");
           a.className = "map-link-btn";
-          a.href = `https://uri.amap.com/marker?position=${encodeURIComponent(`${ec.lng.toFixed(6)},${ec.lat.toFixed(6)}`)}&name=${encodeURIComponent("行程终点")}`;
+          a.href = `https://uri.amap.com/marker?position=${encodeURIComponent(`${ec.lng.toFixed(6)},${ec.lat.toFixed(6)}`)}&name=${encodeURIComponent("行程终点")}${wgsSuffix}`;
           a.target = "_blank";
           a.rel = "noopener noreferrer";
           a.textContent = "终点地图";
@@ -2625,24 +2636,47 @@
       const rawPts = res.trackpoints || res.points || res.data?.list || res.data || [];
       const validPts = [];
       for (const item of Array.isArray(rawPts) ? rawPts : []) {
+        if (!item || typeof item !== "object") continue;
         const c = validateLatLng(item.lat ?? item.latitude, item.lng ?? item.lon ?? item.longitude);
-        if (c) validPts.push(c);
+        if (c) {
+          validPts.push({
+            lat: c.lat,
+            lng: c.lng,
+            speed: item.speed,
+            altitude: item.altitude,
+            marsCoordinates: item.marsCoordinates,
+          });
+        }
       }
       if (panel) panel.hidden = false;
       if (svgWrap) svgWrap.replaceChildren();
       if (linksWrap) linksWrap.replaceChildren();
 
       if (validPts.length >= 2) {
+        const speeds = validPts.map((p) => Number(p.speed)).filter((v) => Number.isFinite(v) && v >= 0);
+        const alts = validPts.map((p) => Number(p.altitude)).filter((v) => Number.isFinite(v));
+        const extraParts = [];
+        if (speeds.length) extraParts.push(`最高车速 ${Math.max(...speeds).toFixed(0)} km/h`);
+        if (alts.length) extraParts.push(`海拔 ${Math.min(...alts).toFixed(0)}~${Math.max(...alts).toFixed(0)} m`);
+        const extraText = extraParts.length ? ` · ${extraParts.join(" · ")}` : "";
         if (summaryEl) {
-          summaryEl.textContent = `行程 ${tripId} 共 ${validPts.length} 个有效 GPS 轨迹点（绿点=起点，红点=终点）。`;
+          summaryEl.textContent = `行程 ${tripId} 共 ${validPts.length} 个有效 GPS 轨迹点${extraText}（绿点=起点，红点=终点）。`;
         }
         if (svgWrap) svgWrap.append(renderTrackpointsSvg(validPts));
         if (linksWrap) {
-          linksWrap.append(createMapLinks(validPts[validPts.length - 1].lat, validPts[validPts.length - 1].lng, `行程终点 ${tripId}`));
+          const first = validPts[0];
+          const last = validPts[validPts.length - 1];
+          linksWrap.append(
+            createMapLinks(first.lat, first.lng, "起点", { marsCoordinates: first.marsCoordinates }),
+            createMapLinks(last.lat, last.lng, "终点", { marsCoordinates: last.marsCoordinates }),
+          );
         }
       } else if (validPts.length === 1) {
+        const only = validPts[0];
         if (summaryEl) summaryEl.textContent = `行程 ${tripId} 仅返回 1 个坐标点。`;
-        if (linksWrap) linksWrap.append(createMapLinks(validPts[0].lat, validPts[0].lng, `行程点 ${tripId}`));
+        if (linksWrap) {
+          linksWrap.append(createMapLinks(only.lat, only.lng, `行程点 ${tripId}`, { marsCoordinates: only.marsCoordinates }));
+        }
       } else {
         if (summaryEl) summaryEl.textContent = res.message || `行程 ${tripId} 未返回可用 GPS 轨迹点。`;
       }

@@ -607,6 +607,85 @@ def _safe_coord(val: Any) -> float | None:
     return num
 
 
+def _normalize_gric_lat_lng(lat_raw: Any, lng_raw: Any) -> tuple[float | None, float | None]:
+    """将 GRIC 坐标统一归一化为十进制度；兼容毫角秒（÷ 3,600,000）。"""
+    lat = _safe_coord(lat_raw)
+    lng = _safe_coord(lng_raw)
+    if lat is None or lng is None:
+        return None, None
+    if -90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0:
+        if lat == 0.0 and lng == 0.0:
+            return None, None
+        return lat, lng
+    if max(abs(lat), abs(lng)) >= 10000.0:
+        lat_deg = lat / 3600000.0
+        lng_deg = lng / 3600000.0
+        if -90.0 <= lat_deg <= 90.0 and -180.0 <= lng_deg <= 180.0:
+            if lat_deg == 0.0 and lng_deg == 0.0:
+                return None, None
+            return round(lat_deg, 6), round(lng_deg, 6)
+    return None, None
+
+
+def _normalize_trackpoint_item(item: Any) -> Any:
+    """浅拷贝轨迹点并按需将毫角秒经纬度转换为十进制度（保留原键名）。"""
+    if not isinstance(item, Mapping):
+        return item
+    lat_key = "latitude" if "latitude" in item else ("lat" if "lat" in item else None)
+    lng_key = (
+        "longitude"
+        if "longitude" in item
+        else ("lng" if "lng" in item else ("lon" if "lon" in item else None))
+    )
+    if not lat_key or not lng_key:
+        return dict(item)
+    raw_lat = _safe_coord(item.get(lat_key))
+    raw_lng = _safe_coord(item.get(lng_key))
+    if raw_lat is None or raw_lng is None:
+        return dict(item)
+    if -90.0 <= raw_lat <= 90.0 and -180.0 <= raw_lng <= 180.0:
+        return dict(item)
+    norm_lat, norm_lng = _normalize_gric_lat_lng(raw_lat, raw_lng)
+    out = dict(item)
+    if norm_lat is not None and norm_lng is not None:
+        out[lat_key] = norm_lat
+        out[lng_key] = norm_lng
+    return out
+
+
+def _normalize_trackpoint_list(items: Any) -> list[Any]:
+    if not isinstance(items, list):
+        return []
+    return [_normalize_trackpoint_item(item) for item in items]
+
+
+def _normalize_trip_item(trip: Any) -> Any:
+    """浅拷贝行程记录，归一化内联轨迹点及起止毫角秒坐标。"""
+    if not isinstance(trip, Mapping):
+        return trip
+    out = dict(trip)
+    for list_key in ("trackPoints", "trackpoints"):
+        if isinstance(out.get(list_key), list):
+            out[list_key] = _normalize_trackpoint_list(out[list_key])
+    for lat_keys, lng_keys in (
+        (("startLatitude", "startLat", "start_lat"), ("startLongitude", "startLng", "start_lng")),
+        (("endLatitude", "endLat", "end_lat"), ("endLongitude", "endLng", "end_lng")),
+    ):
+        lk = next((k for k in lat_keys if k in out and out.get(k) not in (None, "")), None)
+        gk = next((k for k in lng_keys if k in out and out.get(k) not in (None, "")), None)
+        if lk and gk:
+            raw_lat = _safe_coord(out.get(lk))
+            raw_lng = _safe_coord(out.get(gk))
+            if raw_lat is not None and raw_lng is not None and not (
+                -90.0 <= raw_lat <= 90.0 and -180.0 <= raw_lng <= 180.0
+            ):
+                norm_lat, norm_lng = _normalize_gric_lat_lng(raw_lat, raw_lng)
+                if norm_lat is not None and norm_lng is not None:
+                    out[lk] = norm_lat
+                    out[gk] = norm_lng
+    return out
+
+
 def _safe_int(val: Any) -> int | None:
     if val is None or isinstance(val, bool) or val == "":
         return None
@@ -1946,8 +2025,13 @@ def parse_gric_vehicle_status(
     raw_sunroof = _first_present(climate, "sunroofOpenStatus")
 
     # ---- Position / GPS ----
-    lat = _safe_coord(_first_present(pos, "latitude", "lat"))
-    lng = _safe_coord(_first_present(pos, "longitude", "lng", "lon"))
+    raw_lat = _first_present(pos, "latitude", "lat")
+    raw_lng = _first_present(pos, "longitude", "lng", "lon")
+    if raw_lat is not None and raw_lng is not None:
+        lat, lng = _normalize_gric_lat_lng(raw_lat, raw_lng)
+    else:
+        lat = _safe_coord(raw_lat)
+        lng = _safe_coord(raw_lng)
     altitude = _safe_float(_first_present(pos, "altitude"))
     direction = _safe_float(_first_present(pos, "direction"))
     pos_updated = _format_ts(_first_present(pos, "timestamp", "updateTime", "gpsTime"))
@@ -3071,6 +3155,7 @@ def fetch_gric_driving_trips(
             }
         raw_data = resp.get("data")
         trips, total = _extract_paged_items(raw_data, "trips", "tripList")
+        norm_trips = [_normalize_trip_item(item) for item in trips]
         return {
             "ok": True,
             "message": "行程列表查询成功",
@@ -3078,7 +3163,7 @@ def fetch_gric_driving_trips(
             "page_num": pn,
             "page_size": ps,
             "total": total,
-            "trips": trips,
+            "trips": norm_trips,
             "raw_data": raw_data,
             "checked_at": checked_at,
             "gric_jwt_updated": jwt_updated,
@@ -3173,12 +3258,13 @@ def fetch_gric_trip_trackpoints(
             }
         raw_data = resp.get("data")
         points, _ = _extract_paged_items(raw_data, "trackpoints", "trackPoints", "points")
+        norm_points = _normalize_trackpoint_list(points)
         return {
             "ok": True,
             "message": "行程轨迹查询成功",
             "vin": car_vin,
             "trip_id": cleaned_trip_id,
-            "trackpoints": points,
+            "trackpoints": norm_points,
             "raw_data": raw_data,
             "checked_at": checked_at,
             "gric_jwt_updated": jwt_updated,
@@ -3442,7 +3528,7 @@ def _build_remote_control_candidates(
         endpoint: str,
         command: str,
         service_id: str,
-        service_params: list[dict[str, str]],
+        service_params: list[dict[str, Any]],
         setting_scheduling: dict[str, Any] | None = None,
     ) -> tuple[str, str, dict[str, Any]]:
         setting: dict[str, Any] = {}
@@ -3486,23 +3572,12 @@ def _build_remote_control_candidates(
         temp = float(normalized_params["temperature"])
         zaf_std = _pack(
             EP_GRIC_REMOTE_CONTROL,
-            "start",
+            "S0",
             "ZAF",
             [
-                {"key": "AC", "value": "true"},
+                {"key": "AC", "value": True},
                 {"key": "AC.temp", "value": f"{temp:.1f}"},
-                {"key": "AC.duration", "value": str(duration)},
-            ],
-        )
-        zaf_op4 = _pack(
-            EP_GRIC_REMOTE_CONTROL,
-            "start",
-            "ZAF",
-            [
-                {"key": "AC", "value": "true"},
-                {"key": "AC.temp", "value": f"{temp:.1f}"},
-                {"key": "AC.duration", "value": str(duration)},
-                {"key": "operation", "value": "4"},
+                {"key": "AC.duration", "value": duration},
             ],
         )
         rce_1 = _pack(
@@ -3536,14 +3611,14 @@ def _build_remote_control_candidates(
             {"duration": duration},
         )
         if is_v3:
-            return [zaf_std, zaf_op4, rce_1, rce_2, rcc]
+            return [zaf_std, rce_1, rce_2, rcc]
         return [rce_1, rce_2, rcc, zaf_std]
     if action == "climate_stop":
         zaf_stop = _pack(
             EP_GRIC_REMOTE_CONTROL,
-            "start",
+            "S0",
             "ZAF",
-            [{"key": "AC", "value": "false"}],
+            [{"key": "AC", "value": False}],
         )
         rce_1_stop = _pack(
             EP_GRIC_REMOTE_CONTROL,
@@ -3586,39 +3661,94 @@ def _build_remote_control_candidates(
         seat = str(normalized_params["seat"])
         seat_code = "11" if seat == "driver" else "19"
         seat_pos = "front-left" if seat == "driver" else "front-right"
-        seat_num_name = "seat1" if seat == "driver" else "seat2"
         level_word = {0: "off", 1: "low", 2: "middle", 3: "high"}.get(level, "middle")
         if level > 0:
-            zaf_sp = [
-                {"key": f"SH.{seat_code}", "value": "true"},
+            zaf_sp: list[dict[str, Any]] = [
+                {"key": f"SH.{seat_code}", "value": True},
                 {"key": f"SH.{seat_code}.level", "value": str(level)},
-                {"key": f"SH.{seat_code}.duration", "value": str(duration)},
+                {"key": f"SH.{seat_code}.duration", "value": duration},
             ]
         else:
-            zaf_sp = [{"key": f"SH.{seat_code}", "value": "false"}]
-        zaf_seat = _pack(EP_GRIC_REMOTE_CONTROL, "start", "ZAF", zaf_sp)
+            zaf_sp = [{"key": f"SH.{seat_code}", "value": False}]
+        zaf_seat = _pack(EP_GRIC_REMOTE_CONTROL, "S0", "ZAF", zaf_sp)
 
         cmd = "start" if level > 0 else "stop"
         sched = {"duration": duration} if level > 0 else None
+        # APK SeatReqParams (Mode 1): rce.conditioner="3" + rce.heat.<code>=<level>
+        rce_1_code = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_first,
+            [
+                {"key": "rce.conditioner", "value": "3"},
+                {"key": f"rce.heat.{seat_code}", "value": str(level)},
+            ],
+            sched,
+        )
+        rce_1_code_stop0 = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            "stop",
+            rce_first,
+            [
+                {"key": "rce.conditioner", "value": "3"},
+                {"key": f"rce.heat.{seat_code}", "value": "0"},
+            ],
+            {"duration": 0},
+        )
+        # APK EnvControlParamsManager.getSeatHeatParams (Mode 2): rce.conditioner="3" + rce.level + rce.heat
         rce_1_pos = _pack(
             EP_GRIC_REMOTE_CONTROL,
             cmd,
             rce_first,
-            [{"key": "rce.heat", "value": seat_pos}, {"key": "rce.level", "value": str(level)}],
+            [
+                {"key": "rce.conditioner", "value": "3"},
+                {"key": "rce.level", "value": str(level)},
+                {"key": "rce.heat", "value": seat_pos},
+            ],
             sched,
         )
         rce_1_pos_stop0 = _pack(
             EP_GRIC_REMOTE_CONTROL,
             "stop",
             rce_first,
-            [{"key": "rce.heat", "value": seat_pos}, {"key": "rce.level", "value": "0"}],
+            [
+                {"key": "rce.conditioner", "value": "3"},
+                {"key": "rce.level", "value": "0"},
+                {"key": "rce.heat", "value": seat_pos},
+            ],
             {"duration": 0},
         )
-        rce_1_code = _pack(
+        rce_2_code = _pack(
             EP_GRIC_REMOTE_CONTROL,
             cmd,
-            rce_first,
-            [{"key": f"rce.heat.{seat_code}", "value": str(level)}],
+            rce_second,
+            [
+                {"key": "rce.conditioner", "value": "3"},
+                {"key": f"rce.heat.{seat_code}", "value": str(level)},
+            ],
+            sched,
+        )
+        rce_2_pos = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_second,
+            [
+                {"key": "rce.conditioner", "value": "3"},
+                {"key": "rce.level", "value": str(level)},
+                {"key": "rce.heat", "value": seat_pos},
+            ],
+            sched,
+        )
+        # GEEA 1.0 getSeatHeatParams (RSH with rce.conditioner="3") & legacy RSH variants
+        rsh_geea10 = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            "RSH",
+            [
+                {"key": "rce.conditioner", "value": "3"},
+                {"key": "rce.level", "value": str(level)},
+                {"key": "rce.heat", "value": seat_pos},
+            ],
             sched,
         )
         rsh_pos = _pack(
@@ -3635,46 +3765,11 @@ def _build_remote_control_candidates(
             [{"key": "rsh.seat", "value": seat_pos}, {"key": "rsh.level", "value": level_word}],
             sched,
         )
-        rsh_seat1 = _pack(
-            EP_GRIC_REMOTE_CONTROL,
-            cmd,
-            "RSH",
-            [{"key": "rsh.seat", "value": seat_num_name}, {"key": "rsh.level", "value": str(level)}],
-            sched,
-        )
-        rce_2_pos = _pack(
-            EP_GRIC_REMOTE_CONTROL,
-            cmd,
-            rce_second,
-            [{"key": "rce.heat", "value": seat_pos}, {"key": "rce.level", "value": str(level)}],
-            sched,
-        )
-        rce_2_code = _pack(
-            EP_GRIC_REMOTE_CONTROL,
-            cmd,
-            rce_second,
-            [{"key": f"rce.heat.{seat_code}", "value": str(level)}],
-            sched,
-        )
-        rcc_target_lvl = _pack(
-            EP_GRIC_REMOTE_CONTROL,
-            cmd,
-            "RCC",
-            [{"key": "rcc.target", "value": seat_pos}, {"key": "rcc.level", "value": str(level)}],
-            sched,
-        )
-        rcc_seat1_lvl = _pack(
-            EP_GRIC_REMOTE_CONTROL,
-            cmd,
-            "RCC",
-            [{"key": "rcc.target", "value": seat_num_name}, {"key": "rcc.level", "value": str(level)}],
-            sched,
-        )
         rcc_pos = _pack(
             EP_GRIC_REMOTE_CONTROL,
             cmd,
             "RCC",
-            [{"key": "rcc.heat", "value": seat_pos}, {"key": "rcc.level", "value": str(level)}],
+            [{"key": "rcc.target", "value": seat_pos}, {"key": "rcc.level", "value": str(level)}],
             sched,
         )
         rsh_legacy = _pack(
@@ -3685,17 +3780,16 @@ def _build_remote_control_candidates(
             sched,
         )
         rce_fallbacks = (
-            [rce_1_pos]
+            [rce_1_code]
+            + ([rce_1_code_stop0] if level == 0 else [])
+            + [rce_1_pos]
             + ([rce_1_pos_stop0] if level == 0 else [])
             + [
-                rce_1_code,
+                rce_2_code,
+                rce_2_pos,
+                rsh_geea10,
                 rsh_pos,
                 rsh_pos_word,
-                rsh_seat1,
-                rce_2_pos,
-                rce_2_code,
-                rcc_target_lvl,
-                rcc_seat1_lvl,
                 rcc_pos,
             ]
         )
@@ -3706,66 +3800,70 @@ def _build_remote_control_candidates(
         enable = bool(normalized_params["enable"])
         duration = int(normalized_params["duration_min"])
         if enable:
-            zaf_sw_sp = [
-                {"key": "SW", "value": "true"},
-                {"key": "SW.duration", "value": str(duration)},
-                {"key": "SW.level", "value": "3"},
-            ]
+            # 07 EM-P C_ZAF_6="Y" (no level list) -> plain SW=True + SW.duration first
+            zaf_sw_plain = _pack(
+                EP_GRIC_REMOTE_CONTROL,
+                "S0",
+                "ZAF",
+                [
+                    {"key": "SW", "value": True},
+                    {"key": "SW.duration", "value": duration},
+                ],
+            )
+            zaf_sw_lvl = _pack(
+                EP_GRIC_REMOTE_CONTROL,
+                "S0",
+                "ZAF",
+                [
+                    {"key": "SW", "value": True},
+                    {"key": "SW.level", "value": "3"},
+                    {"key": "SW.duration", "value": duration},
+                ],
+            )
+            zaf_sw_list = [zaf_sw_plain, zaf_sw_lvl]
         else:
-            zaf_sw_sp = [{"key": "SW", "value": "false"}]
-        zaf_sw = _pack(EP_GRIC_REMOTE_CONTROL, "start", "ZAF", zaf_sw_sp)
+            zaf_sw_list = [
+                _pack(
+                    EP_GRIC_REMOTE_CONTROL,
+                    "S0",
+                    "ZAF",
+                    [{"key": "SW", "value": False}],
+                )
+            ]
 
         cmd = "start" if enable else "stop"
         sched = {"duration": duration} if enable else None
         level_val = "3" if enable else "0"
         heat_flag = "1" if enable else "0"
-        rce_1_lvl = _pack(
+        # APK EnvControlParamsManager.getStreelWheelParams: rce.conditioner="5" + rce.heat="steering_wheel"
+        rce_1_official = _pack(
             EP_GRIC_REMOTE_CONTROL,
             cmd,
             rce_first,
-            [{"key": "rce.heat", "value": "steering_wheel"}, {"key": "rce.level", "value": level_val}],
+            [
+                {"key": "rce.conditioner", "value": "5"},
+                {"key": "rce.heat", "value": "steering_wheel"},
+            ],
             sched,
         )
-        rce_1_simple = _pack(
-            EP_GRIC_REMOTE_CONTROL,
-            cmd,
-            rce_first,
-            [{"key": "rce.heat", "value": "steering_wheel"}],
-            sched,
-        )
-        rce_1_sw_alias = _pack(
-            EP_GRIC_REMOTE_CONTROL,
-            cmd,
-            rce_first,
-            [{"key": "rce.heat", "value": "steer_wheel"}, {"key": "rce.level", "value": level_val}],
-            sched,
-        )
-        rce_1_sw_flag = _pack(
-            EP_GRIC_REMOTE_CONTROL,
-            cmd,
-            rce_first,
-            [{"key": "rce.heat", "value": "1"}],
-            sched,
-        )
-        rce_1_stop0 = _pack(
+        rce_1_official_stop0 = _pack(
             EP_GRIC_REMOTE_CONTROL,
             "stop",
             rce_first,
-            [{"key": "rce.heat", "value": "steering_wheel"}, {"key": "rce.level", "value": "0"}],
+            [
+                {"key": "rce.conditioner", "value": "5"},
+                {"key": "rce.heat", "value": "steering_wheel"},
+            ],
             {"duration": 0},
         )
-        rce_2_lvl = _pack(
+        rce_2_official = _pack(
             EP_GRIC_REMOTE_CONTROL,
             cmd,
             rce_second,
-            [{"key": "rce.heat", "value": "steering_wheel"}, {"key": "rce.level", "value": level_val}],
-            sched,
-        )
-        rce_2_simple = _pack(
-            EP_GRIC_REMOTE_CONTROL,
-            cmd,
-            rce_second,
-            [{"key": "rce.heat", "value": "steering_wheel"}],
+            [
+                {"key": "rce.conditioner", "value": "5"},
+                {"key": "rce.heat", "value": "steering_wheel"},
+            ],
             sched,
         )
         rcc_target_lvl = _pack(
@@ -3812,11 +3910,10 @@ def _build_remote_control_candidates(
             sched,
         )
         sw_fallbacks = (
-            [rce_1_lvl, rce_1_simple, rce_1_sw_alias, rce_1_sw_flag]
-            + ([rce_1_stop0] if not enable else [])
+            [rce_1_official]
+            + ([rce_1_official_stop0] if not enable else [])
             + [
-                rce_2_lvl,
-                rce_2_simple,
+                rce_2_official,
                 rcc_target_lvl,
                 rcc_alias_lvl,
                 rcc_sw_target,
@@ -3826,8 +3923,8 @@ def _build_remote_control_candidates(
             ]
         )
         if is_v3:
-            return [zaf_sw, *sw_fallbacks]
-        return [rcc_legacy, *sw_fallbacks, zaf_sw]
+            return [*zaf_sw_list, *sw_fallbacks]
+        return [rcc_legacy, *sw_fallbacks, *zaf_sw_list]
     if action == "charge_start":
         return [_pack(EP_GRIC_CHARGE_CONTROL, "start", "RCS", [{"key": "rcs.restart", "value": "1"}])]
     if action == "charge_stop":

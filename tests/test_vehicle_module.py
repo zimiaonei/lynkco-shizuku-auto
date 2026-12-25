@@ -844,10 +844,10 @@ class TestVehicleModule(unittest.TestCase):
             "vent_windows": (("RWS", "start"), ("RWS", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
             "unlock_trunk": (("RTU", "start"), ("RDU", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
             "lock_trunk": (("RTL", "start"), ("RDL", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
-            "climate_start": (("RCE", "start"), ("ZAF", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
-            "climate_stop": (("RCE", "stop"), ("ZAF", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
-            "seat_heat": (("RSH", "start"), ("ZAF", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
-            "steering_heat": (("RCC", "start"), ("ZAF", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "climate_start": (("RCE", "start"), ("ZAF", "S0"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "climate_stop": (("RCE", "stop"), ("ZAF", "S0"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "seat_heat": (("RSH", "start"), ("ZAF", "S0"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "steering_heat": (("RCC", "start"), ("ZAF", "S0"), vehicle.EP_GRIC_REMOTE_CONTROL),
             "charge_start": (("RCS", "start"), ("RCS", "start"), vehicle.EP_GRIC_CHARGE_CONTROL),
             "charge_stop": (("RCS", "stop"), ("RCS", "stop"), vehicle.EP_GRIC_CHARGE_CONTROL),
         }
@@ -920,22 +920,32 @@ class TestVehicleModule(unittest.TestCase):
                     self.assertEqual(param_map, {"door": "all"} if tsp_platform == "3" else {"target": "trunk"})
                 elif action_name == "climate_start":
                     if tsp_platform == "3":
-                        self.assertEqual(param_map, {"AC": "true", "AC.temp": "22.0", "AC.duration": "15"})
+                        self.assertEqual(param_map, {"AC": True, "AC.temp": "22.0", "AC.duration": 15})
+                        self.assertIs(param_map["AC"], True)
+                        self.assertIs(type(param_map["AC.duration"]), int)
                         self.assertNotIn("operationScheduling", req_body["setting"])
                     else:
                         self.assertEqual(param_map, {"rce.conditioner": "1", "rce.temp": "22.0"})
                         self.assertEqual(req_body["setting"]["operationScheduling"]["duration"], 15)
                 elif action_name == "climate_stop":
-                    self.assertEqual(param_map, {"AC": "false"} if tsp_platform == "3" else {"rce.conditioner": "1"})
+                    if tsp_platform == "3":
+                        self.assertEqual(param_map, {"AC": False})
+                        self.assertIs(param_map["AC"], False)
+                    else:
+                        self.assertEqual(param_map, {"rce.conditioner": "1"})
                 elif action_name == "seat_heat":
                     if tsp_platform == "3":
-                        self.assertEqual(param_map, {"SH.11": "true", "SH.11.level": "2", "SH.11.duration": "15"})
+                        self.assertEqual(param_map, {"SH.11": True, "SH.11.level": "2", "SH.11.duration": 15})
+                        self.assertIs(param_map["SH.11"], True)
+                        self.assertIs(type(param_map["SH.11.duration"]), int)
                     else:
                         self.assertEqual(param_map, {"rsh.seat": "driver", "rsh.level": "2"})
                         self.assertEqual(req_body["setting"]["operationScheduling"]["duration"], 15)
                 elif action_name == "steering_heat":
                     if tsp_platform == "3":
-                        self.assertEqual(param_map, {"SW": "true", "SW.duration": "15", "SW.level": "3"})
+                        self.assertEqual(param_map, {"SW": True, "SW.duration": 15})
+                        self.assertIs(param_map["SW"], True)
+                        self.assertIs(type(param_map["SW.duration"]), int)
                     else:
                         self.assertEqual(param_map, {"rcc.target": "steering", "rcc.heat": "1"})
                         self.assertEqual(req_body["setting"]["operationScheduling"]["duration"], 15)
@@ -944,26 +954,38 @@ class TestVehicleModule(unittest.TestCase):
                 elif action_name == "charge_stop":
                     self.assertEqual(param_map, {"rcs.terminate": "1"})
 
-        # 额外校验 v3 副驾座椅加热、座椅加热关闭（level=0）与方向盘加热关闭
+        # 额外校验 v3 副驾座椅加热、座椅加热关闭（level=0）、方向盘加热带档位候选与方向盘加热关闭
         _, sid_p, body_p = vehicle._build_remote_control_request(
             "seat_heat", {"seat": "passenger", "level": 3, "duration_min": 20}, tsp_platform="3"
         )
         self.assertEqual(sid_p, "ZAF")
+        self.assertEqual(body_p["command"], "S0")
         self.assertNotIn("operationScheduling", body_p)
-        self.assertEqual(
-            {p["key"]: p["value"] for p in body_p["setting"]["serviceParameters"]},
-            {"SH.19": "true", "SH.19.level": "3", "SH.19.duration": "20"},
-        )
+        pm_p = {p["key"]: p["value"] for p in body_p["setting"]["serviceParameters"]}
+        self.assertEqual(pm_p, {"SH.19": True, "SH.19.level": "3", "SH.19.duration": 20})
+        self.assertIs(pm_p["SH.19"], True)
+        self.assertIs(type(pm_p["SH.19.duration"]), int)
         _, sid_off, body_off = vehicle._build_remote_control_request(
             "seat_heat", {"seat": "driver", "level": 0, "duration_min": 15}, tsp_platform="3"
         )
         self.assertEqual(sid_off, "ZAF")
-        self.assertEqual(body_off["setting"]["serviceParameters"], [{"key": "SH.11", "value": "false"}])
+        self.assertEqual(body_off["command"], "S0")
+        self.assertEqual(body_off["setting"]["serviceParameters"], [{"key": "SH.11", "value": False}])
+        sw_cands = vehicle._build_remote_control_candidates(
+            "steering_heat", {"enable": True, "duration_min": 15}, tsp_platform="3"
+        )
+        self.assertEqual(sw_cands[1][1], "ZAF")
+        self.assertEqual(sw_cands[1][2]["command"], "S0")
+        self.assertEqual(
+            sw_cands[1][2]["setting"]["serviceParameters"],
+            [{"key": "SW", "value": True}, {"key": "SW.level", "value": "3"}, {"key": "SW.duration", "value": 15}],
+        )
         _, sid_sw, body_sw = vehicle._build_remote_control_request(
             "steering_heat", {"enable": False, "duration_min": 15}, tsp_platform="3"
         )
         self.assertEqual(sid_sw, "ZAF")
-        self.assertEqual(body_sw["setting"]["serviceParameters"], [{"key": "SW", "value": "false"}])
+        self.assertEqual(body_sw["command"], "S0")
+        self.assertEqual(body_sw["setting"]["serviceParameters"], [{"key": "SW", "value": False}])
 
     def test_remote_control_param_validation_and_pin_code_redaction(self) -> None:
         session = MagicMock()
@@ -1780,7 +1802,7 @@ class TestVehicleModule(unittest.TestCase):
         future_exp = int(time.time()) + 86400
         cached_jwt = _make_fake_jwt(future_exp)
 
-        # Case 1: tspPlatform=3, tboxPlatform=0 -> ZAF fails (1000N001) -> ZAF op=4 fails -> RCE_2 succeeds
+        # Case 1: tspPlatform=3, tboxPlatform=0 -> ZAF(S0) fails (1000N001) -> RCE_2 succeeds
         sent_1: list[dict] = []
         sess_1 = MagicMock()
 
@@ -1819,11 +1841,10 @@ class TestVehicleModule(unittest.TestCase):
         )
         self.assertTrue(res_1["ok"])
         self.assertEqual(res_1["service_id"], "RCE_2")
-        self.assertEqual(len(sent_1), 3)
+        self.assertEqual(len(sent_1), 2)
         self.assertEqual(sent_1[0]["serviceId"], "ZAF")
-        self.assertEqual(sent_1[1]["serviceId"], "ZAF")
-        self.assertIn({"key": "operation", "value": "4"}, sent_1[1]["setting"]["serviceParameters"])
-        win = sent_1[2]
+        self.assertEqual(sent_1[0]["command"], "S0")
+        win = sent_1[1]
         self.assertEqual(win["serviceId"], "RCE_2")
         self.assertNotIn("operationScheduling", win)
         self.assertEqual(win["setting"]["operationScheduling"], {"duration": 15})
@@ -1869,6 +1890,7 @@ class TestVehicleModule(unittest.TestCase):
         self.assertTrue(res_2["ok"])
         self.assertEqual(res_2["service_id"], "RCE")
         self.assertEqual([b["serviceId"] for b in sent_2], ["ZAF", "RCE"])
+        self.assertEqual(sent_2[0]["command"], "S0")
         self.assertEqual(sent_2[1]["command"], "stop")
         self.assertEqual(sent_2[1]["setting"]["serviceParameters"], [{"key": "rce.conditioner", "value": "1"}])
 
@@ -2081,14 +2103,14 @@ class TestVehicleModule(unittest.TestCase):
             {"rce.conditioner": "1", "rce.temp": "22.0"},
         )
 
-        # Case B1: seat_heat ZAF(1000N001) -> RCE rce.heat=front-left OK
+        # Case B1: seat_heat ZAF(S0, 1000N001) -> RCE official SeatReqParams (rce.conditioner=3, rce.heat.11=2) OK
         seen_b1: list[dict] = []
 
         def _handler_b1(body: dict):
             seen_b1.append(body)
             if body["serviceId"] == "ZAF":
                 return _mock_resp({"code": "1000N001", "message": "内部错误"})
-            return _mock_resp({"code": "0", "data": {"sessionId": "SID_SEAT_POS"}})
+            return _mock_resp({"code": "0", "data": {"sessionId": "SID_SEAT_CODE"}})
 
         res_b1 = vehicle.execute_gric_remote_control(
             token=self.token,
@@ -2105,14 +2127,15 @@ class TestVehicleModule(unittest.TestCase):
         self.assertTrue(res_b1["ok"])
         self.assertEqual(res_b1["service_id"], "RCE")
         self.assertEqual(len(seen_b1), 2)
+        self.assertEqual(seen_b1[0]["command"], "S0")
         self.assertNotIn("operationScheduling", seen_b1[1])
         self.assertEqual(seen_b1[1]["setting"]["operationScheduling"], {"duration": 15})
         self.assertEqual(
             {p["key"]: p["value"] for p in seen_b1[1]["setting"]["serviceParameters"]},
-            {"rce.heat": "front-left", "rce.level": "2"},
+            {"rce.conditioner": "3", "rce.heat.11": "2"},
         )
 
-        # Case B2: seat_heat rce.heat=front-left(1000P004) -> rce.heat.11=2 OK
+        # Case B2: seat_heat rce.heat.11(1000P004) -> RCE official getSeatHeatParams (rce.conditioner=3, rce.level=2, rce.heat=front-left) OK
         seen_b2: list[dict] = []
 
         def _handler_b2(body: dict):
@@ -2120,9 +2143,9 @@ class TestVehicleModule(unittest.TestCase):
             if body["serviceId"] == "ZAF":
                 return _mock_resp({"code": "1000N001", "message": "内部错误"})
             pm = {p["key"]: p["value"] for p in body["setting"]["serviceParameters"]}
-            if "rce.heat" in pm:
+            if "rce.heat.11" in pm:
                 return _mock_resp({"code": "1000P004", "message": "参数不正确"})
-            return _mock_resp({"code": "0", "data": {"sessionId": "SID_SEAT_CODE"}})
+            return _mock_resp({"code": "0", "data": {"sessionId": "SID_SEAT_POS"}})
 
         res_b2 = vehicle.execute_gric_remote_control(
             token=self.token,
@@ -2140,18 +2163,18 @@ class TestVehicleModule(unittest.TestCase):
         self.assertEqual(res_b2["service_id"], "RCE")
         self.assertEqual(len(seen_b2), 3)
         self.assertEqual(
-            seen_b2[2]["setting"]["serviceParameters"],
-            [{"key": "rce.heat.11", "value": "2"}],
+            {p["key"]: p["value"] for p in seen_b2[2]["setting"]["serviceParameters"]},
+            {"rce.conditioner": "3", "rce.level": "2", "rce.heat": "front-left"},
         )
 
-        # Case C1: steering_heat ZAF(1000N001) -> RCE steering_wheel+level OK
+        # Case C1: steering_heat both ZAF(S0) fail -> RCE official getStreelWheelParams (rce.conditioner=5, rce.heat=steering_wheel) OK
         seen_c1: list[dict] = []
 
         def _handler_c1(body: dict):
             seen_c1.append(body)
             if body["serviceId"] == "ZAF":
                 return _mock_resp({"code": "1000N001", "message": "内部错误"})
-            return _mock_resp({"code": "0", "data": {"sessionId": "SID_SW_LVL"}})
+            return _mock_resp({"code": "0", "data": {"sessionId": "SID_SW_OFFICIAL"}})
 
         res_c1 = vehicle.execute_gric_remote_control(
             token=self.token,
@@ -2167,24 +2190,23 @@ class TestVehicleModule(unittest.TestCase):
         )
         self.assertTrue(res_c1["ok"])
         self.assertEqual(res_c1["service_id"], "RCE")
-        self.assertEqual(len(seen_c1), 2)
-        self.assertEqual(seen_c1[1]["setting"]["operationScheduling"], {"duration": 15})
+        self.assertEqual(len(seen_c1), 3)
+        self.assertEqual([b["serviceId"] for b in seen_c1], ["ZAF", "ZAF", "RCE"])
+        self.assertEqual([b["command"] for b in seen_c1], ["S0", "S0", "start"])
+        self.assertEqual(seen_c1[2]["setting"]["operationScheduling"], {"duration": 15})
         self.assertEqual(
-            {p["key"]: p["value"] for p in seen_c1[1]["setting"]["serviceParameters"]},
-            {"rce.heat": "steering_wheel", "rce.level": "3"},
+            {p["key"]: p["value"] for p in seen_c1[2]["setting"]["serviceParameters"]},
+            {"rce.conditioner": "5", "rce.heat": "steering_wheel"},
         )
 
-        # Case C2: steering_heat rce.level triggers 1000P004 -> falls back to rce.heat=steering_wheel only
+        # Case C2: steering_heat stop (enable=False) ZAF(S0) fails -> RCE stop (rce.conditioner=5, rce.heat=steering_wheel) OK
         seen_c2: list[dict] = []
 
         def _handler_c2(body: dict):
             seen_c2.append(body)
             if body["serviceId"] == "ZAF":
                 return _mock_resp({"code": "1000N001", "message": "内部错误"})
-            pm = {p["key"]: p["value"] for p in body["setting"]["serviceParameters"]}
-            if "rce.level" in pm:
-                return _mock_resp({"code": "1000P004", "message": "参数不正确"})
-            return _mock_resp({"code": "0", "data": {"sessionId": "SID_SW_SIMPLE"}})
+            return _mock_resp({"code": "0", "data": {"sessionId": "SID_SW_STOP"}})
 
         res_c2 = vehicle.execute_gric_remote_control(
             token=self.token,
@@ -2192,7 +2214,7 @@ class TestVehicleModule(unittest.TestCase):
             secrets=self.secrets,
             gric_secret=self.gric_secret,
             action="steering_heat",
-            params={"enable": True, "duration_min": 15},
+            params={"enable": False, "duration_min": 15},
             cached_gric_jwt=cached_jwt,
             cached_gric_jwt_exp=future_exp,
             poll_result=False,
@@ -2200,10 +2222,12 @@ class TestVehicleModule(unittest.TestCase):
         )
         self.assertTrue(res_c2["ok"])
         self.assertEqual(res_c2["service_id"], "RCE")
-        self.assertEqual(len(seen_c2), 3)
+        self.assertEqual(len(seen_c2), 2)
+        self.assertEqual(seen_c2[0]["command"], "S0")
+        self.assertEqual(seen_c2[1]["command"], "stop")
         self.assertEqual(
-            seen_c2[2]["setting"]["serviceParameters"],
-            [{"key": "rce.heat", "value": "steering_wheel"}],
+            {p["key"]: p["value"] for p in seen_c2[1]["setting"]["serviceParameters"]},
+            {"rce.conditioner": "5", "rce.heat": "steering_wheel"},
         )
 
         # Case D: real business rejection stops after 1 call for both seat_heat and steering_heat
@@ -2233,14 +2257,14 @@ class TestVehicleModule(unittest.TestCase):
             self.assertEqual(len(seen_d), 1)
             self.assertIn("车门未关", res_d["message"])
 
-        # Case B3: seat_heat falls through ZAF(1000N001) & RCE(1000P004) to RSH(front-left, 2)
+        # Case B3: seat_heat falls through ZAF(S0, 1000N001) & RCE(1000P004) to RSH(GEEA10 rce.conditioner=3, rce.level=2, rce.heat=front-left)
         seen_b3: list[dict] = []
 
         def _handler_b3(body: dict):
             seen_b3.append(body)
             if body["serviceId"] == "ZAF":
                 return _mock_resp({"code": "1000N001", "message": "内部错误"})
-            if body["serviceId"] == "RCE":
+            if body["serviceId"] in ("RCE", "RCE_2"):
                 return _mock_resp({"code": "1000P004", "message": "参数不正确"})
             if body["serviceId"] == "RSH":
                 return _mock_resp({"code": "0", "data": {"sessionId": "SID_RSH_OK"}})
@@ -2262,7 +2286,7 @@ class TestVehicleModule(unittest.TestCase):
         self.assertEqual(res_b3["service_id"], "RSH")
         self.assertEqual(
             {p["key"]: p["value"] for p in seen_b3[-1]["setting"]["serviceParameters"]},
-            {"rsh.seat": "front-left", "rsh.level": "2"},
+            {"rce.conditioner": "3", "rce.level": "2", "rce.heat": "front-left"},
         )
 
         # Case C3: steering_heat falls through ZAF/RCE/RCE_2 to RCC(rcc.target=steering_wheel, rcc.level=3)
@@ -2360,6 +2384,107 @@ class TestVehicleModule(unittest.TestCase):
         )
         client.get_trip_trackpoints("42", trip_report_time="1798200000000")
         self.assertTrue(seen_urls and seen_urls[0].endswith("?tripId=42&tripReportTime=1798200000000"))
+
+    def test_trackpoints_and_trips_milliarcsecond_normalization(self) -> None:
+        # 直接校验 _normalize_gric_lat_lng 边界：毫角秒 / 十进制度 / 零点 / 非法大度数
+        self.assertEqual(
+            vehicle._normalize_gric_lat_lng(115345664.0, 435060626.0),
+            (32.040462, 120.850174),
+        )
+        self.assertEqual(vehicle._normalize_gric_lat_lng(31.2304, 121.4737), (31.2304, 121.4737))
+        self.assertEqual(vehicle._normalize_gric_lat_lng(0, 0), (None, None))
+        self.assertEqual(vehicle._normalize_gric_lat_lng(95.0, 120.0), (None, None))
+
+        # parse_gric_vehicle_status 转换毫角秒定位
+        status = vehicle.parse_gric_vehicle_status({
+            "vehicleStatus": {
+                "position": {"latitude": 115345664.0, "longitude": 435060626.0}
+            }
+        })
+        self.assertTrue(status["position"]["located"])
+        self.assertEqual(status["position"]["latitude"], 32.040462)
+        self.assertEqual(status["position"]["longitude"], 120.850174)
+
+        raw_vin = "L6T79999X9P123456"
+        future_exp = int(time.time()) + 86400
+        cached_jwt = _make_fake_jwt(future_exp)
+        raw_tp = [
+            {
+                "altitude": 13.0,
+                "direction": 346,
+                "latitude": 115345664.0,
+                "longitude": 435060626.0,
+                "marsCoordinates": False,
+                "odometer": 32,
+                "speed": 9,
+                "systemTime": 1798191697306,
+            },
+            {
+                "altitude": 17.0,
+                "direction": 352,
+                "latitude": 115347106.0,
+                "longitude": 435060324.0,
+                "marsCoordinates": False,
+                "odometer": 32,
+                "speed": 39,
+                "systemTime": 1798191712308,
+            },
+        ]
+        raw_trip = {
+            "tripId": "t-mas-1",
+            "traveledDistance": 32,
+            "trackPoints": [dict(raw_tp[0]), dict(raw_tp[1])],
+        }
+
+        sess = MagicMock()
+
+        def _req(method, url, **kwargs):
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({
+                    "code": "0",
+                    "data": [{"vin": raw_vin, "seriesCode": "L743", "tspPlatform": 3, "defaultCarFlag": True}],
+                })
+            if vehicle.EP_GRIC_TRACKPOINT_LIST in url:
+                return _mock_resp({"code": "0", "data": [dict(raw_tp[0]), dict(raw_tp[1])]})
+            if vehicle.EP_GRIC_TRIP_LIST in url:
+                return _mock_resp({"code": "0", "data": {"list": [raw_trip], "total": 1}})
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        sess.request.side_effect = _req
+        tp_res = vehicle.fetch_gric_trip_trackpoints(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            trip_id="t-mas-1",
+            trip_report_time="1798191697306",
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            session=sess,
+        )
+        self.assertTrue(tp_res["ok"])
+        self.assertEqual(tp_res["trackpoints"][0]["latitude"], 32.040462)
+        self.assertEqual(tp_res["trackpoints"][0]["longitude"], 120.850174)
+        self.assertEqual(tp_res["trackpoints"][1]["latitude"], 32.040863)
+        self.assertEqual(tp_res["trackpoints"][1]["longitude"], 120.85009)
+        self.assertIs(tp_res["trackpoints"][0]["marsCoordinates"], False)
+        # raw_data 不得被原地修改
+        self.assertEqual(tp_res["raw_data"][0]["latitude"], 115345664.0)
+        self.assertEqual(tp_res["raw_data"][0]["longitude"], 435060626.0)
+
+        trips_res = vehicle.fetch_gric_driving_trips(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            session=sess,
+        )
+        self.assertTrue(trips_res["ok"])
+        self.assertEqual(trips_res["trips"][0]["trackPoints"][0]["latitude"], 32.040462)
+        self.assertEqual(trips_res["trips"][0]["trackPoints"][0]["longitude"], 120.850174)
+        self.assertEqual(trips_res["raw_data"]["list"][0]["trackPoints"][0]["latitude"], 115345664.0)
 
 
 if __name__ == "__main__":

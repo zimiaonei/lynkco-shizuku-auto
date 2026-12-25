@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
   "target": "server",
-  "version": "1.1.11",
-  "tag": "server-v1.1.11",
-  "publishedAtIso": "2026-12-25T13:56:30Z",
-  "releaseNotes": "fix(v1.1.11): fix RCE climate stop/seat/steering fallbacks, trip time window, and sentinel video rendering",
-  "artifactFile": "cloudcheck-server-server-v1.1.11.tar.gz",
-  "sha256": "d00ba61be415e0f31e7b1a46fd253732bbd9c2a73c5cfea5b8a56dcf7cdb9c6d",
-  "bytes": 359495,
+  "version": "1.1.12",
+  "tag": "server-v1.1.12",
+  "publishedAtIso": "2026-12-25T14:14:05Z",
+  "releaseNotes": "fix(v1.1.12): fix GRIC query signature sorting, avgSpeed rounding, and seat/steering heat fallbacks",
+  "artifactFile": "cloudcheck-server-server-v1.1.12.tar.gz",
+  "sha256": "e40edf177cd691de08f4df462fa4750d4a1c1e5783914ee7458711a110cb15dc",
+  "bytes": 359912,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.11/cloudcheck-server-server-v1.1.11.tar.gz"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.12/cloudcheck-server-server-v1.1.12.tar.gz"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.11/cloudcheck-server-server-v1.1.11.tar.gz"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.12/cloudcheck-server-server-v1.1.12.tar.gz"
     }
   ],
   "minPython": "3.12",
-  "packageFile": "cloudcheck-server-server-v1.1.11.tar.gz",
+  "packageFile": "cloudcheck-server-server-v1.1.12.tar.gz",
   "requirementsSha256": "89ef41593087776d7994548dc6f8bba8f275b9f1b2abe813a5dc82b42b2d1f52"
 }

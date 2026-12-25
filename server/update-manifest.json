@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
   "target": "server",
-  "version": "1.1.6",
-  "tag": "server-v1.1.6",
-  "publishedAtIso": "2026-12-25T12:10:02Z",
-  "releaseNotes": "feat(v1.1.6): add full unmasked GRIC telemetry, per-user X25519 vault, and admin-gated remote control",
-  "artifactFile": "cloudcheck-server-server-v1.1.6.tar.gz",
-  "sha256": "a7ac826f732077db84a9c69ac84d3b38f764e3196a2dd64bb8942ead8f51305f",
-  "bytes": 342274,
+  "version": "1.1.7",
+  "tag": "server-v1.1.7",
+  "publishedAtIso": "2026-12-25T12:21:02Z",
+  "releaseNotes": "feat(v1.1.7): enable safe read-only Docker one-click OTA hot-update with auto-rollback",
+  "artifactFile": "cloudcheck-server-server-v1.1.7.tar.gz",
+  "sha256": "f00544e2ffbc2622d4c7cea6095f24b3915003e959814a61680a031cef055e02",
+  "bytes": 346018,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.6/cloudcheck-server-server-v1.1.6.tar.gz"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.7/cloudcheck-server-server-v1.1.7.tar.gz"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.6/cloudcheck-server-server-v1.1.6.tar.gz"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.7/cloudcheck-server-server-v1.1.7.tar.gz"
     }
   ],
   "minPython": "3.12",
-  "packageFile": "cloudcheck-server-server-v1.1.6.tar.gz",
+  "packageFile": "cloudcheck-server-server-v1.1.7.tar.gz",
   "requirementsSha256": "89ef41593087776d7994548dc6f8bba8f275b9f1b2abe813a5dc82b42b2d1f52"
 }

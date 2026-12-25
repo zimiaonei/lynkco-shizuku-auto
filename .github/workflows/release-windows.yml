@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag name (e.g. win-v1.1.11)"
+        description: "Release tag name (e.g. win-v1.1.12)"
         required: true
         type: string
       release_notes:

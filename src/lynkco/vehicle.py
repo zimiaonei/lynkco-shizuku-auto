@@ -747,7 +747,12 @@ def build_gric_signature(
     if body:
         lines.append(base64.b64encode(hashlib.md5(body.encode("utf-8")).digest()).decode("ascii"))
     if query:
-        lines.append(query)
+        canonical_query = (
+            "&".join(sorted(part for part in query.split("&") if part))
+            if "&" in query
+            else query
+        )
+        lines.append(canonical_query)
     lines.append(method.upper())
     lines.append(path)
     sts = "\n".join(lines)
@@ -1352,7 +1357,7 @@ class GricTelematicsClient:
             raise ValueError("trip_id 不能为空")
         rt = str(trip_report_time or "").strip()
         if rt:
-            query = f"tripReportTime={quote(rt, safe='')}&tripId={quote(cleaned, safe='')}"
+            query = f"tripId={quote(cleaned, safe='')}&tripReportTime={quote(rt, safe='')}"
             fb_body = json.dumps({"tripId": cleaned, "tripReportTime": rt}, separators=(",", ":"))
         else:
             query = f"tripId={quote(cleaned, safe='')}"
@@ -3581,6 +3586,8 @@ def _build_remote_control_candidates(
         seat = str(normalized_params["seat"])
         seat_code = "11" if seat == "driver" else "19"
         seat_pos = "front-left" if seat == "driver" else "front-right"
+        seat_num_name = "seat1" if seat == "driver" else "seat2"
+        level_word = {0: "off", 1: "low", 2: "middle", 3: "high"}.get(level, "middle")
         if level > 0:
             zaf_sp = [
                 {"key": f"SH.{seat_code}", "value": "true"},
@@ -3614,6 +3621,27 @@ def _build_remote_control_candidates(
             [{"key": f"rce.heat.{seat_code}", "value": str(level)}],
             sched,
         )
+        rsh_pos = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            "RSH",
+            [{"key": "rsh.seat", "value": seat_pos}, {"key": "rsh.level", "value": str(level)}],
+            sched,
+        )
+        rsh_pos_word = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            "RSH",
+            [{"key": "rsh.seat", "value": seat_pos}, {"key": "rsh.level", "value": level_word}],
+            sched,
+        )
+        rsh_seat1 = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            "RSH",
+            [{"key": "rsh.seat", "value": seat_num_name}, {"key": "rsh.level", "value": str(level)}],
+            sched,
+        )
         rce_2_pos = _pack(
             EP_GRIC_REMOTE_CONTROL,
             cmd,
@@ -3626,6 +3654,20 @@ def _build_remote_control_candidates(
             cmd,
             rce_second,
             [{"key": f"rce.heat.{seat_code}", "value": str(level)}],
+            sched,
+        )
+        rcc_target_lvl = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            "RCC",
+            [{"key": "rcc.target", "value": seat_pos}, {"key": "rcc.level", "value": str(level)}],
+            sched,
+        )
+        rcc_seat1_lvl = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            "RCC",
+            [{"key": "rcc.target", "value": seat_num_name}, {"key": "rcc.level", "value": str(level)}],
             sched,
         )
         rcc_pos = _pack(
@@ -3645,7 +3687,17 @@ def _build_remote_control_candidates(
         rce_fallbacks = (
             [rce_1_pos]
             + ([rce_1_pos_stop0] if level == 0 else [])
-            + [rce_1_code, rce_2_pos, rce_2_code, rcc_pos]
+            + [
+                rce_1_code,
+                rsh_pos,
+                rsh_pos_word,
+                rsh_seat1,
+                rce_2_pos,
+                rce_2_code,
+                rcc_target_lvl,
+                rcc_seat1_lvl,
+                rcc_pos,
+            ]
         )
         if is_v3:
             return [zaf_seat, *rce_fallbacks, rsh_legacy]
@@ -3681,6 +3733,20 @@ def _build_remote_control_candidates(
             [{"key": "rce.heat", "value": "steering_wheel"}],
             sched,
         )
+        rce_1_sw_alias = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_first,
+            [{"key": "rce.heat", "value": "steer_wheel"}, {"key": "rce.level", "value": level_val}],
+            sched,
+        )
+        rce_1_sw_flag = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_first,
+            [{"key": "rce.heat", "value": "1"}],
+            sched,
+        )
         rce_1_stop0 = _pack(
             EP_GRIC_REMOTE_CONTROL,
             "stop",
@@ -3702,6 +3768,20 @@ def _build_remote_control_candidates(
             [{"key": "rce.heat", "value": "steering_wheel"}],
             sched,
         )
+        rcc_target_lvl = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            "RCC",
+            [{"key": "rcc.target", "value": "steering_wheel"}, {"key": "rcc.level", "value": level_val}],
+            sched,
+        )
+        rcc_alias_lvl = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            "RCC",
+            [{"key": "rcc.target", "value": "steer_wheel"}, {"key": "rcc.level", "value": level_val}],
+            sched,
+        )
         rcc_sw_target = _pack(
             EP_GRIC_REMOTE_CONTROL,
             cmd,
@@ -3716,6 +3796,14 @@ def _build_remote_control_candidates(
             [{"key": "rcc.heat", "value": "steering_wheel"}, {"key": "rcc.level", "value": level_val}],
             sched,
         )
+        rwr_empty = _pack(EP_GRIC_REMOTE_CONTROL, cmd, "RWR", [], sched)
+        rwr_heat = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            "RWR",
+            [{"key": "rce.heat", "value": "steering_wheel"}],
+            sched,
+        )
         rcc_legacy = _pack(
             EP_GRIC_REMOTE_CONTROL,
             cmd,
@@ -3724,9 +3812,18 @@ def _build_remote_control_candidates(
             sched,
         )
         sw_fallbacks = (
-            [rce_1_lvl, rce_1_simple]
+            [rce_1_lvl, rce_1_simple, rce_1_sw_alias, rce_1_sw_flag]
             + ([rce_1_stop0] if not enable else [])
-            + [rce_2_lvl, rce_2_simple, rcc_sw_target, rcc_sw_heat]
+            + [
+                rce_2_lvl,
+                rce_2_simple,
+                rcc_target_lvl,
+                rcc_alias_lvl,
+                rcc_sw_target,
+                rcc_sw_heat,
+                rwr_empty,
+                rwr_heat,
+            ]
         )
         if is_v3:
             return [zaf_sw, *sw_fallbacks]
@@ -3930,6 +4027,7 @@ def execute_gric_remote_control(
             pin_code=cleaned_pin,
         )
         tried_sids: list[str] = []
+        tried_pairs: list[str] = []
         send_resp: dict[str, Any] | None = None
         for idx, (cand_ep, cand_sid, cand_body) in enumerate(candidates):
             service_id = cand_sid
@@ -3938,6 +4036,10 @@ def execute_gric_remote_control(
             send_resp = veh_client.send_remote_control(cand_body, endpoint=cand_ep)
             if is_api_ok(send_resp):
                 break
+            cand_ec, _ = _extract_code_and_msg(send_resp)
+            pair = f"{cand_sid}:{cand_ec or 'ERR'}"
+            if pair not in tried_pairs:
+                tried_pairs.append(pair)
             if idx + 1 < len(candidates) and _is_rc_sync_dispatch_error(send_resp):
                 continue
             break
@@ -3945,8 +4047,8 @@ def execute_gric_remote_control(
             ec, em = _extract_code_and_msg(send_resp)
             base_err = f"{ec}: {em}" if ec and em else (em or ec or "远程车控指令下发失败")
             if len(tried_sids) > 1:
-                base_err = f"{base_err}（已依次尝试 {' / '.join(tried_sids)}）"
-            err_text = _redact_pin(base_err, cleaned_pin)[:180]
+                base_err = f"{base_err}（已依次尝试 {' / '.join(tried_pairs)}）"
+            err_text = _redact_pin(base_err, cleaned_pin)[:240]
             return {
                 "ok": False,
                 "action": action,

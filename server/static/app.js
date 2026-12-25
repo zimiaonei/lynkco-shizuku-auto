@@ -2477,7 +2477,10 @@
       };
       addItem("行程里程", dist !== undefined && dist !== null ? `${dist} km` : "--");
       addItem("行程时长", formatDurationSec(dur));
-      addItem("平均车速", avgSpeed !== undefined && avgSpeed !== null ? `${avgSpeed} km/h` : "--");
+      const avgSpeedText = avgSpeed !== undefined && avgSpeed !== null && avgSpeed !== ""
+        ? (Number.isFinite(Number(avgSpeed)) ? `${Number(Number(avgSpeed).toFixed(1))} km/h` : `${avgSpeed} km/h`)
+        : "--";
+      addItem("平均车速", avgSpeedText);
       if (elec !== undefined && elec !== null && elec !== "") addItem("电耗", String(elec));
       if (regen !== undefined && regen !== null && regen !== "") addItem("能耗回收", String(regen));
       if (fuel !== undefined && fuel !== null && fuel !== "") addItem("油耗", String(fuel));

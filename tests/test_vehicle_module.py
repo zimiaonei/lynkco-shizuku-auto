@@ -2233,6 +2233,134 @@ class TestVehicleModule(unittest.TestCase):
             self.assertEqual(len(seen_d), 1)
             self.assertIn("车门未关", res_d["message"])
 
+        # Case B3: seat_heat falls through ZAF(1000N001) & RCE(1000P004) to RSH(front-left, 2)
+        seen_b3: list[dict] = []
+
+        def _handler_b3(body: dict):
+            seen_b3.append(body)
+            if body["serviceId"] == "ZAF":
+                return _mock_resp({"code": "1000N001", "message": "内部错误"})
+            if body["serviceId"] == "RCE":
+                return _mock_resp({"code": "1000P004", "message": "参数不正确"})
+            if body["serviceId"] == "RSH":
+                return _mock_resp({"code": "0", "data": {"sessionId": "SID_RSH_OK"}})
+            return _mock_resp({"code": "1000N001", "message": "内部错误"})
+
+        res_b3 = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="seat_heat",
+            params={"seat": "driver", "level": 2, "duration_min": 15},
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            poll_result=False,
+            session=_make_session(_handler_b3),
+        )
+        self.assertTrue(res_b3["ok"])
+        self.assertEqual(res_b3["service_id"], "RSH")
+        self.assertEqual(
+            {p["key"]: p["value"] for p in seen_b3[-1]["setting"]["serviceParameters"]},
+            {"rsh.seat": "front-left", "rsh.level": "2"},
+        )
+
+        # Case C3: steering_heat falls through ZAF/RCE/RCE_2 to RCC(rcc.target=steering_wheel, rcc.level=3)
+        seen_c3: list[dict] = []
+
+        def _handler_c3(body: dict):
+            seen_c3.append(body)
+            if body["serviceId"] == "RCC":
+                return _mock_resp({"code": "0", "data": {"sessionId": "SID_RCC_SW_OK"}})
+            return _mock_resp({"code": "1000N001", "message": "内部错误"})
+
+        res_c3 = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="steering_heat",
+            params={"enable": True, "duration_min": 15},
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            poll_result=False,
+            session=_make_session(_handler_c3),
+        )
+        self.assertTrue(res_c3["ok"])
+        self.assertEqual(res_c3["service_id"], "RCC")
+        self.assertEqual(
+            {p["key"]: p["value"] for p in seen_c3[-1]["setting"]["serviceParameters"]},
+            {"rcc.target": "steering_wheel", "rcc.level": "3"},
+        )
+
+        # Case C4: steering_heat all fail -> includes RWR attempt and per-serviceId error codes
+        seen_c4: list[dict] = []
+
+        def _handler_c4(body: dict):
+            seen_c4.append(body)
+            if body["serviceId"] == "RCE":
+                return _mock_resp({"code": "1000P004", "message": "参数不正确"})
+            return _mock_resp({"code": "1000N001", "message": "内部错误"})
+
+        res_c4 = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="steering_heat",
+            params={"enable": True, "duration_min": 15},
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            poll_result=False,
+            session=_make_session(_handler_c4),
+        )
+        self.assertFalse(res_c4["ok"])
+        self.assertIn("RWR", [b["serviceId"] for b in seen_c4])
+        self.assertIn("ZAF:1000N001", res_c4["message"])
+        self.assertIn("RCE:1000P004", res_c4["message"])
+
+    def test_gric_signature_sorts_query_and_trackpoints_order(self) -> None:
+        hdrs = {
+            "accept-language": "zh_CN",
+            "authorization": "Bearer TESTJWT",
+            "x-api-signature-nonce": "nonce-q",
+            "x-timestamp": "1798200000000",
+            "x-app-id": "GEELYCNCH001M0001",
+        }
+        path = vehicle.EP_GRIC_TRACKPOINT_LIST
+        sig_unsorted = vehicle.build_gric_signature(
+            "GET",
+            path,
+            hdrs,
+            query="tripReportTime=1798200000000&tripId=42",
+            secret=self.gric_secret,
+        )
+        sig_sorted = vehicle.build_gric_signature(
+            "GET",
+            path,
+            hdrs,
+            query="tripId=42&tripReportTime=1798200000000",
+            secret=self.gric_secret,
+        )
+        self.assertEqual(sig_unsorted, sig_sorted)
+
+        seen_urls: list[str] = []
+        sess = MagicMock()
+
+        def _req(method, url, **kwargs):
+            seen_urls.append(url)
+            return _mock_resp({"code": "0", "data": []})
+
+        sess.request.side_effect = _req
+        client = vehicle.GricTelematicsClient(
+            authorization=_make_fake_jwt(int(time.time()) + 86400),
+            gric_secret=self.gric_secret,
+            device_id=self.device_id,
+            session=sess,
+        )
+        client.get_trip_trackpoints("42", trip_report_time="1798200000000")
+        self.assertTrue(seen_urls and seen_urls[0].endswith("?tripId=42&tripReportTime=1798200000000"))
+
 
 if __name__ == "__main__":
     unittest.main()

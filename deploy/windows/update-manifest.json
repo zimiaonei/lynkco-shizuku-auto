@@ -1,27 +1,27 @@
 {
   "schemaVersion": 1,
   "target": "windows_desktop",
-  "version": "1.1.14",
-  "tag": "win-v1.1.14",
-  "publishedAtIso": "2026-12-25T16:39:08Z",
-  "releaseNotes": "feat(v1.1.14): add full climate/comfort controls and travel plan with cloud scheduled fallback",
-  "artifactFile": "CloudCheck-win-v1.1.14-win64.exe",
-  "sha256": "931619487d6700cbf27a47fc3854dd3052ae610df7183f6d3db8adfc3d47baa3",
-  "bytes": 32594866,
+  "version": "1.1.15",
+  "tag": "win-v1.1.15",
+  "publishedAtIso": "2026-12-25T23:06:51Z",
+  "releaseNotes": "feat(v1.1.15): redesign remote control & driving trip charts and optimize full-stack performance",
+  "artifactFile": "CloudCheck-win-v1.1.15-win64.exe",
+  "sha256": "8a5e446d41de73b526583e3db9dccfc2b56cce0c8ff844d46aea9f5a1ec91e4c",
+  "bytes": 32629685,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.14/CloudCheck-win-v1.1.14-win64.exe"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.15/CloudCheck-win-v1.1.15-win64.exe"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.14/CloudCheck-win-v1.1.14-win64.exe"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.15/CloudCheck-win-v1.1.15-win64.exe"
     }
   ],
   "minOs": "Windows 10 x64",
-  "exeFile": "CloudCheck-win-v1.1.14-win64.exe"
+  "exeFile": "CloudCheck-win-v1.1.15-win64.exe"
 }

@@ -12,6 +12,8 @@ from server.legal import REMOTE_CONTROL_DISCLAIMER_VERSION
 from server.models import (
     AccountSettingsUpdateRequest,
     ChangePasswordRequest,
+    DeparturePlanRunNowRequest,
+    DeparturePlanSaveRequest,
     LegalAcceptRequest,
     LynkcoGeetestInitRequest,
     LynkcoSmsCompleteRequest,
@@ -950,6 +952,145 @@ async def poll_remote_control(
     return await st.executor.poll_vehicle_remote_control(
         account_id,
         session_id=req.session_id,
+    )
+
+
+def _require_remote_control_gates(
+    st: Any,
+    account: dict[str, Any],
+    *,
+    action_label: str,
+    confirm_ack: bool,
+) -> None:
+    if not st.account_svc.is_remote_control_admin_enabled():
+        raise ServiceError(
+            403,
+            "remote_control_disabled_by_admin",
+            "管理员已在后台关闭全站远程车控功能，当前不可执行预约出行操作",
+        )
+    if (
+        str(account.get("remote_control_disclaimer_version") or "").strip()
+        != REMOTE_CONTROL_DISCLAIMER_VERSION
+    ):
+        raise ServiceError(
+            403,
+            "remote_control_disclaimer_required",
+            "请先完成 50 秒远程车控风险免责声明阅读与同意",
+        )
+    if int(account.get("remote_control_enabled_by_user") or 0) != 1:
+        raise ServiceError(
+            403,
+            "remote_control_disabled_by_user",
+            "本账号远程车控开关处于关闭状态，请先开启后再操作",
+        )
+    if not confirm_ack:
+        raise ServiceError(
+            400,
+            "remote_control_confirm_required",
+            "执行预约出行设置或试跑前必须完成二次风险确认（confirm_ack=true）",
+        )
+    _ensure_active_lynkco_account(account, action_label=action_label)
+    if not st.secrets_svc.get_status().get("has_gric_secret"):
+        raise ServiceError(
+            503,
+            "gric_not_configured",
+            "服务端尚未配置 gricSecret，无法调用 GRIC 预约出行与控车接口",
+        )
+
+
+@router.post("/vehicle/departure-plan")
+async def save_departure_plan(
+    req: DeparturePlanSaveRequest,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """保存预约出行计划：优先尝试原车 setTravelPlan 接口，不可用时自动激活云端定时舒适控制冗余。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    _require_remote_control_gates(
+        st,
+        account,
+        action_label="保存预约出行计划",
+        confirm_ack=req.confirm_ack,
+    )
+    now_ts = float(now_shanghai(st.clock).timestamp())
+    allowed_cd, cd_retry = st.limiter.check_and_hit(
+        f"manual_cd:departure_save:{account_id}",
+        limit=1,
+        window_sec=3,
+        now_ts=now_ts,
+    )
+    if not allowed_cd:
+        raise ServiceError(
+            429,
+            "remote_control_rate_limited",
+            f"操作过于频繁，请在 {cd_retry} 秒后再试",
+            detail={
+                "retry_after": cd_retry,
+                "action": "departure_save",
+                "cooldown_sec": 3,
+                "server_now_ts": int(now_ts),
+            },
+        )
+    return await st.executor.save_and_sync_departure_plan(account_id, req)
+
+
+@router.post("/vehicle/departure-plan/run-now")
+async def run_departure_plan_now(
+    req: DeparturePlanRunNowRequest,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """手动立即试跑一次当前保存的云端预约出行舒适准备组合。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    _require_remote_control_gates(
+        st,
+        account,
+        action_label="试跑云端预约出行准备",
+        confirm_ack=req.confirm_ack,
+    )
+    now_ts = float(now_shanghai(st.clock).timestamp())
+    allowed_cd, cd_retry = st.limiter.check_and_hit(
+        f"manual_cd:remote_control:{account_id}",
+        limit=1,
+        window_sec=_REMOTE_CONTROL_COOLDOWN_SEC,
+        now_ts=now_ts,
+    )
+    if not allowed_cd:
+        raise ServiceError(
+            429,
+            "remote_control_rate_limited",
+            f"远程车控指令发送过于频繁，请在 {cd_retry} 秒后再试",
+            detail={
+                "retry_after": cd_retry,
+                "action": "remote_control",
+                "cooldown_sec": _REMOTE_CONTROL_COOLDOWN_SEC,
+                "server_now_ts": int(now_ts),
+            },
+        )
+    today_cst = today_shanghai_str(st.clock)
+    allowed_daily, daily_retry = st.limiter.check_and_hit(
+        f"manual_daily:remote_control:{today_cst}:{account_id}",
+        limit=_REMOTE_CONTROL_DAILY_LIMIT,
+        window_sec=86400,
+        now_ts=now_ts,
+    )
+    if not allowed_daily:
+        raise ServiceError(
+            429,
+            "remote_control_rate_limited",
+            f"今日远程车控次数已达上限（{_REMOTE_CONTROL_DAILY_LIMIT} 次/天），请明日再试",
+            detail={
+                "retry_after": daily_retry,
+                "action": "remote_control_daily",
+                "daily_limit": _REMOTE_CONTROL_DAILY_LIMIT,
+                "server_now_ts": int(now_ts),
+            },
+        )
+    return await st.executor.run_vehicle_departure_plan(
+        account_id,
+        trigger_source="departure_manual",
     )
 
 

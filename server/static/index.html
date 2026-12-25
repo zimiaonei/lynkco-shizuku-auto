@@ -696,6 +696,104 @@
 
                 <div id="rc-actions-grid" class="rc-category-grid"></div>
 
+                <!-- 预约出行（原车原生接口 + 云端定时启动空调/加热/通风自动冗余） -->
+                <div id="rc-departure-card" class="rc-category-card rc-departure-card" style="margin-block-start: 0.85rem;">
+                  <div class="card-head" style="margin-block-end: 0.25rem; flex-wrap: wrap; gap: 0.45rem;">
+                    <h4 style="margin: 0;">预约出行与云端定时冗余</h4>
+                    <div class="btn-row" style="gap: 0.35rem;">
+                      <span id="rc-dep-native-pill" class="pill">原车未同步</span>
+                      <span id="rc-dep-cloud-pill" class="pill">云端未启用</span>
+                    </div>
+                  </div>
+                  <p class="hint" style="margin: 0;">
+                    默认优先写入原车「预约出行」接口；若当前车型或网关接口不可用，自动切换为服务端按时启动空调、座椅加热/通风、方向盘加热与除霜作为冗余。
+                  </p>
+                  <div class="rc-inline-params rc-dep-grid">
+                    <div class="field">
+                      <label class="check-row" style="margin: 0.35rem 0 0;">
+                        <input type="checkbox" id="rc-dep-enabled">
+                        <span>启用预约出行</span>
+                      </label>
+                    </div>
+                    <div class="field">
+                      <label for="rc-dep-mode">执行策略</label>
+                      <select id="rc-dep-mode">
+                        <option value="native_fallback">优先原车，失败自动云端兜底</option>
+                        <option value="cloud_only">仅云端定时启动</option>
+                        <option value="native_only">仅原车预约接口</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="rc-dep-time">出发时刻（北京时间）</label>
+                      <input type="time" id="rc-dep-time" value="07:30">
+                    </div>
+                    <div class="field">
+                      <label for="rc-dep-duration">运行时长（分钟）</label>
+                      <input type="number" id="rc-dep-duration" min="5" max="30" step="1" value="15">
+                    </div>
+                  </div>
+                  <div id="rc-dep-days" class="rc-dep-days-row" role="group" aria-label="重复星期">
+                    <label class="rc-dep-day-chip"><input type="checkbox" value="1" checked><span>周一</span></label>
+                    <label class="rc-dep-day-chip"><input type="checkbox" value="2" checked><span>周二</span></label>
+                    <label class="rc-dep-day-chip"><input type="checkbox" value="3" checked><span>周三</span></label>
+                    <label class="rc-dep-day-chip"><input type="checkbox" value="4" checked><span>周四</span></label>
+                    <label class="rc-dep-day-chip"><input type="checkbox" value="5" checked><span>周五</span></label>
+                    <label class="rc-dep-day-chip"><input type="checkbox" value="6"><span>周六</span></label>
+                    <label class="rc-dep-day-chip"><input type="checkbox" value="7"><span>周日</span></label>
+                  </div>
+                  <div class="rc-inline-params rc-dep-grid">
+                    <div class="field">
+                      <label for="rc-dep-ac-mode">空调模式</label>
+                      <select id="rc-dep-ac-mode">
+                        <option value="normal">普通定温空调</option>
+                        <option value="rapid_warm">极速升温</option>
+                        <option value="rapid_cool">极速降温</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="rc-dep-temp">目标温度（°C）</label>
+                      <input type="number" id="rc-dep-temp" min="15.5" max="30" step="0.5" value="22">
+                    </div>
+                    <div class="field">
+                      <label for="rc-dep-sh-d">主驾座椅加热</label>
+                      <select id="rc-dep-sh-d">
+                        <option value="0">关闭</option><option value="1">1 档</option><option value="2">2 档</option><option value="3">3 档</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="rc-dep-sv-d">主驾座椅通风</label>
+                      <select id="rc-dep-sv-d">
+                        <option value="0">关闭</option><option value="1">1 档</option><option value="2">2 档</option><option value="3">3 档</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="rc-dep-sh-p">副驾座椅加热</label>
+                      <select id="rc-dep-sh-p">
+                        <option value="0">关闭</option><option value="1">1 档</option><option value="2">2 档</option><option value="3">3 档</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="rc-dep-sv-p">副驾座椅通风</label>
+                      <select id="rc-dep-sv-p">
+                        <option value="0">关闭</option><option value="1">1 档</option><option value="2">2 档</option><option value="3">3 档</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="rc-dep-days-row">
+                    <label class="rc-dep-day-chip"><input type="checkbox" id="rc-dep-ac-enabled" checked><span>预调空调</span></label>
+                    <label class="rc-dep-day-chip"><input type="checkbox" id="rc-dep-bw"><span>原车电池预热</span></label>
+                    <label class="rc-dep-day-chip"><input type="checkbox" id="rc-dep-sw"><span>方向盘加热</span></label>
+                    <label class="rc-dep-day-chip"><input type="checkbox" id="rc-dep-df"><span>前风挡除霜</span></label>
+                    <label class="rc-dep-day-chip"><input type="checkbox" id="rc-dep-cv"><span>座舱通风</span></label>
+                    <label class="rc-dep-day-chip"><input type="checkbox" id="rc-dep-notify" checked><span>执行后推送通知</span></label>
+                  </div>
+                  <div class="btn-row" style="flex-wrap: wrap; gap: 0.5rem;">
+                    <button type="button" id="btn-rc-dep-save" class="btn-primary btn-sm">保存并同步预约出行</button>
+                    <button type="button" id="btn-rc-dep-run-now" class="btn-sm btn-ghost">立即试跑一次云端出发准备</button>
+                  </div>
+                  <p id="rc-dep-status-text" class="hint" style="margin: 0;"></p>
+                </div>
+
                 <!-- 实时指令执行回执与轮询状态区 -->
                 <div id="rc-feedback-box" class="rc-feedback-box" hidden>
                   <div class="card-head" style="margin-block-end: 0.4rem;">

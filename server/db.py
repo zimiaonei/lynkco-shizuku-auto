@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     remote_control_disclaimer_version TEXT NOT NULL DEFAULT '',
     remote_control_disclaimer_accepted_at TEXT,
     remote_control_enabled_by_user INTEGER NOT NULL DEFAULT 0,
+    departure_plan_json TEXT NOT NULL DEFAULT '',
     auto_refresh_vehicle INTEGER NOT NULL DEFAULT 0,
     vehicle_refresh_interval_hours INTEGER NOT NULL DEFAULT 6,
     last_vehicle_check_at TEXT,
@@ -158,6 +159,7 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("accounts", "remote_control_disclaimer_version", "TEXT NOT NULL DEFAULT ''"),
     ("accounts", "remote_control_disclaimer_accepted_at", "TEXT"),
     ("accounts", "remote_control_enabled_by_user", "INTEGER NOT NULL DEFAULT 0"),
+    ("accounts", "departure_plan_json", "TEXT NOT NULL DEFAULT ''"),
     ("accounts", "auto_refresh_vehicle", "INTEGER NOT NULL DEFAULT 0"),
     ("accounts", "vehicle_refresh_interval_hours", "INTEGER NOT NULL DEFAULT 6"),
     ("accounts", "last_vehicle_check_at", "TEXT"),
@@ -348,6 +350,7 @@ class Database:
                     remote_control_disclaimer_version = '',
                     remote_control_disclaimer_accepted_at = NULL,
                     remote_control_enabled_by_user = 0,
+                    departure_plan_json = '',
                     password_hash = ''
                 WHERE id = ?
                 """,

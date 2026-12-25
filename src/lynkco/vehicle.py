@@ -44,7 +44,7 @@ import ipaddress
 import json
 import sys
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import quote, urlparse
 import uuid
 
@@ -163,6 +163,8 @@ EP_GRIC_CHARGE_ONCE_PLAN = "/ms-charge-manage/api/v1.0/charge/getOnceChargingPla
 EP_GRIC_CHARGE_BOOKING = "/ms-charge-manage/api/v2.0/charge/getBookingCharge"
 EP_GRIC_CHARGE_TRAVEL_PLAN_V2 = "/ms-charge-manage/api/v2.0/charge/getTravelPlan"
 EP_GRIC_CHARGE_TRAVEL_PLAN_NEW = "/ms-charge-manage/api/v1.0/charge/getLatestTravelPlanNew"
+EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V2 = "/ms-charge-manage/api/v2.0/charge/setTravelPlan"
+EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V1 = "/ms-charge-manage/api/v1.0/charge/setTravelPlan"
 EP_GRIC_CHARGE_BOOKING_VTM = "/ms-charge-manage/api/v1.0/charge/getBookingVtm"
 
 EP_GRIC_FLOW_QUERY = "/ms-mno-service/api/v1.0/vehicle-mno/flow/query"
@@ -206,7 +208,7 @@ EP_GRIC_REMOTE_CONTROL = "/ms-remote-control/api/v1.0/remoteControl/control"
 EP_GRIC_REMOTE_CONTROL_QUERY = "/ms-remote-control/api/v1.0/remoteControl/queryProcessResult"
 EP_GRIC_CHARGE_CONTROL = "/ms-charge-manage/api/v1.0/charge/control"
 
-# ---- 远程车控受控动作元数据表（精确 14 项） ----
+# ---- 远程车控受控动作元数据表（共 20 项，含环境温度页全套控制） ----
 REMOTE_CONTROL_ACTIONS: dict[str, dict[str, Any]] = {
     "lock_doors": {
         "action": "lock_doors",
@@ -256,6 +258,14 @@ REMOTE_CONTROL_ACTIONS: dict[str, dict[str, Any]] = {
         "confirm_warning": "高风险操作：车窗透气将微降车窗！请确认当前无雨雪天气且车辆停放在安全区域。",
         "params_schema": {},
     },
+    "open_windows": {
+        "action": "open_windows",
+        "label": "车窗全开",
+        "category": "window",
+        "risk_level": "high",
+        "confirm_warning": "高风险操作：车窗全开将降下全部车窗！请确认当前无雨雪天气且车辆停放在安全可控区域。",
+        "params_schema": {},
+    },
     "unlock_trunk": {
         "action": "unlock_trunk",
         "label": "解锁/开启后备箱",
@@ -281,7 +291,7 @@ REMOTE_CONTROL_ACTIONS: dict[str, dict[str, Any]] = {
         "params_schema": {
             "temperature": {
                 "type": "number",
-                "min": 16.0,
+                "min": 15.5,
                 "max": 30.0,
                 "default": 22.0,
                 "unit": "°C",
@@ -350,6 +360,113 @@ REMOTE_CONTROL_ACTIONS: dict[str, dict[str, Any]] = {
             },
         },
     },
+    "seat_ventilation": {
+        "action": "seat_ventilation",
+        "label": "座椅通风",
+        "category": "climate",
+        "risk_level": "medium",
+        "confirm_warning": "确认调节远程座椅通风？开启通风将消耗车辆电能（档位选 0 可关闭）。",
+        "params_schema": {
+            "seat": {
+                "type": "string",
+                "enum": ["driver", "passenger"],
+                "default": "driver",
+            },
+            "level": {
+                "type": "integer",
+                "min": 0,
+                "max": 3,
+                "default": 2,
+            },
+            "duration_min": {
+                "type": "integer",
+                "min": 5,
+                "max": 30,
+                "default": 15,
+                "unit": "min",
+            },
+        },
+    },
+    "cabin_ventilation": {
+        "action": "cabin_ventilation",
+        "label": "座舱通风",
+        "category": "climate",
+        "risk_level": "medium",
+        "confirm_warning": "确认开启/关闭远程座舱通风换气？开启将消耗车辆电能。",
+        "params_schema": {
+            "enable": {
+                "type": "boolean",
+                "default": True,
+            },
+            "duration_min": {
+                "type": "integer",
+                "min": 5,
+                "max": 30,
+                "default": 15,
+                "unit": "min",
+            },
+        },
+    },
+    "defrost": {
+        "action": "defrost",
+        "label": "前风挡除霜",
+        "category": "climate",
+        "risk_level": "medium",
+        "confirm_warning": "确认开启/关闭远程前风挡除霜除雾？开启将消耗动力电池电量。",
+        "params_schema": {
+            "enable": {
+                "type": "boolean",
+                "default": True,
+            },
+            "duration_min": {
+                "type": "integer",
+                "min": 5,
+                "max": 30,
+                "default": 15,
+                "unit": "min",
+            },
+        },
+    },
+    "rapid_warm": {
+        "action": "rapid_warm",
+        "label": "极速升温",
+        "category": "climate",
+        "risk_level": "medium",
+        "confirm_warning": "确认开启/关闭极速升温？高功率制热将较快消耗动力电池电量，请确保车辆未停放在密闭无通风环境。",
+        "params_schema": {
+            "enable": {
+                "type": "boolean",
+                "default": True,
+            },
+            "duration_min": {
+                "type": "integer",
+                "min": 5,
+                "max": 30,
+                "default": 15,
+                "unit": "min",
+            },
+        },
+    },
+    "rapid_cool": {
+        "action": "rapid_cool",
+        "label": "极速降温",
+        "category": "climate",
+        "risk_level": "medium",
+        "confirm_warning": "确认开启/关闭极速降温？高功率制冷将较快消耗动力电池电量，请确保车辆未停放在密闭无通风环境。",
+        "params_schema": {
+            "enable": {
+                "type": "boolean",
+                "default": True,
+            },
+            "duration_min": {
+                "type": "integer",
+                "min": 5,
+                "max": 30,
+                "default": 15,
+                "unit": "min",
+            },
+        },
+    },
     "charge_start": {
         "action": "charge_start",
         "label": "立即开始充电",
@@ -370,7 +487,7 @@ REMOTE_CONTROL_ACTIONS: dict[str, dict[str, Any]] = {
 
 
 def list_remote_control_actions() -> list[dict[str, Any]]:
-    """返回全部 14 项远程车控动作的深拷贝元数据列表。"""
+    """返回全部远程车控动作的深拷贝元数据列表。"""
     return [copy.deepcopy(meta) for meta in REMOTE_CONTROL_ACTIONS.values()]
 
 
@@ -1515,6 +1632,15 @@ class GricTelematicsClient:
             lambda: self.request_read_flexible(EP_GRIC_CHARGE_TRAVEL_PLAN_NEW),
         )
 
+    def set_travel_plan(self, body_dict: Mapping[str, Any], *, use_v1: bool = True) -> dict[str, Any]:
+        """写入原车预约出行计划（v1=`SetTravelPlanRequest`，v2=`ZAO` `BookingTravelSetting`）。"""
+        endpoint = EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V1 if use_v1 else EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V2
+        body = json.dumps(dict(body_dict), ensure_ascii=False, separators=(",", ":"))
+        status_code, payload = self._request_raw("POST", endpoint, body=body, allow_405_non_json=True)
+        out = dict(payload) if isinstance(payload, Mapping) else {"data": payload}
+        out["_http_status"] = int(status_code or 0)
+        return out
+
     def get_booking_vtm(self) -> dict[str, Any]:
         return self.request_read_flexible(EP_GRIC_CHARGE_BOOKING_VTM)
 
@@ -2129,6 +2255,11 @@ def parse_gric_vehicle_status(
             ),
             "pre_climate_active": _safe_bool(_first_present(climate, "preClimateActive")),
             "defrost_active": _safe_bool(_first_present(climate, "defrostActive")),
+            "rapid_warm_active": _safe_bool(_first_present(climate, "rapidWarmingActive", "rapidWarmActive")),
+            "rapid_cool_active": _safe_bool(_first_present(climate, "rapidCoolingActive", "rapidCoolActive")),
+            "cabin_vent_active": _safe_bool(
+                _first_present(climate, "cabinVentilationActive", "airPurificationActive")
+            ),
             "seat_heat_active": _safe_bool(_first_present(climate, "seatHeatActive")),
             "seat_heat_level": _safe_str(_first_present(climate, "seatHeatLevel", "seatHeatStatus")) or None,
             "seat_vent_active": _safe_bool(_first_present(climate, "seatVentilationActive")),
@@ -3187,6 +3318,301 @@ def fetch_gric_driving_trips(
         }
 
 
+def _validate_travel_plan_base(
+    *,
+    enabled: bool,
+    departure_time: str,
+    days: Sequence[int],
+) -> tuple[str, list[int]]:
+    """统一校验预约出行启用态、出发时刻（HH:MM）与星期列表（1..7）。"""
+    if not isinstance(enabled, bool):
+        raise ValueError("enabled 必须为布尔值")
+    if not isinstance(departure_time, str):
+        raise ValueError("departure_time 必须为 HH:MM 字符串")
+    cleaned_time = departure_time.strip()
+    parts = cleaned_time.split(":")
+    if len(parts) != 2 or not (len(parts[0]) == 2 and len(parts[1]) == 2 and parts[0].isdigit() and parts[1].isdigit()):
+        raise ValueError(f"departure_time 格式须为 HH:MM: {departure_time!r}")
+    hour, minute = int(parts[0]), int(parts[1])
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"departure_time 时刻越界: {departure_time!r}")
+    if isinstance(days, (str, bytes)) or not isinstance(days, Sequence):
+        raise ValueError("days 必须为 1..7 整数列表")
+    normalized_days: list[int] = []
+    for raw_d in days:
+        if isinstance(raw_d, bool) or not isinstance(raw_d, int) or not (1 <= raw_d <= 7):
+            raise ValueError(f"days 元素必须为 1..7 的整数: {raw_d!r}")
+        if raw_d not in normalized_days:
+            normalized_days.append(raw_d)
+    normalized_days.sort()
+    if enabled and not normalized_days:
+        raise ValueError("启用预约出行时至少须选择一个星期日期（1..7）")
+    return cleaned_time, normalized_days
+
+
+def build_gric_travel_plan_payload(
+    *,
+    enabled: bool,
+    departure_time: str,
+    days: Sequence[int],
+    ac_enabled: bool = True,
+    battery_warm: bool = False,
+    timer_id: str = "1",
+) -> dict[str, Any]:
+    """按 APK `IEnergyApi.setTravelPlan` (v1.0) `SetTravelPlanRequest` 契约构建预约出行载荷。"""
+    cleaned_time, normalized_days = _validate_travel_plan_base(
+        enabled=enabled,
+        departure_time=departure_time,
+        days=days,
+    )
+    active_set = set(normalized_days) if enabled else set()
+    cleaned_tid = str(timer_id or "1").strip() or "1"
+    return {
+        "timerId": cleaned_tid,
+        "command": "start" if enabled else "stop",
+        "ac": "true" if ac_enabled else "false",
+        "bw": "1" if battery_warm else "0",
+        "ibh": "0",
+        "scheduleList": [
+            {
+                "day": str(d),
+                "startTime": cleaned_time,
+                "timerActivation": "1" if d in active_set else "0",
+            }
+            for d in range(1, 8)
+        ],
+    }
+
+
+def build_gric_travel_plan_v2_payload(
+    *,
+    enabled: bool,
+    departure_time: str,
+    days: Sequence[int],
+    ac_enabled: bool = True,
+    temperature: float = 22.0,
+    duration_min: int = 15,
+    battery_warm: bool = False,
+    seat_heat_driver_level: int = 0,
+    seat_heat_passenger_level: int = 0,
+    seat_vent_driver_level: int = 0,
+    seat_vent_passenger_level: int = 0,
+    steering_heat: bool = False,
+    timer_id: str = "1",
+) -> dict[str, Any]:
+    """按 APK `IEnergyApi.setTravelPlanPlus` (v2.0) `EnergyBaseRequest(serviceId='ZAO', setting=BookingTravelSetting)` 契约构建载荷。"""
+    cleaned_time, normalized_days = _validate_travel_plan_base(
+        enabled=enabled,
+        departure_time=departure_time,
+        days=days,
+    )
+    active_set = set(normalized_days) if enabled else set()
+    cleaned_tid = str(timer_id or "1").strip() or "1"
+    bt_id = int(cleaned_tid) if cleaned_tid.isdigit() else 1
+    dur = _parse_strict_int(duration_min, "duration_min", 5, 30)
+    temp = _parse_strict_float(temperature, "temperature", 15.5, 30.0)
+    sh_d = _parse_strict_int(seat_heat_driver_level, "seat_heat_driver_level", 0, 3)
+    sh_p = _parse_strict_int(seat_heat_passenger_level, "seat_heat_passenger_level", 0, 3)
+    sv_d = _parse_strict_int(seat_vent_driver_level, "seat_vent_driver_level", 0, 3)
+    sv_p = _parse_strict_int(seat_vent_passenger_level, "seat_vent_passenger_level", 0, 3)
+
+    heat_settings: list[dict[str, Any]] = []
+    for loc, lv in (("11", sh_d), ("19", sh_p)):
+        if lv > 0:
+            heat_settings.append({"sts": 1, "location": loc, "level": lv, "duration": dur})
+    venti_settings: list[dict[str, Any]] = []
+    for loc, lv in (("11", sv_d), ("19", sv_p)):
+        if lv > 0:
+            venti_settings.append({"sts": 1, "location": loc, "level": lv, "duration": dur})
+
+    return {
+        "serviceId": "ZAO",
+        "command": "start" if enabled else "stop",
+        "setting": {
+            "btId": bt_id,
+            "name": "预约出行",
+            "sts": 1 if enabled else 0,
+            "displaySts": 1 if enabled else 0,
+            "bookingType": 1,
+            "temporaryTime": "",
+            "cycleTimes": [
+                {
+                    "day": d,
+                    "sts": 1 if (enabled and d in active_set) else 0,
+                    "time": f"{cleaned_time}:00",
+                }
+                for d in range(1, 8)
+            ],
+            "preHeatSts": 1 if battery_warm else 0,
+            "csSetting": {
+                "sts": 1 if ac_enabled else 0,
+                "temp": f"{temp:.1f}",
+                "duration": dur,
+            },
+            "heatSettings": heat_settings,
+            "ventiSettings": venti_settings,
+            "whlSetting": {
+                "sts": 1 if steering_heat else 0,
+                "duration": dur,
+                "level": 3 if steering_heat else 0,
+            },
+        },
+    }
+
+
+def set_gric_travel_plan(
+    *,
+    token: str,
+    device_id: str = "",
+    secrets: Mapping[str, str] | None = None,
+    gric_secret: str = "",
+    enabled: bool,
+    departure_time: str,
+    days: Sequence[int],
+    ac_enabled: bool = True,
+    battery_warm: bool = False,
+    timer_id: str = "1",
+    temperature: float = 22.0,
+    duration_min: int = 15,
+    seat_heat_driver_level: int = 0,
+    seat_heat_passenger_level: int = 0,
+    seat_vent_driver_level: int = 0,
+    seat_vent_passenger_level: int = 0,
+    steering_heat: bool = False,
+    lynkco_appsecret: str = "",
+    cached_gric_jwt: str = "",
+    cached_gric_jwt_exp: int = 0,
+    session: requests.Session | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """写入原车预约出行计划（v1.0 `SetTravelPlanRequest` 优先，失败自动回退 v2.0 `ZAO` `BookingTravelSetting`）。"""
+    payload_v1 = build_gric_travel_plan_payload(
+        enabled=enabled,
+        departure_time=departure_time,
+        days=days,
+        ac_enabled=ac_enabled,
+        battery_warm=battery_warm,
+        timer_id=timer_id,
+    )
+    payload_v2 = build_gric_travel_plan_v2_payload(
+        enabled=enabled,
+        departure_time=departure_time,
+        days=days,
+        ac_enabled=ac_enabled,
+        temperature=temperature,
+        duration_min=duration_min,
+        battery_warm=battery_warm,
+        seat_heat_driver_level=seat_heat_driver_level,
+        seat_heat_passenger_level=seat_heat_passenger_level,
+        seat_vent_driver_level=seat_vent_driver_level,
+        seat_vent_passenger_level=seat_vent_passenger_level,
+        steering_heat=steering_heat,
+        timer_id=timer_id,
+    )
+    ref_ts = float(now_ts if now_ts is not None else time.time())
+    checked_at = datetime.fromtimestamp(ref_ts, tz=_SHANGHAI_TZ).isoformat()
+    jwt_updated = False
+    new_jwt = ""
+    new_exp = 0
+    car_vin = ""
+    try:
+        boot = _bootstrap_gric_vehicle_session(
+            token=token,
+            device_id=device_id,
+            secrets=secrets,
+            gric_secret=gric_secret,
+            lynkco_appsecret=lynkco_appsecret,
+            cached_gric_jwt=cached_gric_jwt,
+            cached_gric_jwt_exp=cached_gric_jwt_exp,
+            session=session,
+            now_ts=ref_ts,
+        )
+        jwt_updated = boot["gric_jwt_updated"]
+        new_jwt = boot["new_gric_jwt"]
+        new_exp = boot["new_gric_jwt_exp"]
+        car_vin = boot["car_vin"]
+        veh_client = boot["veh_client"]
+        if veh_client is None:
+            return {
+                "ok": False,
+                "message": "未查询到绑定车辆",
+                "vin": "",
+                "endpoint": EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V1,
+                "payload": payload_v1,
+                "raw_data": None,
+                "checked_at": checked_at,
+                "gric_jwt_updated": jwt_updated,
+                "new_gric_jwt": new_jwt,
+                "new_gric_jwt_exp": new_exp,
+            }
+
+        def _fmt_err(resp_obj: Mapping[str, Any]) -> str:
+            ec, em = _extract_code_and_msg(resp_obj)
+            return redact_text(
+                f"{ec}: {em}" if ec and em else (em or ec or "接口不可用")
+            )[:90]
+
+        attempts: list[tuple[str, str, dict[str, Any], bool]] = [
+            ("v1", EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V1, payload_v1, True),
+            ("v2", EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V2, payload_v2, False),
+        ]
+        err_notes: list[str] = []
+        last_ep = EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V1
+        last_payload = payload_v1
+        last_raw: Any = None
+        for ver_tag, ep, body_obj, use_v1_flag in attempts:
+            last_ep = ep
+            last_payload = body_obj
+            try:
+                resp = veh_client.set_travel_plan(body_obj, use_v1=use_v1_flag)
+            except PermissionError:
+                raise
+            except RuntimeError as exc:
+                err_notes.append(f"{ver_tag}: {redact_text(str(exc))[:80]}")
+                continue
+            last_raw = resp.get("data")
+            if is_api_ok(resp):
+                return {
+                    "ok": True,
+                    "message": "原车预约出行计划已同步" if enabled else "原车预约出行计划已关闭",
+                    "vin": car_vin,
+                    "endpoint": ep,
+                    "payload": body_obj,
+                    "raw_data": last_raw,
+                    "checked_at": checked_at,
+                    "gric_jwt_updated": jwt_updated,
+                    "new_gric_jwt": new_jwt,
+                    "new_gric_jwt_exp": new_exp,
+                }
+            err_notes.append(f"{ver_tag}: {_fmt_err(resp)}")
+
+        return {
+            "ok": False,
+            "message": redact_text(" / ".join(err_notes) or "原车预约出行接口不可用")[:180],
+            "vin": car_vin,
+            "endpoint": last_ep,
+            "payload": last_payload,
+            "raw_data": last_raw,
+            "checked_at": checked_at,
+            "gric_jwt_updated": jwt_updated,
+            "new_gric_jwt": new_jwt,
+            "new_gric_jwt_exp": new_exp,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "message": redact_text(str(exc))[:180],
+            "vin": car_vin,
+            "endpoint": EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V1,
+            "payload": payload_v1,
+            "raw_data": None,
+            "checked_at": checked_at,
+            "gric_jwt_updated": jwt_updated,
+            "new_gric_jwt": new_jwt,
+            "new_gric_jwt_exp": new_exp,
+        }
+
+
 def fetch_gric_trip_trackpoints(
     *,
     token: str,
@@ -3466,9 +3892,9 @@ def _validate_remote_control_params(
     if action == "climate_start":
         temp_raw = raw_params.get("temperature", 22.0)
         dur_raw = raw_params.get("duration_min", 15)
-        normalized["temperature"] = _parse_strict_float(temp_raw, "temperature", 16.0, 30.0)
+        normalized["temperature"] = _parse_strict_float(temp_raw, "temperature", 15.5, 30.0)
         normalized["duration_min"] = _parse_strict_int(dur_raw, "duration_min", 5, 30)
-    elif action == "seat_heat":
+    elif action in ("seat_heat", "seat_ventilation"):
         seat_raw = raw_params.get("seat", "driver")
         if not isinstance(seat_raw, str) or seat_raw.strip() not in ("driver", "passenger"):
             raise ValueError(f"参数 seat 仅支持 'driver' 或 'passenger': {seat_raw!r}")
@@ -3477,7 +3903,7 @@ def _validate_remote_control_params(
         normalized["seat"] = seat_raw.strip()
         normalized["level"] = _parse_strict_int(level_raw, "level", 0, 3)
         normalized["duration_min"] = _parse_strict_int(dur_raw, "duration_min", 5, 30)
-    elif action == "steering_heat":
+    elif action in ("steering_heat", "cabin_ventilation", "defrost", "rapid_warm", "rapid_cool"):
         enable_raw = raw_params.get("enable", True)
         if not isinstance(enable_raw, bool):
             raise ValueError(f"参数 enable 必须为布尔值: {enable_raw!r}")
@@ -3560,6 +3986,9 @@ def _build_remote_control_candidates(
         return [_pack(EP_GRIC_REMOTE_CONTROL, "stop", "RWS", [{"key": "target", "value": "window"}])]
     if action == "vent_windows":
         return [_pack(EP_GRIC_REMOTE_CONTROL, "start", "RWS", [{"key": "target", "value": "ventilate"}])]
+    if action == "open_windows":
+        # APK WindowSunshade.OPEN_WINDOW + QuickControlParams.getWindowSunshadeReq
+        return [_pack(EP_GRIC_REMOTE_CONTROL, "start", "RWS", [{"key": "target", "value": "window"}])]
     if action == "unlock_trunk":
         sid = "RDU" if is_v3 else "RTU"
         return [_pack(EP_GRIC_REMOTE_CONTROL, "start", sid, [{"key": "target", "value": "trunk"}])]
@@ -3925,6 +4354,253 @@ def _build_remote_control_candidates(
         if is_v3:
             return [*zaf_sw_list, *sw_fallbacks]
         return [rcc_legacy, *sw_fallbacks, *zaf_sw_list]
+    if action == "seat_ventilation":
+        level = int(normalized_params["level"])
+        duration = int(normalized_params["duration_min"])
+        seat = str(normalized_params["seat"])
+        seat_code = "11" if seat == "driver" else "19"
+        seat_pos = "front-left" if seat == "driver" else "front-right"
+        if level > 0:
+            zaf_sv_sp: list[dict[str, Any]] = [
+                {"key": f"SV.{seat_code}", "value": True},
+                {"key": f"SV.{seat_code}.level", "value": str(level)},
+                {"key": f"SV.{seat_code}.duration", "value": duration},
+            ]
+        else:
+            zaf_sv_sp = [{"key": f"SV.{seat_code}", "value": False}]
+        zaf_sv = _pack(EP_GRIC_REMOTE_CONTROL, "S0", "ZAF", zaf_sv_sp)
+
+        cmd = "start" if level > 0 else "stop"
+        sched = {"duration": duration} if level > 0 else None
+        # APK SeatReqParams.setSeatVent (rce.conditioner="4" + rce.ventilation.<code>=<level>)
+        rce_1_code = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_first,
+            [
+                {"key": "rce.conditioner", "value": "4"},
+                {"key": f"rce.ventilation.{seat_code}", "value": str(level)},
+            ],
+            sched,
+        )
+        rce_1_code_stop0 = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            "stop",
+            rce_first,
+            [
+                {"key": "rce.conditioner", "value": "4"},
+                {"key": f"rce.ventilation.{seat_code}", "value": "0"},
+            ],
+            {"duration": 0},
+        )
+        # APK EnvControlParamsManager.getSeatVentParams (rce.conditioner="4" + rce.level + rce.ventilation)
+        rce_1_pos = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_first,
+            [
+                {"key": "rce.conditioner", "value": "4"},
+                {"key": "rce.level", "value": str(level)},
+                {"key": "rce.ventilation", "value": seat_pos},
+            ],
+            sched,
+        )
+        rce_1_pos_stop0 = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            "stop",
+            rce_first,
+            [
+                {"key": "rce.conditioner", "value": "4"},
+                {"key": "rce.level", "value": "0"},
+                {"key": "rce.ventilation", "value": seat_pos},
+            ],
+            {"duration": 0},
+        )
+        rce_2_code = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_second,
+            [
+                {"key": "rce.conditioner", "value": "4"},
+                {"key": f"rce.ventilation.{seat_code}", "value": str(level)},
+            ],
+            sched,
+        )
+        rce_2_pos = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_second,
+            [
+                {"key": "rce.conditioner", "value": "4"},
+                {"key": "rce.level", "value": str(level)},
+                {"key": "rce.ventilation", "value": seat_pos},
+            ],
+            sched,
+        )
+        rsv_geea10 = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            "RSV",
+            [
+                {"key": "rce.conditioner", "value": "4"},
+                {"key": "rce.level", "value": str(level)},
+                {"key": "rce.ventilation", "value": seat_pos},
+            ],
+            sched,
+        )
+        rsv_pos = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            "RSV",
+            [{"key": "rsv.seat", "value": seat_pos}, {"key": "rsv.level", "value": str(level)}],
+            sched,
+        )
+        if is_v3:
+            return (
+                [zaf_sv, rce_1_code]
+                + ([rce_1_code_stop0] if level == 0 else [])
+                + [rce_1_pos]
+                + ([rce_1_pos_stop0] if level == 0 else [])
+                + [rce_2_code, rce_2_pos, rsv_geea10, rsv_pos]
+            )
+        return (
+            [rce_1_pos]
+            + ([rce_1_pos_stop0] if level == 0 else [])
+            + [rce_1_code]
+            + ([rce_1_code_stop0] if level == 0 else [])
+            + [rce_2_pos, rce_2_code, rsv_geea10, rsv_pos, zaf_sv]
+        )
+    if action == "cabin_ventilation":
+        enable = bool(normalized_params["enable"])
+        duration = int(normalized_params["duration_min"])
+        if enable:
+            zaf_cv_list = [
+                _pack(
+                    EP_GRIC_REMOTE_CONTROL,
+                    "S0",
+                    "ZAF",
+                    [
+                        {"key": "CV", "value": True},
+                        {"key": "CV.duration", "value": duration},
+                    ],
+                ),
+                _pack(
+                    EP_GRIC_REMOTE_CONTROL,
+                    "S0",
+                    "ZAF",
+                    [
+                        {"key": "CV", "value": True},
+                        {"key": "CV.level", "value": "1"},
+                        {"key": "CV.duration", "value": duration},
+                    ],
+                ),
+            ]
+        else:
+            zaf_cv_list = [
+                _pack(
+                    EP_GRIC_REMOTE_CONTROL,
+                    "S0",
+                    "ZAF",
+                    [{"key": "CV", "value": False}],
+                )
+            ]
+        cmd = "start" if enable else "stop"
+        sched = {"duration": duration} if enable else None
+        # APK QuickControlParams.getCabinVentilationV1Req & EnvControlParamsManager.getRemoteCabinVentilationParams
+        rce_1_cv = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_first,
+            [{"key": "rce.conditioner", "value": "50"}, {"key": "rce.ventilation", "value": "cabin"}],
+            sched,
+        )
+        rce_1_cv_stop0 = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            "stop",
+            rce_first,
+            [{"key": "rce.conditioner", "value": "50"}, {"key": "rce.ventilation", "value": "cabin"}],
+            {"duration": 0},
+        )
+        rcc_cv = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            "RCC",
+            [{"key": "rcc.conditioner", "value": "50"}, {"key": "rcc.ventilation", "value": "0"}],
+            sched,
+        )
+        cv_legacy = [rce_1_cv] + ([rce_1_cv_stop0] if not enable else []) + [rcc_cv]
+        if is_v3:
+            return [*zaf_cv_list, *cv_legacy]
+        return [*cv_legacy, *zaf_cv_list]
+    if action == "defrost":
+        enable = bool(normalized_params["enable"])
+        duration = int(normalized_params["duration_min"])
+        if enable:
+            zaf_df = _pack(
+                EP_GRIC_REMOTE_CONTROL,
+                "S0",
+                "ZAF",
+                [
+                    {"key": "DF", "value": True},
+                    {"key": "DF.level", "value": "2"},
+                    {"key": "DF.duration", "value": duration},
+                ],
+            )
+        else:
+            zaf_df = _pack(
+                EP_GRIC_REMOTE_CONTROL,
+                "S0",
+                "ZAF",
+                [{"key": "DF", "value": False}],
+            )
+        cmd = "start" if enable else "stop"
+        sched = {"duration": duration} if enable else None
+        # APK EnvironmentAdjustment.OPEN_DEFROST/CLOSE_DEFROST + QuickControlParams.getEnvironmentRequest
+        rce_1_df = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_first,
+            [{"key": "rce.conditioner", "value": "2"}],
+            sched,
+        )
+        rce_1_df_stop0 = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            "stop",
+            rce_first,
+            [{"key": "rce.conditioner", "value": "2"}],
+            {"duration": 0},
+        )
+        rce_2_df = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_second,
+            [{"key": "rce.conditioner", "value": "2"}],
+            sched,
+        )
+        df_legacy = [rce_1_df] + ([rce_1_df_stop0] if not enable else []) + [rce_2_df]
+        if is_v3:
+            return [zaf_df, *df_legacy]
+        return [*df_legacy, zaf_df]
+    if action == "rapid_warm":
+        enable = bool(normalized_params["enable"])
+        duration = int(normalized_params["duration_min"])
+        # APK ZAFReqParams.setRWParameters
+        rw_sp: list[dict[str, Any]] = (
+            [{"key": "RW", "value": True}, {"key": "RW.duration", "value": duration}]
+            if enable
+            else [{"key": "RW", "value": False}]
+        )
+        return [_pack(EP_GRIC_REMOTE_CONTROL, "S0", "ZAF", rw_sp)]
+    if action == "rapid_cool":
+        enable = bool(normalized_params["enable"])
+        duration = int(normalized_params["duration_min"])
+        # APK ZAFReqParams.setRCParameters
+        rc_sp: list[dict[str, Any]] = (
+            [{"key": "RC", "value": True}, {"key": "RC.duration", "value": duration}]
+            if enable
+            else [{"key": "RC", "value": False}]
+        )
+        return [_pack(EP_GRIC_REMOTE_CONTROL, "S0", "ZAF", rc_sp)]
     if action == "charge_start":
         return [_pack(EP_GRIC_CHARGE_CONTROL, "start", "RCS", [{"key": "rcs.restart", "value": "1"}])]
     if action == "charge_stop":

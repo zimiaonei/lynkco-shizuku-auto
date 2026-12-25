@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import ipaddress
+import json
+import math
 import re
 import socket
 from typing import Any, Literal
@@ -1073,3 +1075,182 @@ class RemoteControlPollRequest(BaseModel):
     @classmethod
     def _v_session_id(cls, v: str) -> str:
         return _strip_required_str(v, field_name="session_id", max_length=128)
+
+
+VALID_DEPARTURE_MODES = ("native_fallback", "cloud_only", "native_only")
+VALID_DEPARTURE_AC_MODES = ("normal", "rapid_warm", "rapid_cool")
+
+
+def default_departure_plan() -> dict[str, Any]:
+    """返回标准预约出行计划默认结构（支持原车同步 + 云端定时启动空调/加热/通风冗余）。"""
+    return {
+        "enabled": False,
+        "mode": "native_fallback",
+        "time": "07:30",
+        "days": [1, 2, 3, 4, 5],
+        "ac_enabled": True,
+        "ac_mode": "normal",
+        "temperature": 22.0,
+        "duration_min": 15,
+        "battery_warm": False,
+        "seat_heat_driver_level": 0,
+        "seat_heat_passenger_level": 0,
+        "seat_vent_driver_level": 0,
+        "seat_vent_passenger_level": 0,
+        "steering_heat": False,
+        "defrost": False,
+        "cabin_ventilation": False,
+        "notify_on_run": True,
+        "native_status": "idle",
+        "native_message": "",
+        "native_synced_at": "",
+        "cloud_fallback_active": False,
+        "last_cloud_run_date": "",
+        "last_cloud_run_at": "",
+        "last_cloud_run_status": "",
+        "last_cloud_run_summary": "",
+    }
+
+
+def load_departure_plan(raw_json: str | None) -> dict[str, Any]:
+    """安全反序列化 accounts.departure_plan_json 并与默认值合并。"""
+    plan = default_departure_plan()
+    if not raw_json or not isinstance(raw_json, str):
+        return plan
+    try:
+        parsed = json.loads(raw_json)
+    except (json.JSONDecodeError, TypeError):
+        return plan
+    if not isinstance(parsed, dict):
+        return plan
+    for key in plan:
+        if key in parsed and parsed[key] is not None:
+            plan[key] = parsed[key]
+    if not isinstance(plan["days"], list):
+        plan["days"] = [1, 2, 3, 4, 5]
+    else:
+        plan["days"] = sorted(
+            {int(d) for d in plan["days"] if isinstance(d, int) and not isinstance(d, bool) and 1 <= d <= 7}
+        )
+    if plan["mode"] not in VALID_DEPARTURE_MODES:
+        plan["mode"] = "native_fallback"
+    if plan["ac_mode"] not in VALID_DEPARTURE_AC_MODES:
+        plan["ac_mode"] = "normal"
+    return plan
+
+
+class DeparturePlanSaveRequest(BaseModel):
+    enabled: bool = False
+    mode: str = "native_fallback"
+    time: str = "07:30"
+    days: list[int] = Field(default_factory=lambda: [1, 2, 3, 4, 5])
+    ac_enabled: bool = True
+    ac_mode: str = "normal"
+    temperature: float = 22.0
+    duration_min: int = 15
+    battery_warm: bool = False
+    seat_heat_driver_level: int = 0
+    seat_heat_passenger_level: int = 0
+    seat_vent_driver_level: int = 0
+    seat_vent_passenger_level: int = 0
+    steering_heat: bool = False
+    defrost: bool = False
+    cabin_ventilation: bool = False
+    notify_on_run: bool = True
+    confirm_ack: bool = False
+
+    @field_validator("mode")
+    @classmethod
+    def _v_mode(cls, v: str) -> str:
+        cleaned = str(v or "").strip().lower()
+        if cleaned not in VALID_DEPARTURE_MODES:
+            raise ValueError(f"不支持的预约策略模式：{v}")
+        return cleaned
+
+    @field_validator("ac_mode")
+    @classmethod
+    def _v_ac_mode(cls, v: str) -> str:
+        cleaned = str(v or "").strip().lower()
+        if cleaned not in VALID_DEPARTURE_AC_MODES:
+            raise ValueError(f"不支持的空调模式：{v}")
+        return cleaned
+
+    @field_validator("time")
+    @classmethod
+    def _v_time(cls, v: str) -> str:
+        h, m = validate_custom_hhmm(v)
+        return f"{h:02d}:{m:02d}"
+
+    @field_validator("days")
+    @classmethod
+    def _v_days(cls, v: list[int]) -> list[int]:
+        out: list[int] = []
+        for item in v:
+            if isinstance(item, bool) or not isinstance(item, int) or not (1 <= item <= 7):
+                raise ValueError(f"星期选项须为 1..7 的整数：{item!r}")
+            if item not in out:
+                out.append(item)
+        return sorted(out)
+
+    @field_validator("temperature")
+    @classmethod
+    def _v_temp(cls, v: float) -> float:
+        if isinstance(v, bool) or not math.isfinite(float(v)):
+            raise ValueError("temperature 必须为合法数字")
+        fv = float(v)
+        if not (15.5 <= fv <= 30.0):
+            raise ValueError("temperature 须在 15.5 ~ 30.0°C 之间")
+        return round(fv, 1)
+
+    @field_validator("duration_min")
+    @classmethod
+    def _v_dur(cls, v: int) -> int:
+        if isinstance(v, bool) or not isinstance(v, int) or not (5 <= v <= 30):
+            raise ValueError("duration_min 须为 5 ~ 30 的整数")
+        return v
+
+    @field_validator(
+        "seat_heat_driver_level",
+        "seat_heat_passenger_level",
+        "seat_vent_driver_level",
+        "seat_vent_passenger_level",
+    )
+    @classmethod
+    def _v_seat_level(cls, v: int) -> int:
+        if isinstance(v, bool) or not isinstance(v, int) or not (0 <= v <= 3):
+            raise ValueError("座椅加热/通风档位须为 0 ~ 3 的整数")
+        return v
+
+    @model_validator(mode="after")
+    def _v_cross(self) -> "DeparturePlanSaveRequest":
+        if self.seat_heat_driver_level > 0 and self.seat_vent_driver_level > 0:
+            raise ValueError("主驾座椅不能同时开启加热和通风")
+        if self.seat_heat_passenger_level > 0 and self.seat_vent_passenger_level > 0:
+            raise ValueError("副驾座椅不能同时开启加热和通风")
+        if self.enabled:
+            if not self.days:
+                raise ValueError("启用预约出行时至少须选择一个重复星期（周一至周日）")
+            has_cloud_comfort = any(
+                (
+                    self.ac_enabled,
+                    self.seat_heat_driver_level > 0,
+                    self.seat_heat_passenger_level > 0,
+                    self.seat_vent_driver_level > 0,
+                    self.seat_vent_passenger_level > 0,
+                    self.steering_heat,
+                    self.defrost,
+                    self.cabin_ventilation,
+                )
+            )
+            has_native_item = bool(self.ac_enabled or self.battery_warm)
+            if self.mode == "cloud_only" and not has_cloud_comfort:
+                raise ValueError(
+                    "仅云端定时模式不支持单独原车电池预热，请至少开启一项空调、座椅加热/通风、方向盘加热、除霜或座舱通风"
+                )
+            if self.mode in ("native_fallback", "native_only") and not (has_cloud_comfort or has_native_item):
+                raise ValueError("启用预约出行时请至少开启一项空调、电池预热、加热、通风或除霜功能")
+        return self
+
+
+class DeparturePlanRunNowRequest(BaseModel):
+    confirm_ack: bool = False

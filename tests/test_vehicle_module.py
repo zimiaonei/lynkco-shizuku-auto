@@ -814,16 +814,22 @@ class TestVehicleModule(unittest.TestCase):
             "find_car_flash",
             "close_windows",
             "vent_windows",
+            "open_windows",
             "unlock_trunk",
             "lock_trunk",
             "climate_start",
             "climate_stop",
             "seat_heat",
+            "seat_ventilation",
             "steering_heat",
+            "cabin_ventilation",
+            "defrost",
+            "rapid_warm",
+            "rapid_cool",
             "charge_start",
             "charge_stop",
         }
-        self.assertEqual(len(actions), 14)
+        self.assertEqual(len(actions), 20)
         self.assertEqual({a["action"] for a in actions}, expected_names)
         for item in actions:
             for key in ("action", "label", "category", "risk_level", "confirm_warning", "params_schema"):
@@ -842,12 +848,18 @@ class TestVehicleModule(unittest.TestCase):
             "find_car_flash": (("RHL", "start"), ("RHL", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
             "close_windows": (("RWS", "stop"), ("RWS", "stop"), vehicle.EP_GRIC_REMOTE_CONTROL),
             "vent_windows": (("RWS", "start"), ("RWS", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "open_windows": (("RWS", "start"), ("RWS", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
             "unlock_trunk": (("RTU", "start"), ("RDU", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
             "lock_trunk": (("RTL", "start"), ("RDL", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
             "climate_start": (("RCE", "start"), ("ZAF", "S0"), vehicle.EP_GRIC_REMOTE_CONTROL),
             "climate_stop": (("RCE", "stop"), ("ZAF", "S0"), vehicle.EP_GRIC_REMOTE_CONTROL),
             "seat_heat": (("RSH", "start"), ("ZAF", "S0"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "seat_ventilation": (("RCE", "start"), ("ZAF", "S0"), vehicle.EP_GRIC_REMOTE_CONTROL),
             "steering_heat": (("RCC", "start"), ("ZAF", "S0"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "cabin_ventilation": (("RCE", "start"), ("ZAF", "S0"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "defrost": (("RCE", "start"), ("ZAF", "S0"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "rapid_warm": (("ZAF", "S0"), ("ZAF", "S0"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "rapid_cool": (("ZAF", "S0"), ("ZAF", "S0"), vehicle.EP_GRIC_REMOTE_CONTROL),
             "charge_start": (("RCS", "start"), ("RCS", "start"), vehicle.EP_GRIC_CHARGE_CONTROL),
             "charge_stop": (("RCS", "stop"), ("RCS", "stop"), vehicle.EP_GRIC_CHARGE_CONTROL),
         }
@@ -914,6 +926,8 @@ class TestVehicleModule(unittest.TestCase):
                     self.assertEqual(param_map, {"target": "window"})
                 elif action_name == "vent_windows":
                     self.assertEqual(param_map, {"target": "ventilate"})
+                elif action_name == "open_windows":
+                    self.assertEqual(param_map, {"target": "window"})
                 elif action_name == "unlock_trunk":
                     self.assertEqual(param_map, {"target": "trunk"})
                 elif action_name == "lock_trunk":
@@ -949,6 +963,38 @@ class TestVehicleModule(unittest.TestCase):
                     else:
                         self.assertEqual(param_map, {"rcc.target": "steering", "rcc.heat": "1"})
                         self.assertEqual(req_body["setting"]["operationScheduling"]["duration"], 15)
+                elif action_name == "seat_ventilation":
+                    if tsp_platform == "3":
+                        self.assertEqual(param_map, {"SV.11": True, "SV.11.level": "2", "SV.11.duration": 15})
+                        self.assertIs(param_map["SV.11"], True)
+                        self.assertIs(type(param_map["SV.11.duration"]), int)
+                    else:
+                        self.assertEqual(param_map, {"rce.conditioner": "4", "rce.level": "2", "rce.ventilation": "front-left"})
+                        self.assertEqual(req_body["setting"]["operationScheduling"]["duration"], 15)
+                elif action_name == "cabin_ventilation":
+                    if tsp_platform == "3":
+                        self.assertEqual(param_map, {"CV": True, "CV.duration": 15})
+                        self.assertIs(param_map["CV"], True)
+                        self.assertIs(type(param_map["CV.duration"]), int)
+                    else:
+                        self.assertEqual(param_map, {"rce.conditioner": "50", "rce.ventilation": "cabin"})
+                        self.assertEqual(req_body["setting"]["operationScheduling"]["duration"], 15)
+                elif action_name == "defrost":
+                    if tsp_platform == "3":
+                        self.assertEqual(param_map, {"DF": True, "DF.level": "2", "DF.duration": 15})
+                        self.assertIs(param_map["DF"], True)
+                        self.assertIs(type(param_map["DF.duration"]), int)
+                    else:
+                        self.assertEqual(param_map, {"rce.conditioner": "2"})
+                        self.assertEqual(req_body["setting"]["operationScheduling"]["duration"], 15)
+                elif action_name == "rapid_warm":
+                    self.assertEqual(param_map, {"RW": True, "RW.duration": 15})
+                    self.assertIs(param_map["RW"], True)
+                    self.assertIs(type(param_map["RW.duration"]), int)
+                elif action_name == "rapid_cool":
+                    self.assertEqual(param_map, {"RC": True, "RC.duration": 15})
+                    self.assertIs(param_map["RC"], True)
+                    self.assertIs(type(param_map["RC.duration"]), int)
                 elif action_name == "charge_start":
                     self.assertEqual(param_map, {"rcs.restart": "1"})
                 elif action_name == "charge_stop":
@@ -986,15 +1032,32 @@ class TestVehicleModule(unittest.TestCase):
         self.assertEqual(sid_sw, "ZAF")
         self.assertEqual(body_sw["command"], "S0")
         self.assertEqual(body_sw["setting"]["serviceParameters"], [{"key": "SW", "value": False}])
+        _, sid_sv_p, body_sv_p = vehicle._build_remote_control_request(
+            "seat_ventilation", {"seat": "passenger", "level": 3, "duration_min": 20}, tsp_platform="3"
+        )
+        self.assertEqual(sid_sv_p, "ZAF")
+        self.assertEqual(
+            body_sv_p["setting"]["serviceParameters"],
+            [{"key": "SV.19", "value": True}, {"key": "SV.19.level", "value": "3"}, {"key": "SV.19.duration", "value": 20}],
+        )
+        _, sid_sv_off, body_sv_off = vehicle._build_remote_control_request(
+            "seat_ventilation", {"seat": "driver", "level": 0, "duration_min": 15}, tsp_platform="3"
+        )
+        self.assertEqual(sid_sv_off, "ZAF")
+        self.assertEqual(body_sv_off["setting"]["serviceParameters"], [{"key": "SV.11", "value": False}])
 
     def test_remote_control_param_validation_and_pin_code_redaction(self) -> None:
         session = MagicMock()
         session.request.side_effect = AssertionError("invalid params must not touch network")
 
+        # 15.5°C 对齐 07 EM-P C_ZAF_9="15.5,28.5"，应为合法下限
+        norm_min = vehicle._validate_remote_control_params("climate_start", {"temperature": 15.5})
+        self.assertEqual(norm_min["temperature"], 15.5)
+
         # 未知动作与越界参数均直接抛出 ValueError
         invalid_cases = [
             ("self_destruct", None),
-            ("climate_start", {"temperature": 15.9}),
+            ("climate_start", {"temperature": 15.4}),
             ("climate_start", {"temperature": 30.1}),
             ("climate_start", {"temperature": True}),
             ("climate_start", {"duration_min": 4}),
@@ -1004,7 +1067,15 @@ class TestVehicleModule(unittest.TestCase):
             ("seat_heat", {"level": -1}),
             ("seat_heat", {"level": 4}),
             ("seat_heat", {"level": True}),
+            ("seat_ventilation", {"seat": "rear_right"}),
+            ("seat_ventilation", {"level": -1}),
+            ("seat_ventilation", {"level": 4}),
+            ("seat_ventilation", {"duration_min": 31}),
             ("steering_heat", {"enable": "yes"}),
+            ("cabin_ventilation", {"enable": 1}),
+            ("defrost", {"enable": "on"}),
+            ("rapid_warm", {"duration_min": 2}),
+            ("rapid_cool", {"enable": "false"}),
             ("lock_doors", "not_a_dict"),
         ]
         for action_name, bad_params in invalid_cases:
@@ -2485,6 +2556,326 @@ class TestVehicleModule(unittest.TestCase):
         self.assertEqual(trips_res["trips"][0]["trackPoints"][0]["latitude"], 32.040462)
         self.assertEqual(trips_res["trips"][0]["trackPoints"][0]["longitude"], 120.850174)
         self.assertEqual(trips_res["raw_data"]["list"][0]["trackPoints"][0]["latitude"], 115345664.0)
+
+    def test_new_comfort_controls_zaf_and_rce_fallbacks(self) -> None:
+        raw_vin = "L6T79999X9P555666"
+        future_exp = int(time.time()) + 86400
+        cached_jwt = _make_fake_jwt(future_exp)
+
+        def _make_session(handler):
+            sess = MagicMock()
+
+            def _req(method, url, **kwargs):
+                if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                    return _mock_resp({
+                        "code": "0",
+                        "data": [{
+                            "vin": raw_vin,
+                            "seriesCode": "L743",
+                            "tspPlatform": 3,
+                            "tboxPlatform": "1",
+                            "defaultCarFlag": True,
+                        }],
+                    })
+                if url.endswith(vehicle.EP_GRIC_REMOTE_CONTROL):
+                    return handler(json.loads((kwargs.get("data") or b"{}").decode("utf-8")))
+                raise AssertionError(f"Unexpected: {method} {url}")
+
+            sess.request.side_effect = _req
+            return sess
+
+        # 1. seat_ventilation: ZAF(S0) -> RCE(rce.ventilation.11) -> RCE(front-left) -> RSV
+        sv_seen: list[dict] = []
+
+        def _sv_handler(body: dict):
+            sv_seen.append(body)
+            if body["serviceId"] == "RSV":
+                return _mock_resp({"code": "0", "data": {"sessionId": "SID_RSV_OK"}})
+            if body["serviceId"] == "ZAF":
+                return _mock_resp({"code": "1000N001", "message": "内部错误"})
+            return _mock_resp({"code": "1000P004", "message": "参数不正确"})
+
+        sv_res = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="seat_ventilation",
+            params={"seat": "driver", "level": 2, "duration_min": 15},
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            poll_result=False,
+            session=_make_session(_sv_handler),
+        )
+        self.assertTrue(sv_res["ok"])
+        self.assertEqual(sv_res["service_id"], "RSV")
+        self.assertEqual(sv_seen[0]["serviceId"], "ZAF")
+        self.assertEqual(sv_seen[0]["command"], "S0")
+        self.assertEqual(
+            {p["key"]: p["value"] for p in sv_seen[1]["setting"]["serviceParameters"]},
+            {"rce.conditioner": "4", "rce.ventilation.11": "2"},
+        )
+        self.assertEqual(
+            {p["key"]: p["value"] for p in sv_seen[2]["setting"]["serviceParameters"]},
+            {"rce.conditioner": "4", "rce.level": "2", "rce.ventilation": "front-left"},
+        )
+
+        # 2. cabin_ventilation: ZAF(S0) x2 -> RCE(50, cabin) -> RCC(50, 0)
+        cv_seen: list[dict] = []
+
+        def _cv_handler(body: dict):
+            cv_seen.append(body)
+            if body["serviceId"] == "RCC":
+                return _mock_resp({"code": "0", "data": {"sessionId": "SID_RCC_CV"}})
+            return _mock_resp({"code": "1000N001", "message": "内部错误"})
+
+        cv_res = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="cabin_ventilation",
+            params={"enable": True, "duration_min": 15},
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            poll_result=False,
+            session=_make_session(_cv_handler),
+        )
+        self.assertTrue(cv_res["ok"])
+        self.assertEqual(cv_res["service_id"], "RCC")
+        self.assertEqual([b["serviceId"] for b in cv_seen], ["ZAF", "ZAF", "RCE", "RCC"])
+        self.assertEqual(
+            {p["key"]: p["value"] for p in cv_seen[2]["setting"]["serviceParameters"]},
+            {"rce.conditioner": "50", "rce.ventilation": "cabin"},
+        )
+        self.assertEqual(
+            {p["key"]: p["value"] for p in cv_seen[3]["setting"]["serviceParameters"]},
+            {"rcc.conditioner": "50", "rcc.ventilation": "0"},
+        )
+
+        # 3. defrost: on & off fallback ZAF(S0) -> RCE(rce.conditioner="2")
+        for en, expected_cmd in ((True, "start"), (False, "stop")):
+            df_seen: list[dict] = []
+
+            def _df_handler(body: dict, _acc=df_seen):
+                _acc.append(body)
+                if body["serviceId"] == "ZAF":
+                    return _mock_resp({"code": "1000N001", "message": "内部错误"})
+                return _mock_resp({"code": "0", "data": {"sessionId": "SID_DF"}})
+
+            df_res = vehicle.execute_gric_remote_control(
+                token=self.token,
+                device_id=self.device_id,
+                secrets=self.secrets,
+                gric_secret=self.gric_secret,
+                action="defrost",
+                params={"enable": en, "duration_min": 15},
+                cached_gric_jwt=cached_jwt,
+                cached_gric_jwt_exp=future_exp,
+                poll_result=False,
+                session=_make_session(_df_handler),
+            )
+            self.assertTrue(df_res["ok"])
+            self.assertEqual(df_res["service_id"], "RCE")
+            self.assertEqual(df_seen[0]["command"], "S0")
+            self.assertEqual(df_seen[1]["command"], expected_cmd)
+            self.assertEqual(df_seen[1]["setting"]["serviceParameters"], [{"key": "rce.conditioner", "value": "2"}])
+
+        # 4. rapid_warm / rapid_cool on & off payloads
+        for act, key in (("rapid_warm", "RW"), ("rapid_cool", "RC")):
+            _, sid_on, body_on = vehicle._build_remote_control_request(
+                act, {"enable": True, "duration_min": 10}, tsp_platform="3"
+            )
+            self.assertEqual(sid_on, "ZAF")
+            self.assertEqual(body_on["command"], "S0")
+            self.assertEqual(
+                body_on["setting"]["serviceParameters"],
+                [{"key": key, "value": True}, {"key": f"{key}.duration", "value": 10}],
+            )
+            _, sid_off, body_off = vehicle._build_remote_control_request(
+                act, {"enable": False, "duration_min": 10}, tsp_platform="3"
+            )
+            self.assertEqual(sid_off, "ZAF")
+            self.assertEqual(body_off["command"], "S0")
+            self.assertEqual(body_off["setting"]["serviceParameters"], [{"key": key, "value": False}])
+
+        # 5. parse_gric_vehicle_status new climate active flags
+        parsed = vehicle.parse_gric_vehicle_status({
+            "vehicleStatus": {
+                "additionalVehicleStatus": {
+                    "climateStatus": {
+                        "rapidWarmingActive": True,
+                        "rapidCoolingActive": False,
+                        "cabinVentilationActive": "1",
+                    }
+                }
+            }
+        })
+        self.assertIs(parsed["climate"]["rapid_warm_active"], True)
+        self.assertIs(parsed["climate"]["rapid_cool_active"], False)
+        self.assertIs(parsed["climate"]["cabin_vent_active"], True)
+
+    def test_set_gric_travel_plan_v1_v2_zao_fallback_and_validation(self) -> None:
+        # 1. 参数校验（零触网）
+        for bad_kwargs in (
+            {"enabled": True, "departure_time": "25:00", "days": [1]},
+            {"enabled": True, "departure_time": "7:30", "days": [1]},
+            {"enabled": True, "departure_time": "07:30", "days": []},
+            {"enabled": True, "departure_time": "07:30", "days": [0]},
+            {"enabled": True, "departure_time": "07:30", "days": [True]},
+        ):
+            with self.assertRaises(ValueError, msg=f"bad_kwargs={bad_kwargs!r}"):
+                vehicle.build_gric_travel_plan_payload(**bad_kwargs)
+            with self.assertRaises(ValueError, msg=f"v2 bad_kwargs={bad_kwargs!r}"):
+                vehicle.build_gric_travel_plan_v2_payload(**bad_kwargs)
+
+        payload_on = vehicle.build_gric_travel_plan_payload(
+            enabled=True,
+            departure_time="07:30",
+            days=[5, 1, 3, 1],
+            ac_enabled=True,
+            battery_warm=True,
+        )
+        self.assertEqual(payload_on["command"], "start")
+        self.assertEqual(payload_on["ac"], "true")
+        self.assertEqual(payload_on["bw"], "1")
+        self.assertEqual(len(payload_on["scheduleList"]), 7)
+        active_days = [int(it["day"]) for it in payload_on["scheduleList"] if it["timerActivation"] == "1"]
+        self.assertEqual(active_days, [1, 3, 5])
+        self.assertTrue(all(it["startTime"] == "07:30" for it in payload_on["scheduleList"]))
+
+        payload_v2 = vehicle.build_gric_travel_plan_v2_payload(
+            enabled=True,
+            departure_time="07:30",
+            days=[5, 1, 3, 1],
+            ac_enabled=True,
+            temperature=23.5,
+            duration_min=20,
+            battery_warm=True,
+            seat_heat_driver_level=2,
+            seat_vent_passenger_level=1,
+            steering_heat=True,
+        )
+        self.assertEqual(payload_v2["serviceId"], "ZAO")
+        self.assertEqual(payload_v2["command"], "start")
+        s2 = payload_v2["setting"]
+        self.assertEqual(s2["sts"], 1)
+        self.assertEqual(s2["preHeatSts"], 1)
+        self.assertEqual(s2["csSetting"], {"sts": 1, "temp": "23.5", "duration": 20})
+        self.assertEqual(s2["heatSettings"], [{"sts": 1, "location": "11", "level": 2, "duration": 20}])
+        self.assertEqual(s2["ventiSettings"], [{"sts": 1, "location": "19", "level": 1, "duration": 20}])
+        self.assertEqual(s2["whlSetting"], {"sts": 1, "duration": 20, "level": 3})
+        self.assertEqual([c["day"] for c in s2["cycleTimes"] if c["sts"] == 1], [1, 3, 5])
+        self.assertTrue(all(c["time"] == "07:30:00" for c in s2["cycleTimes"]))
+
+        raw_vin = "L6T79999X9P444333"
+        future_exp = int(time.time()) + 86400
+        cached_jwt = _make_fake_jwt(future_exp)
+
+        # 2. v1.0 返回非 JSON 404 HTML -> 自动回退 v2.0 (ZAO) 成功
+        calls_fb: list[tuple[str, dict]] = []
+        sess_fb = MagicMock()
+
+        def _req_fb(method, url, **kwargs):
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({"code": "0", "data": [{"vin": raw_vin, "seriesCode": "L743", "defaultCarFlag": True}]})
+            if vehicle.EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V1 in url:
+                calls_fb.append(("v1", json.loads((kwargs.get("data") or b"{}").decode("utf-8"))))
+                html_resp = MagicMock()
+                html_resp.status_code = 404
+                html_resp.headers = {"content-type": "text/html"}
+                html_resp.text = "<h1>404 Not Found</h1>"
+                html_resp.json.side_effect = ValueError("No JSON")
+                return html_resp
+            if vehicle.EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V2 in url:
+                calls_fb.append(("v2", json.loads((kwargs.get("data") or b"{}").decode("utf-8"))))
+                return _mock_resp({"code": "0", "data": {"ok": True}})
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        sess_fb.request.side_effect = _req_fb
+        res_fb = vehicle.set_gric_travel_plan(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            enabled=True,
+            departure_time="08:00",
+            days=[1, 2, 3, 4, 5],
+            ac_enabled=True,
+            temperature=21.5,
+            duration_min=15,
+            battery_warm=False,
+            seat_heat_driver_level=2,
+            steering_heat=True,
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            session=sess_fb,
+        )
+        self.assertTrue(res_fb["ok"])
+        self.assertEqual([c[0] for c in calls_fb], ["v1", "v2"])
+        self.assertIn("scheduleList", calls_fb[0][1])
+        self.assertEqual(calls_fb[1][1]["serviceId"], "ZAO")
+        self.assertEqual(calls_fb[1][1]["setting"]["heatSettings"][0]["location"], "11")
+        self.assertEqual(calls_fb[1][1]["setting"]["whlSetting"]["sts"], 1)
+        self.assertEqual(res_fb["endpoint"], vehicle.EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V2)
+
+        # 3. v1/v2 双失败时返回清晰合并错误摘要
+        sess_fail = MagicMock()
+
+        def _req_both_fail(method, url, **kwargs):
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({"code": "0", "data": [{"vin": raw_vin, "seriesCode": "L743", "defaultCarFlag": True}]})
+            if vehicle.EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V1 in url:
+                return _mock_resp({"code": "1000P004", "message": "v1 bad"}, status_code=400)
+            if vehicle.EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V2 in url:
+                return _mock_resp({"code": "1000N001", "message": "v2 err"}, status_code=400)
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        sess_fail.request.side_effect = _req_both_fail
+        res_both_fail = vehicle.set_gric_travel_plan(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            enabled=True,
+            departure_time="08:00",
+            days=[1],
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            session=sess_fail,
+        )
+        self.assertFalse(res_both_fail["ok"])
+        self.assertIn("v1:", res_both_fail["message"])
+        self.assertIn("v2:", res_both_fail["message"])
+
+        # 4. enabled=False 下发 command="stop" 且全部 timerActivation="0"
+        calls_off: list[dict] = []
+        sess_off = MagicMock()
+
+        def _req_off(method, url, **kwargs):
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({"code": "0", "data": [{"vin": raw_vin, "seriesCode": "L743", "defaultCarFlag": True}]})
+            if vehicle.EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V1 in url:
+                calls_off.append(json.loads((kwargs.get("data") or b"{}").decode("utf-8")))
+                return _mock_resp({"code": "0", "data": {"ok": True}})
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        sess_off.request.side_effect = _req_off
+        res_off = vehicle.set_gric_travel_plan(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            enabled=False,
+            departure_time="08:00",
+            days=[],
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            session=sess_off,
+        )
+        self.assertTrue(res_off["ok"])
+        self.assertEqual(calls_off[0]["command"], "stop")
+        self.assertTrue(all(it["timerActivation"] == "0" for it in calls_off[0]["scheduleList"]))
 
 
 if __name__ == "__main__":

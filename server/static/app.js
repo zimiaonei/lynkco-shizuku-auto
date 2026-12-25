@@ -52,6 +52,8 @@
     rcDisclaimerRemaining: 0,
     rcPendingAction: null,
     rcLastSessionId: "",
+    depDirty: false,
+    savedDeparturePlan: null,
   };
 
   /* ---------- Utilities & Safe DOM Helpers ---------- */
@@ -1295,6 +1297,9 @@
       if (hasVal(cli.ac_on ?? cli.air_blower_active)) addKv(cliDl, "空调 / 鼓风机", fmtBool(cli.ac_on ?? cli.air_blower_active, "开启", "关闭"));
       if (hasVal(cli.pre_climate_active)) addKv(cliDl, "预调节空调", fmtBool(cli.pre_climate_active, "运行中", "关闭"));
       if (hasVal(cli.defrost_active)) addKv(cliDl, "除霜除雾", fmtBool(cli.defrost_active, "开启", "关闭"));
+      if (hasVal(cli.cabin_vent_active)) addKv(cliDl, "座舱通风", fmtBool(cli.cabin_vent_active, "开启", "关闭"));
+      if (hasVal(cli.rapid_warm_active)) addKv(cliDl, "极速升温", fmtBool(cli.rapid_warm_active, "运行中", "关闭"));
+      if (hasVal(cli.rapid_cool_active)) addKv(cliDl, "极速降温", fmtBool(cli.rapid_cool_active, "运行中", "关闭"));
       if (hasVal(cli.seat_heat_active) || hasVal(cli.seat_heat_level)) {
         addKv(cliDl, "座椅加热", `${fmtBool(cli.seat_heat_active, "开", "关")}${hasVal(cli.seat_heat_level) ? ` · ${cli.seat_heat_level} 档` : ""}`);
       }
@@ -2801,26 +2806,35 @@
         summary: `目标温度 ${temperature}°C · 持续 ${duration_min} 分钟`,
       };
     }
-    if (a === "seat_heat") {
+    if (a === "seat_heat" || a === "seat_ventilation") {
       const seatEl = document.getElementById("rc-param-seat");
       const lvlEl = document.getElementById("rc-param-seat-level");
       const durEl = document.getElementById("rc-param-duration");
       const seat = seatEl ? seatEl.value : "driver";
       const level = lvlEl ? Number(lvlEl.value) : 2;
       const duration_min = durEl ? Number(durEl.value || 15) : 15;
+      const funcLabel = a === "seat_ventilation" ? "通风" : "加热";
       return {
         params: { seat, level, duration_min },
-        summary: `${seat === "passenger" ? "副驾座椅" : "主驾座椅"} · ${level} 档${level === 0 ? "（关闭）" : ` · 持续 ${duration_min} 分钟`}`,
+        summary: `${seat === "passenger" ? "副驾座椅" : "主驾座椅"}${funcLabel} · ${level} 档${level === 0 ? "（关闭）" : ` · 持续 ${duration_min} 分钟`}`,
       };
     }
-    if (a === "steering_heat") {
+    if (a === "steering_heat" || a === "cabin_ventilation" || a === "defrost" || a === "rapid_warm" || a === "rapid_cool") {
       const stEl = document.getElementById("rc-param-steering-enable");
       const durEl = document.getElementById("rc-param-duration");
       const enable = stEl ? stEl.value === "true" : true;
       const duration_min = durEl ? Number(durEl.value || 15) : 15;
+      const labelMap = {
+        steering_heat: "方向盘加热",
+        cabin_ventilation: "座舱通风",
+        defrost: "前风挡除霜",
+        rapid_warm: "极速升温",
+        rapid_cool: "极速降温",
+      };
+      const fnName = labelMap[a] || actionObj.label || a;
       return {
         params: { enable, duration_min },
-        summary: enable ? `开启方向盘加热 · 持续 ${duration_min} 分钟` : "关闭方向盘加热",
+        summary: enable ? `开启${fnName} · 持续 ${duration_min} 分钟` : `关闭${fnName}`,
       };
     }
     return { params: {}, summary: "" };
@@ -2835,6 +2849,7 @@
     const warnEl = document.getElementById("rc-confirm-warning");
     const paramsEl = document.getElementById("rc-confirm-params");
     const errEl = document.getElementById("rc-confirm-error");
+    const submitBtn = document.getElementById("btn-rc-confirm-submit");
     const [riskText, riskCls] = riskBadgeMeta(actionObj.risk_level);
 
     if (riskBadge) {
@@ -2843,6 +2858,7 @@
     }
     if (labelEl) labelEl.textContent = actionObj.label || actionObj.action;
     if (warnEl) warnEl.textContent = actionObj.confirm_warning || "即将向车辆发送远程物理控制指令，请确认周边环境安全。";
+    if (submitBtn) submitBtn.textContent = "确认发送指令";
     if (paramsEl) {
       if (summary) {
         paramsEl.hidden = false;
@@ -2962,13 +2978,18 @@
         };
 
         pBar.append(
-          makeNumField("rc-param-temp", "空调温度(°C)", 16, 30, 0.5, savedParamValues.temp),
+          makeNumField("rc-param-temp", "空调温度(°C)", 15.5, 30, 0.5, savedParamValues.temp),
           makeNumField("rc-param-duration", "运行时长(分)", 5, 30, 1, savedParamValues.duration),
-          makeSelField("rc-param-seat", "加热座椅", [["driver", "主驾"], ["passenger", "副驾"]], savedParamValues.seat),
-          makeSelField("rc-param-seat-level", "加热档位", [[0, "0(关)"], [1, "1档"], [2, "2档"], [3, "3档"]], savedParamValues.seatLevel),
-          makeSelField("rc-param-steering-enable", "方向盘加热", [["true", "开启"], ["false", "关闭"]], savedParamValues.steeringEnable)
+          makeSelField("rc-param-seat", "目标座椅", [["driver", "主驾"], ["passenger", "副驾"]], savedParamValues.seat),
+          makeSelField("rc-param-seat-level", "座椅档位", [[0, "0档(关闭)"], [1, "1档"], [2, "2档"], [3, "3档"]], savedParamValues.seatLevel),
+          makeSelField("rc-param-steering-enable", "开关模式", [["true", "开启"], ["false", "关闭"]], savedParamValues.steeringEnable)
         );
         card.append(pBar);
+        const paramHint = document.createElement("p");
+        paramHint.className = "hint";
+        paramHint.style.margin = "0.2rem 0 0.55rem";
+        paramHint.textContent = "座椅档位选「0档(关闭)」可关闭对应座椅加热/通风；「开关模式」选「关闭」可关闭方向盘加热、座舱通风、除霜与极速升/降温。";
+        card.append(paramHint);
       }
 
       const row = document.createElement("div");
@@ -2985,6 +3006,147 @@
       card.append(row);
       grid.append(card);
     }
+  }
+
+  function syncDepartureFormFieldStates() {
+    const acEnabled = Boolean(document.getElementById("rc-dep-ac-enabled")?.checked);
+    const acModeEl = document.getElementById("rc-dep-ac-mode");
+    const tempEl = document.getElementById("rc-dep-temp");
+    const acMode = acModeEl ? String(acModeEl.value || "normal") : "normal";
+    if (acModeEl) acModeEl.disabled = !acEnabled;
+    if (tempEl) tempEl.disabled = !acEnabled || acMode === "rapid_warm" || acMode === "rapid_cool";
+  }
+
+  function summarizeDepartureCloudActions(plan) {
+    if (!plan || typeof plan !== "object") return [];
+    const items = [];
+    if (plan.ac_enabled) {
+      const m = String(plan.ac_mode || "normal");
+      if (m === "rapid_warm") items.push("极速升温");
+      else if (m === "rapid_cool") items.push("极速降温");
+      else items.push(`远程空调 ${Number(plan.temperature ?? 22).toFixed(1)}°C`);
+    }
+    const shD = Number(plan.seat_heat_driver_level || 0);
+    const shP = Number(plan.seat_heat_passenger_level || 0);
+    const svD = Number(plan.seat_vent_driver_level || 0);
+    const svP = Number(plan.seat_vent_passenger_level || 0);
+    if (shD > 0) items.push(`主驾座椅加热 ${shD}档`);
+    if (shP > 0) items.push(`副驾座椅加热 ${shP}档`);
+    if (svD > 0) items.push(`主驾座椅通风 ${svD}档`);
+    if (svP > 0) items.push(`副驾座椅通风 ${svP}档`);
+    if (plan.steering_heat) items.push("方向盘加热");
+    if (plan.defrost) items.push("前风挡除霜");
+    if (plan.cabin_ventilation) items.push("座舱通风");
+    return items;
+  }
+
+  function renderDeparturePlan(plan) {
+    if (!plan || typeof plan !== "object") return;
+    if (!state.depDirty) {
+      state.savedDeparturePlan = { ...plan };
+    }
+    const nativePill = document.getElementById("rc-dep-native-pill");
+    const cloudPill = document.getElementById("rc-dep-cloud-pill");
+    const statusText = document.getElementById("rc-dep-status-text");
+
+    const nStatus = String(plan.native_status || "idle");
+    if (nativePill) {
+      if (nStatus === "synced") {
+        nativePill.className = "pill pill-success";
+        nativePill.textContent = "原车已同步";
+      } else if (nStatus === "failed") {
+        nativePill.className = "pill pill-warning";
+        nativePill.textContent = "原车不可用";
+      } else if (nStatus === "skipped") {
+        nativePill.className = "pill";
+        nativePill.textContent = "原车已跳过";
+      } else if (nStatus === "disabled") {
+        nativePill.className = "pill";
+        nativePill.textContent = "原车已关闭";
+      } else {
+        nativePill.className = "pill";
+        nativePill.textContent = "原车未同步";
+      }
+    }
+    if (cloudPill) {
+      if (plan.enabled && plan.cloud_fallback_active) {
+        cloudPill.className = "pill pill-brand";
+        cloudPill.textContent = `云端冗余生效 · ${plan.time || "07:30"}`;
+      } else if (plan.enabled && !plan.cloud_fallback_active) {
+        cloudPill.className = "pill";
+        cloudPill.textContent = "云端待命";
+      } else {
+        cloudPill.className = "pill";
+        cloudPill.textContent = "云端未启用";
+      }
+    }
+    if (statusText) {
+      const parts = [];
+      if (plan.native_message) parts.push(`原车状态：${plan.native_message}`);
+      if (plan.last_cloud_run_at || plan.last_cloud_run_summary) {
+        const at = plan.last_cloud_run_at ? `${formatIsoShort(plan.last_cloud_run_at)} ` : "";
+        parts.push(`最近云端执行：${at}${plan.last_cloud_run_summary || plan.last_cloud_run_status || ""}`);
+      }
+      statusText.textContent = parts.join(" · ") || "尚未同步预约出行计划。";
+    }
+
+    if (state.depDirty) {
+      syncDepartureFormFieldStates();
+      return;
+    }
+    const setChk = (id, val) => { const el = document.getElementById(id); if (el) el.checked = Boolean(val); };
+    const setVal = (id, val) => { const el = document.getElementById(id); if (el) el.value = String(val); };
+    setChk("rc-dep-enabled", plan.enabled);
+    setVal("rc-dep-mode", plan.mode || "native_fallback");
+    setVal("rc-dep-time", plan.time || "07:30");
+    setVal("rc-dep-duration", plan.duration_min ?? 15);
+    setVal("rc-dep-ac-mode", plan.ac_mode || "normal");
+    setVal("rc-dep-temp", plan.temperature ?? 22);
+    setVal("rc-dep-sh-d", plan.seat_heat_driver_level ?? 0);
+    setVal("rc-dep-sv-d", plan.seat_vent_driver_level ?? 0);
+    setVal("rc-dep-sh-p", plan.seat_heat_passenger_level ?? 0);
+    setVal("rc-dep-sv-p", plan.seat_vent_passenger_level ?? 0);
+    setChk("rc-dep-ac-enabled", plan.ac_enabled !== false);
+    setChk("rc-dep-bw", plan.battery_warm);
+    setChk("rc-dep-sw", plan.steering_heat);
+    setChk("rc-dep-df", plan.defrost);
+    setChk("rc-dep-cv", plan.cabin_ventilation);
+    setChk("rc-dep-notify", plan.notify_on_run !== false);
+    const activeDays = new Set(Array.isArray(plan.days) ? plan.days.map((d) => Number(d)) : [1, 2, 3, 4, 5]);
+    document.querySelectorAll('#rc-dep-days input[type="checkbox"]').forEach((cb) => {
+      cb.checked = activeDays.has(Number(cb.value));
+    });
+    syncDepartureFormFieldStates();
+  }
+
+  function collectDeparturePlanPayload() {
+    const getChk = (id) => Boolean(document.getElementById(id)?.checked);
+    const getVal = (id, dflt) => document.getElementById(id)?.value ?? dflt;
+    const days = [];
+    document.querySelectorAll('#rc-dep-days input[type="checkbox"]:checked').forEach((cb) => {
+      const n = Number(cb.value);
+      if (Number.isInteger(n) && n >= 1 && n <= 7) days.push(n);
+    });
+    return {
+      enabled: getChk("rc-dep-enabled"),
+      mode: String(getVal("rc-dep-mode", "native_fallback")),
+      time: String(getVal("rc-dep-time", "07:30")),
+      days,
+      ac_enabled: getChk("rc-dep-ac-enabled"),
+      ac_mode: String(getVal("rc-dep-ac-mode", "normal")),
+      temperature: Number(getVal("rc-dep-temp", 22)),
+      duration_min: Number(getVal("rc-dep-duration", 15)),
+      battery_warm: getChk("rc-dep-bw"),
+      seat_heat_driver_level: Number(getVal("rc-dep-sh-d", 0)),
+      seat_vent_driver_level: Number(getVal("rc-dep-sv-d", 0)),
+      seat_heat_passenger_level: Number(getVal("rc-dep-sh-p", 0)),
+      seat_vent_passenger_level: Number(getVal("rc-dep-sv-p", 0)),
+      steering_heat: getChk("rc-dep-sw"),
+      defrost: getChk("rc-dep-df"),
+      cabin_ventilation: getChk("rc-dep-cv"),
+      notify_on_run: getChk("rc-dep-notify"),
+      confirm_ack: true,
+    };
   }
 
   function renderRemoteControlPanel(acc) {
@@ -3020,7 +3182,10 @@
       }
       if (disabledHint) disabledHint.hidden = userEnabled;
       if (controlsArea) controlsArea.hidden = !userEnabled;
-      if (userEnabled) renderRemoteControlActions(rc.actions || []);
+      if (userEnabled) {
+        renderRemoteControlActions(rc.actions || []);
+        renderDeparturePlan(rc.departure_plan || null);
+      }
     }
 
     // 个人端到端加密控车记录
@@ -4702,6 +4867,11 @@
     // Remote Control secondary confirmation modal & execution
     const rcConfirmDialog = document.getElementById("rc-confirm-dialog");
     wireDialogAnimatedCancel(rcConfirmDialog);
+    if (rcConfirmDialog) {
+      rcConfirmDialog.addEventListener("close", () => {
+        state.rcPendingAction = null;
+      });
+    }
     const rcConfirmCancel = document.getElementById("btn-rc-confirm-cancel");
     if (rcConfirmCancel && rcConfirmDialog) {
       rcConfirmCancel.addEventListener("click", () => {
@@ -4720,6 +4890,22 @@
         const pinInput = document.getElementById("rc-pin-code");
         const pinCode = pinInput ? pinInput.value.trim() : "";
         try {
+          if (pending.customEndpoint) {
+            const res = await apiFetch(pending.customEndpoint, {
+              method: "POST",
+              body: JSON.stringify(pending.customBody || { confirm_ack: true }),
+            });
+            state.rcPendingAction = null;
+            await closeDialogSmooth(rcConfirmDialog);
+            if (res.departure_plan) {
+              state.depDirty = false;
+              state.savedDeparturePlan = { ...res.departure_plan };
+              renderDeparturePlan(res.departure_plan);
+            }
+            showToast(res.message || res.summary || "操作已完成", res.ok ? "success" : "warning");
+            await refreshSessionAndPublic();
+            return;
+          }
           const res = await apiFetch("/api/account/vehicle/control/execute", {
             method: "POST",
             body: JSON.stringify({
@@ -4765,6 +4951,118 @@
         } finally {
           rcPollBtn.disabled = false;
         }
+      });
+    }
+
+    // Departure plan dirty tracking, mutual exclusion (heat vs vent), save & run-now
+    const depCard = document.getElementById("rc-departure-card");
+    if (depCard) {
+      depCard.querySelectorAll("input, select").forEach((el) => {
+        el.addEventListener("change", () => {
+          state.depDirty = true;
+          if (el.id === "rc-dep-sh-d" && Number(el.value) > 0) {
+            const sv = document.getElementById("rc-dep-sv-d");
+            if (sv) sv.value = "0";
+          } else if (el.id === "rc-dep-sv-d" && Number(el.value) > 0) {
+            const sh = document.getElementById("rc-dep-sh-d");
+            if (sh) sh.value = "0";
+          } else if (el.id === "rc-dep-sh-p" && Number(el.value) > 0) {
+            const sv = document.getElementById("rc-dep-sv-p");
+            if (sv) sv.value = "0";
+          } else if (el.id === "rc-dep-sv-p" && Number(el.value) > 0) {
+            const sh = document.getElementById("rc-dep-sh-p");
+            if (sh) sh.value = "0";
+          }
+          syncDepartureFormFieldStates();
+        });
+      });
+    }
+    const depSaveBtn = document.getElementById("btn-rc-dep-save");
+    if (depSaveBtn) {
+      depSaveBtn.addEventListener("click", () => {
+        const body = collectDeparturePlanPayload();
+        if (!/^\d{2}:\d{2}$/.test(body.time)) {
+          showToast("请选择合法的出发时刻（HH:MM）", "warning");
+          return;
+        }
+        const cloudItems = summarizeDepartureCloudActions(body);
+        const hasNativeItem = Boolean(body.ac_enabled || body.battery_warm);
+        if (body.enabled) {
+          if (!body.days.length) {
+            showToast("启用预约出行时请至少选择一个重复星期", "warning");
+            return;
+          }
+          if (body.mode === "cloud_only" && !cloudItems.length) {
+            showToast("仅云端定时模式不支持单独原车电池预热，请至少开启一项空调、加热、通风或除霜功能", "warning");
+            return;
+          }
+          if ((body.mode === "native_fallback" || body.mode === "native_only") && !cloudItems.length && !hasNativeItem) {
+            showToast("启用预约出行时请至少开启一项空调、电池预热、加热、通风或除霜功能", "warning");
+            return;
+          }
+        }
+        const modeLabel =
+          body.mode === "cloud_only"
+            ? "仅云端定时启动"
+            : body.mode === "native_only"
+            ? "仅原车预约接口"
+            : "优先原车，不可用自动云端兜底";
+        const actionSummary = cloudItems.length ? cloudItems.join("、") : (body.battery_warm ? "仅原车电池预热" : "无");
+        const summary = `${body.enabled ? "启用" : "关闭"} · ${body.time} · ${modeLabel} · 星期 ${body.days.join(",") || "无"} · 动作：${actionSummary}`;
+        state.rcPendingAction = {
+          customEndpoint: "/api/account/vehicle/departure-plan",
+          customBody: body,
+        };
+        const dlg = document.getElementById("rc-confirm-dialog");
+        const riskBadge = document.getElementById("rc-confirm-risk-badge");
+        const labelEl = document.getElementById("rc-confirm-action-label");
+        const warnEl = document.getElementById("rc-confirm-warning");
+        const paramsEl = document.getElementById("rc-confirm-params");
+        const errEl = document.getElementById("rc-confirm-error");
+        const submitBtn = document.getElementById("btn-rc-confirm-submit");
+        if (riskBadge) { riskBadge.className = "pill rc-risk-medium"; riskBadge.textContent = "中风险"; }
+        if (labelEl) labelEl.textContent = "保存并同步预约出行计划";
+        if (warnEl) warnEl.textContent = "将向原车同步预约出行计划；若原车接口不可用且处于兜底模式，服务端将在设定时刻自动启动所选空调/加热/通风/除霜功能。";
+        if (paramsEl) { paramsEl.hidden = false; paramsEl.textContent = `计划参数：${summary}`; }
+        if (submitBtn) submitBtn.textContent = "确认保存并同步";
+        if (errEl) errEl.hidden = true;
+        if (dlg && !dlg.open) dlg.showModal();
+      });
+    }
+    const depRunNowBtn = document.getElementById("btn-rc-dep-run-now");
+    if (depRunNowBtn) {
+      depRunNowBtn.addEventListener("click", () => {
+        if (state.depDirty) {
+          showToast("当前表单有未保存修改，请先点击「保存并同步预约出行」再试跑", "warning");
+          return;
+        }
+        const saved = state.savedDeparturePlan;
+        const savedItems = summarizeDepartureCloudActions(saved);
+        if (!savedItems.length) {
+          showToast("当前已保存的预约出行未勾选任何云端可执行舒适项，请先勾选并保存", "warning");
+          return;
+        }
+        state.rcPendingAction = {
+          customEndpoint: "/api/account/vehicle/departure-plan/run-now",
+          customBody: { confirm_ack: true },
+        };
+        const dlg = document.getElementById("rc-confirm-dialog");
+        const riskBadge = document.getElementById("rc-confirm-risk-badge");
+        const labelEl = document.getElementById("rc-confirm-action-label");
+        const warnEl = document.getElementById("rc-confirm-warning");
+        const paramsEl = document.getElementById("rc-confirm-params");
+        const errEl = document.getElementById("rc-confirm-error");
+        const submitBtn = document.getElementById("btn-rc-confirm-submit");
+        if (riskBadge) { riskBadge.className = "pill rc-risk-medium"; riskBadge.textContent = "中风险"; }
+        if (labelEl) labelEl.textContent = "立即试跑一次云端出发准备";
+        if (warnEl) warnEl.textContent = "将按已保存的预约出行舒适项顺序向车辆下发指令，请确认周边环境安全（手动试跑不会占用今日定时触发机会）。";
+        if (paramsEl) {
+          paramsEl.hidden = false;
+          paramsEl.textContent = `已保存动作（持续 ${saved?.duration_min ?? 15} 分钟）：${savedItems.join("、")}`;
+        }
+        if (submitBtn) submitBtn.textContent = "确认立即试跑";
+        if (errEl) errEl.hidden = true;
+        if (dlg && !dlg.open) dlg.showModal();
       });
     }
 

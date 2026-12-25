@@ -41,6 +41,7 @@ from server.legal import (
 )
 from server.models import (
     AccountSettingsUpdateRequest,
+    load_departure_plan,
     validate_bark_icon,
     validate_bark_key,
     validate_password,
@@ -518,6 +519,7 @@ class AccountService:
                 "user_enabled": rc_user_enabled,
                 "ready": rc_ready,
                 "actions": list_remote_control_actions(),
+                "departure_plan": load_departure_plan(row.get("departure_plan_json")),
             },
             "gric_configured": gric_configured,
             "auto_refresh_vehicle": bool(row.get("auto_refresh_vehicle") or 0),
@@ -1227,6 +1229,7 @@ class AccountService:
                     vehicle_snapshot_enc = '',
                     vehicle_snapshot_json = '',
                     remote_control_logs_enc = '',
+                    departure_plan_json = '',
                     last_vehicle_check_at = NULL,
                     last_vehicle_check_status = NULL,
                     status = ?,

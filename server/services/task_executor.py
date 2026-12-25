@@ -32,6 +32,8 @@ from server.crypto import (
     unseal_user_vault_data,
 )
 from server.db import Database
+from server.legal import REMOTE_CONTROL_DISCLAIMER_VERSION
+from server.models import DeparturePlanSaveRequest, default_departure_plan, load_departure_plan
 from server.services.app_secrets import AppSecretsService
 from server.services.errors import (
     NOTIFY_CONFIG_COLUMN,
@@ -54,6 +56,7 @@ from src.lynkco.vehicle import (
     fetch_gric_trip_trackpoints,
     fetch_vehicle_and_profile_snapshot,
     poll_gric_remote_control_result,
+    set_gric_travel_plan,
 )
 from src.lynkco.notify import (
     _extract_growth,
@@ -68,6 +71,42 @@ from src.lynkco.sign import LynkCoSignClient
 
 _RUN_LOGS_RETENTION = 30
 _REMOTE_CONTROL_LOGS_RETENTION = 30
+
+
+def _build_departure_cloud_actions(plan: Mapping[str, Any]) -> list[tuple[str, dict[str, Any], str]]:
+    """根据预约出行配置构造云端定时舒适控制动作序列（空调/极速升/降温、座椅加热/通风、方向盘加热、除霜、座舱通风）。"""
+    dur = int(plan.get("duration_min") or 15)
+    temp = float(plan.get("temperature") or 22.0)
+    actions: list[tuple[str, dict[str, Any], str]] = []
+    if plan.get("ac_enabled"):
+        ac_mode = str(plan.get("ac_mode") or "normal")
+        if ac_mode == "rapid_warm":
+            actions.append(("rapid_warm", {"enable": True, "duration_min": dur}, "极速升温"))
+        elif ac_mode == "rapid_cool":
+            actions.append(("rapid_cool", {"enable": True, "duration_min": dur}, "极速降温"))
+        else:
+            actions.append(("climate_start", {"temperature": temp, "duration_min": dur}, f"远程空调 {temp:.1f}°C"))
+    for col, seat, label in (
+        ("seat_heat_driver_level", "driver", "主驾座椅加热"),
+        ("seat_heat_passenger_level", "passenger", "副驾座椅加热"),
+    ):
+        lv = int(plan.get(col) or 0)
+        if lv > 0:
+            actions.append(("seat_heat", {"seat": seat, "level": lv, "duration_min": dur}, f"{label} {lv}档"))
+    for col, seat, label in (
+        ("seat_vent_driver_level", "driver", "主驾座椅通风"),
+        ("seat_vent_passenger_level", "passenger", "副驾座椅通风"),
+    ):
+        lv = int(plan.get(col) or 0)
+        if lv > 0:
+            actions.append(("seat_ventilation", {"seat": seat, "level": lv, "duration_min": dur}, f"{label} {lv}档"))
+    if plan.get("steering_heat"):
+        actions.append(("steering_heat", {"enable": True, "duration_min": dur}, "方向盘加热"))
+    if plan.get("defrost"):
+        actions.append(("defrost", {"enable": True, "duration_min": dur}, "前风挡除霜"))
+    if plan.get("cabin_ventilation"):
+        actions.append(("cabin_ventilation", {"enable": True, "duration_min": dur}, "座舱通风"))
+    return actions
 _RETRY_DELAY_SEC = 1800
 _COUPON_SEEN_LIMIT = 200
 _COUPON_LAST_CLAIMED_LIMIT = 10
@@ -3953,3 +3992,422 @@ class TaskExecutor:
             ),
         )
         return clean_res
+
+    async def save_and_sync_departure_plan(
+        self,
+        account_id: str,
+        plan_req: DeparturePlanSaveRequest,
+    ) -> dict[str, Any]:
+        """保存预约出行计划：优先尝试原车 setTravelPlan 接口，不可用时自动激活云端定时舒适控制冗余。"""
+        now_dt = self._now_dt()
+        now_iso = now_dt.isoformat()
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT departure_plan_json FROM accounts WHERE id = ?",
+                (account_id,),
+            ).fetchone()
+        if row is None:
+            raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
+        prev_plan = load_departure_plan(row["departure_plan_json"])
+
+        plan: dict[str, Any] = {
+            **prev_plan,
+            "enabled": bool(plan_req.enabled),
+            "mode": str(plan_req.mode),
+            "time": str(plan_req.time),
+            "days": list(plan_req.days),
+            "ac_enabled": bool(plan_req.ac_enabled),
+            "ac_mode": str(plan_req.ac_mode),
+            "temperature": float(plan_req.temperature),
+            "duration_min": int(plan_req.duration_min),
+            "battery_warm": bool(plan_req.battery_warm),
+            "seat_heat_driver_level": int(plan_req.seat_heat_driver_level),
+            "seat_heat_passenger_level": int(plan_req.seat_heat_passenger_level),
+            "seat_vent_driver_level": int(plan_req.seat_vent_driver_level),
+            "seat_vent_passenger_level": int(plan_req.seat_vent_passenger_level),
+            "steering_heat": bool(plan_req.steering_heat),
+            "defrost": bool(plan_req.defrost),
+            "cabin_ventilation": bool(plan_req.cabin_ventilation),
+            "notify_on_run": bool(plan_req.notify_on_run),
+        }
+        if prev_plan.get("time") != plan["time"]:
+            plan["last_cloud_run_date"] = ""
+
+        native_synced = False
+        try_native_write = (
+            (plan["enabled"] and plan["mode"] in ("native_fallback", "native_only"))
+            or (
+                not plan["enabled"]
+                and (
+                    prev_plan.get("native_status") == "synced"
+                    or plan["mode"] in ("native_fallback", "native_only")
+                )
+            )
+        )
+
+        if not plan["enabled"]:
+            plan["cloud_fallback_active"] = False
+            if try_native_write:
+                try:
+                    _, n_res, _ = await self._run_gric_account_operation(
+                        account_id,
+                        action_label="关闭原车预约出行",
+                        invoke_fn=lambda sess, tok, dev, sec, gs, appsec, jwt, exp, ts: set_gric_travel_plan(
+                            token=tok,
+                            device_id=dev,
+                            secrets=sec,
+                            gric_secret=gs,
+                            enabled=False,
+                            departure_time=plan["time"],
+                            days=plan["days"] or [1],
+                            ac_enabled=False,
+                            battery_warm=False,
+                            lynkco_appsecret=appsec,
+                            cached_gric_jwt=jwt,
+                            cached_gric_jwt_exp=exp,
+                            session=sess,
+                            now_ts=ts,
+                        ),
+                    )
+                    plan["native_synced_at"] = now_iso
+                    if n_res.get("ok"):
+                        plan["native_status"] = "disabled"
+                        plan["native_message"] = redact_text(str(n_res.get("message") or "原车预约出行已关闭"))[:180]
+                    else:
+                        plan["native_status"] = "failed"
+                        plan["native_message"] = redact_text(str(n_res.get("message") or "原车关闭未确认"))[:180]
+                except Exception as exc:
+                    plan["native_synced_at"] = now_iso
+                    plan["native_status"] = "failed"
+                    plan["native_message"] = redact_text(str(exc))[:180]
+            else:
+                plan["native_status"] = "idle"
+                plan["native_message"] = "已关闭预约出行"
+            summary_msg = "预约出行已关闭"
+        elif plan["mode"] == "cloud_only":
+            plan["native_status"] = "skipped"
+            plan["native_message"] = "已选择云端定时模式，由服务端按时启动空调/加热/通风"
+            plan["native_synced_at"] = ""
+            plan["cloud_fallback_active"] = True
+            summary_msg = f"已启用云端定时出发准备（{plan['time']}），不调用原车预约接口"
+        else:
+            try:
+                _, n_res, _ = await self._run_gric_account_operation(
+                    account_id,
+                    action_label="同步原车预约出行",
+                    invoke_fn=lambda sess, tok, dev, sec, gs, appsec, jwt, exp, ts: set_gric_travel_plan(
+                        token=tok,
+                        device_id=dev,
+                        secrets=sec,
+                        gric_secret=gs,
+                        enabled=True,
+                        departure_time=plan["time"],
+                        days=plan["days"],
+                        ac_enabled=plan["ac_enabled"],
+                        battery_warm=plan["battery_warm"],
+                        temperature=plan["temperature"],
+                        duration_min=plan["duration_min"],
+                        seat_heat_driver_level=plan["seat_heat_driver_level"],
+                        seat_heat_passenger_level=plan["seat_heat_passenger_level"],
+                        seat_vent_driver_level=plan["seat_vent_driver_level"],
+                        seat_vent_passenger_level=plan["seat_vent_passenger_level"],
+                        steering_heat=plan["steering_heat"],
+                        lynkco_appsecret=appsec,
+                        cached_gric_jwt=jwt,
+                        cached_gric_jwt_exp=exp,
+                        session=sess,
+                        now_ts=ts,
+                    ),
+                )
+                plan["native_synced_at"] = now_iso
+                if n_res.get("ok"):
+                    native_synced = True
+                    plan["native_status"] = "synced"
+                    plan["native_message"] = redact_text(str(n_res.get("message") or "原车预约出行已同步"))[:180]
+                    plan["cloud_fallback_active"] = False
+                    summary_msg = f"原车预约出行已同步（{plan['time']}），无需云端冗余"
+                else:
+                    err_txt = redact_text(str(n_res.get("message") or "原车预约出行接口不可用"))[:180]
+                    plan["native_status"] = "failed"
+                    plan["native_message"] = err_txt
+                    if plan["mode"] == "native_fallback":
+                        if _build_departure_cloud_actions(plan):
+                            plan["cloud_fallback_active"] = True
+                            summary_msg = f"原车接口不可用（{err_txt}），已自动切换为云端定时启动空调/加热/通风冗余"
+                        else:
+                            plan["cloud_fallback_active"] = False
+                            summary_msg = (
+                                f"原车接口不可用（{err_txt}），且当前仅勾选了原车电池预热，"
+                                "无云端可执行的空调/加热/通风项，无法启用云端冗余"
+                            )
+                    else:
+                        plan["cloud_fallback_active"] = False
+                        summary_msg = f"原车预约出行同步失败：{err_txt}"
+            except Exception as exc:
+                err_txt = redact_text(str(exc))[:180]
+                plan["native_synced_at"] = now_iso
+                plan["native_status"] = "failed"
+                plan["native_message"] = err_txt
+                if plan["mode"] == "native_fallback":
+                    if _build_departure_cloud_actions(plan):
+                        plan["cloud_fallback_active"] = True
+                        summary_msg = f"原车接口不可用（{err_txt}），已自动切换为云端定时启动空调/加热/通风冗余"
+                    else:
+                        plan["cloud_fallback_active"] = False
+                        summary_msg = (
+                            f"原车接口不可用（{err_txt}），且当前仅勾选了原车电池预热，"
+                            "无云端可执行的空调/加热/通风项，无法启用云端冗余"
+                        )
+                else:
+                    plan["cloud_fallback_active"] = False
+                    summary_msg = f"原车预约出行同步失败：{err_txt}"
+
+        serialized = json.dumps(plan, ensure_ascii=False, separators=(",", ":"))
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE accounts
+                SET departure_plan_json = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (serialized, now_iso, account_id),
+            )
+        return {
+            "ok": True if (not plan["enabled"] or native_synced or plan["cloud_fallback_active"]) else False,
+            "departure_plan": plan,
+            "native_synced": native_synced,
+            "cloud_fallback_active": bool(plan["cloud_fallback_active"]),
+            "message": summary_msg,
+        }
+
+    async def run_vehicle_departure_plan(
+        self,
+        account_id: str,
+        *,
+        trigger_source: str = "departure_scheduled",
+        inter_action_delay_sec: float = 2.0,
+    ) -> dict[str, Any]:
+        """执行云端预约出行出发准备舒适控制组合（受全站开关、50s 免责与个人开关实时保护）。"""
+        now_dt = self._now_dt()
+        now_iso = now_dt.isoformat()
+        today_cst = now_dt.strftime("%Y-%m-%d")
+        is_scheduled = trigger_source == "departure_scheduled"
+
+        def _skip(msg: str) -> dict[str, Any]:
+            return {
+                "ok": False,
+                "outcome_kind": "skipped",
+                "summary": msg,
+                "message": msg,
+                "executed_at": now_iso,
+                "results": [],
+                "departure_plan": default_departure_plan(),
+            }
+
+        admin_rc = str(self.db.get_setting("remote_control_enabled", "0") or "").strip().lower()
+        if admin_rc not in ("1", "true", "yes", "on"):
+            return _skip("管理员已关闭全站远程车控，跳过预约出行执行")
+
+        if not self.secrets_svc.get_status().get("has_gric_secret"):
+            return _skip("服务端未配置 gricSecret，跳过预约出行执行")
+
+        with self.db.transaction() as conn:
+            row_obj = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+            if row_obj is None:
+                return _skip("账号不存在或已销毁")
+            row = dict(row_obj)
+            if str(row.get("status") or "") != "active":
+                return _skip("账号非活跃状态，跳过预约出行执行")
+            if (
+                str(row.get("remote_control_disclaimer_version") or "").strip()
+                != REMOTE_CONTROL_DISCLAIMER_VERSION
+            ):
+                return _skip("未完成 50 秒远程车控免责确认，跳过预约出行执行")
+            if int(row.get("remote_control_enabled_by_user") or 0) != 1:
+                return _skip("用户已关闭本账号远程车控开关，跳过预约出行执行")
+            plan = load_departure_plan(row.get("departure_plan_json"))
+            if is_scheduled:
+                if not plan["enabled"] or not plan["cloud_fallback_active"]:
+                    return _skip("未启用云端预约出行冗余，跳过执行")
+                if str(plan.get("last_cloud_run_date") or "") == today_cst:
+                    return _skip("今日云端预约出行已执行，幂等跳过")
+                # 原子占位当日标记，防止并发重复下发物理控车指令
+                plan["last_cloud_run_date"] = today_cst
+                plan["last_cloud_run_at"] = now_iso
+                plan["last_cloud_run_status"] = "running"
+                conn.execute(
+                    "UPDATE accounts SET departure_plan_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(plan, ensure_ascii=False, separators=(",", ":")), now_iso, account_id),
+                )
+
+        actions = _build_departure_cloud_actions(plan)
+        if not actions:
+            msg = "当前预约出行未勾选任何云端舒适控制动作"
+            plan["last_cloud_run_status"] = "skipped"
+            plan["last_cloud_run_summary"] = msg
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE accounts SET departure_plan_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(plan, ensure_ascii=False, separators=(",", ":")), now_iso, account_id),
+                )
+            return {
+                "ok": False,
+                "outcome_kind": "skipped",
+                "summary": msg,
+                "message": msg,
+                "executed_at": now_iso,
+                "results": [],
+                "departure_plan": plan,
+            }
+
+        results: list[dict[str, Any]] = []
+        ok_count = 0
+        fail_count = 0
+        auth_failed = False
+        gateway_failed = False
+        for idx, (act_name, act_params, act_label) in enumerate(actions):
+            if idx > 0:
+                mid_admin_rc = str(self.db.get_setting("remote_control_enabled", "0") or "").strip().lower()
+                if mid_admin_rc not in ("1", "true", "yes", "on"):
+                    fail_count += 1
+                    results.append({
+                        "action": act_name,
+                        "label": act_label,
+                        "ok": False,
+                        "service_id": "",
+                        "session_id": "",
+                        "message": "管理员已关闭全站远程车控，中止后续动作",
+                    })
+                    break
+                if inter_action_delay_sec > 0:
+                    await asyncio.sleep(inter_action_delay_sec)
+            try:
+                _, clean_res, _ = await self._run_gric_account_operation(
+                    account_id,
+                    action_label=f"预约出行·{act_label}",
+                    invoke_fn=lambda sess, tok, dev, sec, gs, appsec, jwt, exp, ts, _a=act_name, _p=act_params: execute_gric_remote_control(
+                        token=tok,
+                        device_id=dev,
+                        secrets=sec,
+                        gric_secret=gs,
+                        action=_a,
+                        params=_p,
+                        lynkco_appsecret=appsec,
+                        cached_gric_jwt=jwt,
+                        cached_gric_jwt_exp=exp,
+                        poll_result=False,
+                        session=sess,
+                        now_ts=ts,
+                    ),
+                )
+                act_ok = bool(clean_res.get("ok"))
+                act_msg = redact_text(str(clean_res.get("message") or ("已下发" if act_ok else "失败")))[:120]
+                if act_ok:
+                    ok_count += 1
+                else:
+                    fail_count += 1
+                results.append({
+                    "action": act_name,
+                    "label": act_label,
+                    "ok": act_ok,
+                    "service_id": str(clean_res.get("service_id") or ""),
+                    "session_id": str(clean_res.get("session_id") or ""),
+                    "message": act_msg,
+                })
+            except ServiceError as exc:
+                fail_count += 1
+                safe_err = redact_text(str(exc.message))[:120]
+                results.append({
+                    "action": act_name,
+                    "label": act_label,
+                    "ok": False,
+                    "service_id": "",
+                    "session_id": "",
+                    "message": safe_err,
+                })
+                if exc.code in ("auth_invalid", "lynkco_auth_invalid", "account_not_found"):
+                    auth_failed = True
+                    break
+                if exc.code == "gateway_error":
+                    gateway_failed = True
+            except Exception as exc:
+                fail_count += 1
+                results.append({
+                    "action": act_name,
+                    "label": act_label,
+                    "ok": False,
+                    "service_id": "",
+                    "session_id": "",
+                    "message": redact_text(str(exc))[:120],
+                })
+
+        if ok_count == len(actions) and fail_count == 0:
+            run_status = "success"
+            outcome_kind = "success"
+        elif ok_count > 0:
+            run_status = "partial"
+            outcome_kind = "partial"
+        else:
+            run_status = "failed"
+            outcome_kind = "auth_invalid" if auth_failed else ("gateway_error" if gateway_failed else "failed")
+
+        detail_parts = []
+        for r in results:
+            lbl = r["label"]
+            if r["ok"]:
+                detail_parts.append(f"{lbl}: ✓")
+            else:
+                detail_parts.append(f"{lbl}: ✗({r['message']})")
+        summary_text = redact_text(
+            f"云端出发准备（{ok_count}/{len(actions)} 成功）：" + "；".join(detail_parts)
+        )[:280]
+
+        merged_plan = dict(plan)
+        with self.db.transaction() as conn:
+            latest_row = conn.execute(
+                "SELECT departure_plan_json FROM accounts WHERE id = ?",
+                (account_id,),
+            ).fetchone()
+            if latest_row is not None:
+                merged_plan = load_departure_plan(latest_row["departure_plan_json"])
+                if is_scheduled:
+                    merged_plan["last_cloud_run_date"] = today_cst
+                merged_plan["last_cloud_run_at"] = now_iso
+                merged_plan["last_cloud_run_status"] = run_status
+                merged_plan["last_cloud_run_summary"] = summary_text
+                conn.execute(
+                    """
+                    UPDATE accounts
+                    SET departure_plan_json = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (json.dumps(merged_plan, ensure_ascii=False, separators=(",", ":")), now_iso, account_id),
+                )
+
+        if merged_plan.get("notify_on_run"):
+            try:
+                _, _, _, notify_cfg = self._decrypt_account_fields(account_id, row)
+                if notify_cfg:
+                    tag = "完成" if run_status == "success" else ("部分完成" if run_status == "partial" else "未成功")
+                    await self._send_account_notify(
+                        f"轻云签 · 预约出行云端准备{tag}",
+                        f"- 触发方式：{'定时冗余' if is_scheduled else '手动试跑'}\n"
+                        f"- 计划时刻：{merged_plan['time']}\n"
+                        f"- 执行汇总：{summary_text}",
+                        notify_cfg,
+                    )
+            except Exception as exc:
+                logger.warning("预约出行通知推送异常（已忽略）: {}", redact_text(str(exc)))
+
+        return {
+            "ok": ok_count > 0,
+            "outcome_kind": outcome_kind,
+            "status": run_status,
+            "summary": summary_text,
+            "message": summary_text,
+            "executed_at": now_iso,
+            "results": results,
+            "departure_plan": merged_plan,
+        }

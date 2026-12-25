@@ -40,7 +40,7 @@ from server.routers import (
 )
 from server.services.admin_alert import AdminAlertService
 from server.services.app_secrets import AppSecretsService
-from server.services.errors import encrypt_account_credentials
+from server.services.errors import ServiceError, encrypt_account_credentials
 from server.services.scheduler import StaggeredScheduler
 from server.services.task_executor import TaskExecutor
 from src.lynkco import common
@@ -1323,6 +1323,351 @@ class TestRemoteControlAndUserVault(unittest.TestCase):
             call for call in http_sess.post.call_args_list if "/user/auth/get/token" in str(call.args[0])
         ]
         self.assertEqual(len(gric_token_posts), 1)
+
+    def test_departure_plan_native_fallback_scheduler_and_guards(self) -> None:
+        from server.services.scheduler import StaggeredScheduler
+
+        priv_raw = _seed_account(self.db, self.crypto, self.clock, account_id="dep-acc-1")
+        assert priv_raw is not None
+        http_sess, _ = _build_full_vehicle_mock_session(self.clock)
+        base_req = http_sess.request.side_effect
+        travel_mode = {"fail": False}
+        seen_rc_bodies: list[dict] = []
+
+        def _req(method, url, **kwargs):
+            if "/charge/setTravelPlan" in url:
+                if travel_mode["fail"]:
+                    return _mock_resp({"code": "00A01", "message": "404 Not Found"}, status_code=404)
+                return _mock_resp({"code": "0", "data": {"ok": True}})
+            if "/remoteControl/control" in url:
+                body = json.loads((kwargs.get("data") or b"{}").decode("utf-8"))
+                seen_rc_bodies.append(body)
+                return _mock_resp({"code": "0", "data": {"sessionId": f"DEP-SID-{len(seen_rc_bodies)}"}})
+            return base_req(method, url, **kwargs)
+
+        http_sess.request.side_effect = _req
+        client, app = self._make_client(http_sess)
+        u_cookies, u_csrf = _user_cookies(self.crypto, self.clock, "dep-acc-1", vault_priv_raw=priv_raw)
+        a_cookies, a_csrf = _admin_cookies(self.crypto, self.clock)
+
+        now_dt = self.clock()
+        hhmm = f"{now_dt.hour:02d}:{now_dt.minute:02d}"
+        weekday = now_dt.isoweekday()
+        valid_plan = {
+            "enabled": True,
+            "mode": "native_fallback",
+            "time": hhmm,
+            "days": [weekday],
+            "ac_enabled": True,
+            "ac_mode": "normal",
+            "temperature": 22.0,
+            "duration_min": 15,
+            "seat_heat_driver_level": 2,
+            "seat_vent_driver_level": 0,
+            "steering_heat": True,
+            "notify_on_run": False,
+            "confirm_ack": True,
+        }
+
+        # 1. 管理员总开关关闭 -> 403
+        r_blocked = client.post(
+            "/api/account/vehicle/departure-plan",
+            cookies=u_cookies,
+            headers=u_csrf,
+            json=valid_plan,
+        )
+        self.assertEqual(r_blocked.status_code, 403)
+
+        # 开启管理员总开关
+        self.assertEqual(
+            client.put(
+                "/api/admin/remote-control",
+                cookies=a_cookies,
+                headers=a_csrf,
+                json={"enabled": True},
+            ).status_code,
+            200,
+        )
+
+        # 2. 未完成 50s 免责 -> 403
+        r_no_disc = client.post(
+            "/api/account/vehicle/departure-plan",
+            cookies=u_cookies,
+            headers=u_csrf,
+            json=valid_plan,
+        )
+        self.assertEqual(r_no_disc.status_code, 403)
+        self.assertEqual(r_no_disc.json()["code"], "remote_control_disclaimer_required")
+
+        # 走完 50s 免责同意
+        self.assertEqual(
+            client.post("/api/account/vehicle/control/disclaimer/start", cookies=u_cookies, headers=u_csrf).status_code,
+            200,
+        )
+        self.clock.advance(50)
+        self.assertEqual(
+            client.post(
+                "/api/account/vehicle/control/disclaimer/accept",
+                cookies=u_cookies,
+                headers=u_csrf,
+                json={"version": REMOTE_CONTROL_DISCLAIMER_VERSION, "accepted": True},
+            ).status_code,
+            200,
+        )
+
+        # 3. 同侧座椅加热+通风互斥校验 -> 400/422
+        bad_plan = {**valid_plan, "seat_heat_driver_level": 2, "seat_vent_driver_level": 1}
+        r_bad = client.post(
+            "/api/account/vehicle/departure-plan",
+            cookies=u_cookies,
+            headers=u_csrf,
+            json=bad_plan,
+        )
+        self.assertIn(r_bad.status_code, (400, 422))
+
+        # 4. 缺 confirm_ack -> 400
+        r_no_ack = client.post(
+            "/api/account/vehicle/departure-plan",
+            cookies=u_cookies,
+            headers=u_csrf,
+            json={**valid_plan, "confirm_ack": False},
+        )
+        self.assertEqual(r_no_ack.status_code, 400)
+
+        # 5. 原车 setTravelPlan 成功 -> synced 且 cloud_fallback_active=False（调度器不重复执行）
+        cur_dt = self.clock()
+        hhmm_now = f"{cur_dt.hour:02d}:{cur_dt.minute:02d}"
+        weekday_now = cur_dt.isoweekday()
+        plan_now = {**valid_plan, "time": hhmm_now, "days": [weekday_now]}
+        r_ok = client.post(
+            "/api/account/vehicle/departure-plan",
+            cookies=u_cookies,
+            headers=u_csrf,
+            json=plan_now,
+        )
+        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+        self.assertEqual(r_ok.json()["departure_plan"]["native_status"], "synced")
+        self.assertFalse(r_ok.json()["cloud_fallback_active"])
+
+        scheduler = StaggeredScheduler(
+            app.state.config,
+            app.state.db,
+            app.state.executor,
+            app.state.admin_alert,
+            clock=self.clock,
+            sleep_fn=lambda _: None,
+        )
+        tick_synced = asyncio.run(scheduler.run_tick())
+        self.assertEqual(tick_synced["departure_due_count"], 0)
+        self.assertEqual(len(seen_rc_bodies), 0)
+
+        # 先记录一条个人加密控车记录，验证后续预约出行执行绝不破坏 remote_control_logs_enc
+        self.clock.advance(11)
+        r_rc = client.post(
+            "/api/account/vehicle/control/execute",
+            cookies=u_cookies,
+            headers=u_csrf,
+            json={"action": "lock_doors", "confirm_ack": True},
+        )
+        self.assertEqual(r_rc.status_code, 200, r_rc.text)
+        with self.db.connect() as conn:
+            logs_enc_before = conn.execute(
+                "SELECT remote_control_logs_enc FROM accounts WHERE id='dep-acc-1'"
+            ).fetchone()["remote_control_logs_enc"]
+        self.assertTrue(logs_enc_before.startswith(f"{USER_VAULT_DATA_PREFIX}:"))
+        seen_rc_bodies.clear()
+
+        # 6. 原车 setTravelPlan 返回 404 -> 自动激活 cloud_fallback_active=True
+        travel_mode["fail"] = True
+        self.clock.advance(11)
+        cur_dt2 = self.clock()
+        plan_fb = {**valid_plan, "time": f"{cur_dt2.hour:02d}:{cur_dt2.minute:02d}", "days": [cur_dt2.isoweekday()]}
+        r_fb = client.post(
+            "/api/account/vehicle/departure-plan",
+            cookies=u_cookies,
+            headers=u_csrf,
+            json=plan_fb,
+        )
+        self.assertEqual(r_fb.status_code, 200, r_fb.text)
+        self.assertTrue(r_fb.json()["ok"])
+        self.assertEqual(r_fb.json()["departure_plan"]["native_status"], "failed")
+        self.assertTrue(r_fb.json()["cloud_fallback_active"])
+
+        # 6b. 保存后立即点击 run-now 不得触发 429，且手动试跑不得占用今日 last_cloud_run_date
+        r_run_imm = client.post(
+            "/api/account/vehicle/departure-plan/run-now",
+            cookies=u_cookies,
+            headers=u_csrf,
+            json={"confirm_ack": True},
+        )
+        self.assertEqual(r_run_imm.status_code, 200, r_run_imm.text)
+        self.assertTrue(r_run_imm.json()["ok"])
+        self.assertEqual(len(r_run_imm.json()["results"]), 3)
+        self.assertEqual(r_run_imm.json()["departure_plan"]["last_cloud_run_date"], "")
+        seen_rc_bodies.clear()
+
+        # 6c. cloud_only 仅勾选 battery_warm 必须被拒绝 (422)
+        bw_only_base = {
+            **plan_fb,
+            "ac_enabled": False,
+            "battery_warm": True,
+            "seat_heat_driver_level": 0,
+            "seat_heat_passenger_level": 0,
+            "seat_vent_driver_level": 0,
+            "seat_vent_passenger_level": 0,
+            "steering_heat": False,
+            "defrost": False,
+            "cabin_ventilation": False,
+        }
+        r_bw_cloud = client.post(
+            "/api/account/vehicle/departure-plan",
+            cookies=u_cookies,
+            headers=u_csrf,
+            json={**bw_only_base, "mode": "cloud_only"},
+        )
+        self.assertEqual(r_bw_cloud.status_code, 422)
+
+        # native_fallback 仅勾选 battery_warm 且原车失败 -> cloud_fallback_active=False & ok=False
+        self.clock.advance(4)
+        r_bw_fb = client.post(
+            "/api/account/vehicle/departure-plan",
+            cookies=u_cookies,
+            headers=u_csrf,
+            json={**bw_only_base, "mode": "native_fallback"},
+        )
+        self.assertEqual(r_bw_fb.status_code, 200, r_bw_fb.text)
+        self.assertFalse(r_bw_fb.json()["ok"])
+        self.assertFalse(r_bw_fb.json()["cloud_fallback_active"])
+
+        # 恢复有效兜底计划
+        self.clock.advance(4)
+        r_fb = client.post(
+            "/api/account/vehicle/departure-plan",
+            cookies=u_cookies,
+            headers=u_csrf,
+            json=plan_fb,
+        )
+        self.assertEqual(r_fb.status_code, 200, r_fb.text)
+        self.assertTrue(r_fb.json()["cloud_fallback_active"])
+
+        # 7. 手动试跑后，调度器在 [HH:MM, HH:MM+15] 内仍会自动执行 空调 + 座椅加热 + 方向盘加热，且同日幂等
+        # 将 daily_done 预置以防测试时钟误跑签到干扰，直接验证 departure_executed
+        with self.db.transaction() as conn:
+            conn.execute(
+                "UPDATE accounts SET last_success_date = ? WHERE id='dep-acc-1'",
+                (cur_dt2.strftime("%Y-%m-%d"),),
+            )
+        tick_1 = asyncio.run(scheduler.run_tick())
+        self.assertEqual(tick_1["departure_due_count"], 1)
+        self.assertEqual(tick_1["departure_executed"], 1)
+        self.assertEqual(len(seen_rc_bodies), 3)
+
+        # 同日第二次 tick 幂等跳过
+        tick_2 = asyncio.run(scheduler.run_tick())
+        self.assertEqual(tick_2["departure_due_count"], 0)
+        self.assertEqual(len(seen_rc_bodies), 3)
+
+        # 确认原加密控车记录完好无损
+        with self.db.connect() as conn:
+            logs_enc_after = conn.execute(
+                "SELECT remote_control_logs_enc FROM accounts WHERE id='dep-acc-1'"
+            ).fetchone()["remote_control_logs_enc"]
+        self.assertEqual(logs_enc_before, logs_enc_after)
+
+        # 8. 超出 +15 分钟窗口 -> 不触发
+        with self.db.transaction() as conn:
+            old_p = json.loads(
+                conn.execute("SELECT departure_plan_json FROM accounts WHERE id='dep-acc-1'").fetchone()[0]
+            )
+            old_p["last_cloud_run_date"] = ""
+            conn.execute(
+                "UPDATE accounts SET departure_plan_json = ? WHERE id='dep-acc-1'",
+                (json.dumps(old_p),),
+            )
+        self.clock.advance(20 * 60)
+        self.assertEqual(asyncio.run(scheduler.run_tick())["departure_due_count"], 0)
+
+        # 8b. 并发修改保护：执行期间更新 time/temperature，回写汇总不得覆盖新字段
+        orig_req_fn = http_sess.request.side_effect
+        mutated_once = {"done": False}
+
+        def _req_with_concurrent_edit(method, url, **kwargs):
+            if "/remoteControl/control" in url and not mutated_once["done"]:
+                mutated_once["done"] = True
+                with self.db.transaction() as conn:
+                    cur_p = json.loads(
+                        conn.execute("SELECT departure_plan_json FROM accounts WHERE id='dep-acc-1'").fetchone()[0]
+                    )
+                    cur_p["temperature"] = 25.5
+                    conn.execute(
+                        "UPDATE accounts SET departure_plan_json = ? WHERE id='dep-acc-1'",
+                        (json.dumps(cur_p),),
+                    )
+            return orig_req_fn(method, url, **kwargs)
+
+        http_sess.request.side_effect = _req_with_concurrent_edit
+        conc_res = asyncio.run(
+            app.state.executor.run_vehicle_departure_plan(
+                "dep-acc-1",
+                trigger_source="departure_manual",
+                inter_action_delay_sec=0.0,
+            )
+        )
+        self.assertTrue(conc_res["ok"])
+        self.assertEqual(conc_res["departure_plan"]["temperature"], 25.5)
+
+        # 8c. 网关异常分类应返回 outcome_kind == "gateway_error"
+        orig_exec_fn = app.state.executor._run_gric_account_operation
+
+        async def _raise_gw(*args, **kwargs):
+            raise ServiceError(502, "gateway_error", "上游超时")
+
+        app.state.executor._run_gric_account_operation = _raise_gw  # type: ignore[assignment]
+        try:
+            gw_res = asyncio.run(
+                app.state.executor.run_vehicle_departure_plan(
+                    "dep-acc-1",
+                    trigger_source="departure_manual",
+                    inter_action_delay_sec=0.0,
+                )
+            )
+            self.assertFalse(gw_res["ok"])
+            self.assertEqual(gw_res["outcome_kind"], "gateway_error")
+        finally:
+            app.state.executor._run_gric_account_operation = orig_exec_fn  # type: ignore[assignment]
+            http_sess.request.side_effect = orig_req_fn
+
+        # 8d. 管理员接口绝不泄露 departure_plan_json 或 departure_plan
+        r_adm_ov = client.get("/api/admin/overview", cookies=a_cookies)
+        self.assertEqual(r_adm_ov.status_code, 200)
+        self.assertNotIn("departure_plan", r_adm_ov.text)
+        r_adm_accts = client.get("/api/admin/accounts", cookies=a_cookies)
+        self.assertEqual(r_adm_accts.status_code, 200)
+        self.assertNotIn("departure_plan", r_adm_accts.text)
+
+        # 9. 手动 run-now 试跑成功
+        r_run = client.post(
+            "/api/account/vehicle/departure-plan/run-now",
+            cookies=u_cookies,
+            headers=u_csrf,
+            json={"confirm_ack": True},
+        )
+        self.assertEqual(r_run.status_code, 200, r_run.text)
+        self.assertTrue(r_run.json()["ok"])
+        self.assertEqual(len(r_run.json()["results"]), 3)
+
+        # 10. 解绑领克账号清空 departure_plan_json
+        r_logout = client.post(
+            "/api/account/lynkco/logout",
+            cookies=u_cookies,
+            headers=u_csrf,
+        )
+        self.assertEqual(r_logout.status_code, 200, r_logout.text)
+        with self.db.connect() as conn:
+            dep_after = conn.execute(
+                "SELECT departure_plan_json FROM accounts WHERE id='dep-acc-1'"
+            ).fetchone()["departure_plan_json"]
+        self.assertEqual(dep_after, "")
 
 
 if __name__ == "__main__":

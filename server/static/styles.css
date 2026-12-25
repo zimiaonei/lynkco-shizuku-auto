@@ -2726,6 +2726,37 @@ dialog.sheet-dialog[open] {
   border-color: var(--warning-border);
 }
 
+.rc-departure-card {
+  gap: 0.65rem;
+}
+
+.rc-dep-grid {
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+}
+
+.rc-dep-days-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.rc-dep-day-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.28rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-solid);
+  font-size: 0.78rem;
+  cursor: pointer;
+  user-select: none;
+}
+
+.rc-dep-day-chip input {
+  margin: 0;
+}
+
 .rc-risk-high {
   background: var(--danger-bg);
   border-color: var(--danger-border);

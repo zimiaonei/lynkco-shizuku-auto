@@ -2814,6 +2814,53 @@ dialog.sheet-dialog[open] {
   min-inline-size: 0;
 }
 
+/* ---------- Parking & Sentinel Media Gallery ---------- */
+
+.photo-thumb-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 0.6rem;
+  margin-block-start: 0.5rem;
+}
+
+.photo-thumb-card {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface-solid);
+}
+
+.photo-thumb-link {
+  display: block;
+  aspect-ratio: 16 / 10;
+  background: var(--surface-elevated);
+  overflow: hidden;
+}
+
+.photo-thumb-img {
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.photo-thumb-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.45rem 0.55rem;
+  font-size: 0.78rem;
+}
+
+.photo-thumb-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-block-start: 0.15rem;
+}
+
 /* ---------- Forced Colors Mode Accessibility ---------- */
 
 @media (forced-colors: active) {
@@ -2825,7 +2872,8 @@ dialog.sheet-dialog[open] {
   .vault-locked-card,
   .rc-warning-card,
   .rc-feedback-box,
-  .admin-rc-overview-bar {
+  .admin-rc-overview-bar,
+  .photo-thumb-card {
     border: 1px solid CanvasText;
   }
 

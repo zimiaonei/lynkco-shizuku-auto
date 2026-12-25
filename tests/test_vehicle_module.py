@@ -523,7 +523,7 @@ class TestVehicleModule(unittest.TestCase):
             if url.endswith("/ms-app-bff/api/1.0/permissions"):
                 return _mock_resp({"code": "0", "data": {"remoteControl": True}})
             if url.endswith("/ms-vehicle-trail/api/v1.0/journalLog/onOff"):
-                return _mock_resp({"code": "0", "data": {"onOff": True}})
+                raise AssertionError("read-only snapshot must NOT call write toggle journalLog/onOff")
             if url.endswith("/ms-charge-manage/api/v1.0/charge/getLatestSoc"):
                 return _mock_resp({"code": "0", "data": {"targetSoc": 90}})
             if url.endswith("/ms-charge-manage/api/v1.0/charge/getLatestDischargeSoc"):
@@ -558,6 +558,13 @@ class TestVehicleModule(unittest.TestCase):
                 return _mock_resp({"code": "500", "msg": "v2 error"})
             if "/ms-app-message-center/api/v1.0/car/message/list/indexMessage" in url:
                 return _mock_resp({"code": "0", "data": [{"title": "车机提醒"}]})
+            # Parking photos v2 + sentinel alarm events v2 -> v1 fallback
+            if url.endswith(vehicle.EP_GRIC_SENTINEL_PIC_LIST_V2):
+                return _mock_resp({"code": "0", "data": {"pics": [{"picName": "park_1.jpg", "picUrl": "https://cdn.example.com/park_1.jpg"}]}})
+            if vehicle.EP_GRIC_SENTINEL_ALARM_EVENTS_V2 in url:
+                return _mock_resp({"code": "00A01", "message": "404 Not Found"})
+            if vehicle.EP_GRIC_SENTINEL_ALARM_EVENTS_V1 in url:
+                return _mock_resp({"code": "0", "data": {"items": [{"id": 101, "alarmImageUrl": "https://cdn.example.com/a1.jpg"}]}})
             # Sentinel (simulate partial failure: photos unsupported 401/079001, files ok)
             if "/ms-vehicle-guard/api/v1.0/sentinel/queryPhotoList" in url:
                 return _mock_resp({"code": "079001", "msg": "unauthorized interface"}, status_code=401)
@@ -640,12 +647,15 @@ class TestVehicleModule(unittest.TestCase):
         self.assertEqual(ext["widget_status"], {"soc": 76})
         self.assertEqual(ext["capabilities"], ["RDL_2", "RCE_2"])
         self.assertEqual(ext["permissions"], {"remoteControl": True})
-        self.assertEqual(ext["journal_log_status"], {"onOff": True})
+        self.assertIsNone(ext["journal_log_status"])
+        self.assertNotIn("gric_journal_log_on_off", res["endpoint_statuses"])
         self.assertEqual(ext["charging"]["latest_soc"], {"targetSoc": 90})
         self.assertEqual(ext["charging"]["travel_plan"], {"btId": "BT1"})
         self.assertEqual(ext["flow"], {"remainMb": 2048})
         self.assertEqual(ext["ota"]["version"], {"currentVersion": "OS 1.6.0"})
         self.assertEqual(ext["car_messages"], [{"title": "车机提醒"}])
+        self.assertEqual(ext["sentinel"]["parking_pics"]["pics"][0]["picName"], "park_1.jpg")
+        self.assertEqual(ext["sentinel"]["alarm_events"]["items"][0]["id"], 101)
         self.assertIsNone(ext["sentinel"]["photos"])
         self.assertEqual(ext["sentinel"]["files"], [])
         self.assertEqual(ext["fences"]["list"][0]["centerName"], "家")
@@ -658,6 +668,8 @@ class TestVehicleModule(unittest.TestCase):
 
         # Partial failures recorded without failing snapshot
         self.assertFalse(res["endpoint_statuses"]["member_birthday_reminder"]["ok"])
+        self.assertTrue(res["endpoint_statuses"]["gric_parking_pics"]["ok"])
+        self.assertTrue(res["endpoint_statuses"]["gric_sentinel_events"]["ok"])
         self.assertFalse(res["endpoint_statuses"]["gric_sentinel_photos"]["ok"])
         self.assertFalse(res["endpoint_statuses"]["gric_fridge_data"]["ok"])
         self.assertTrue(res["endpoint_statuses"]["gric_power_mode"]["ok"])
@@ -1572,12 +1584,18 @@ class TestVehicleModule(unittest.TestCase):
 
         self.assertEqual(by_idx[1][0], "POST")
         self.assertTrue(by_idx[1][1].endswith(vehicle.EP_GRIC_TRIP_LIST))
-        self.assertEqual(by_idx[1][2], {"current": 3, "size": 15})
+        self.assertEqual(by_idx[1][2], {"current": 3, "pageSize": 15})
 
-        for idx, ep in ((2, vehicle.EP_GRIC_SENTINEL_PHOTOS), (3, vehicle.EP_GRIC_SENTINEL_FILES)):
-            self.assertEqual(by_idx[idx][0], "POST")
-            self.assertTrue(by_idx[idx][1].endswith(ep))
-            self.assertEqual(by_idx[idx][2], {"current": 2, "size": 10, "pageNum": 2, "pageSize": 10})
+        self.assertEqual(by_idx[2][0], "POST")
+        self.assertTrue(by_idx[2][1].endswith(vehicle.EP_GRIC_SENTINEL_PHOTOS))
+        self.assertEqual(
+            by_idx[2][2],
+            {"current": 2, "size": 10, "pageNum": 2, "pageSize": 10, "fileType": ["PARKING_PHOTO"]},
+        )
+
+        self.assertEqual(by_idx[3][0], "POST")
+        self.assertTrue(by_idx[3][1].endswith(vehicle.EP_GRIC_SENTINEL_FILES))
+        self.assertEqual(by_idx[3][2], {"current": 2, "size": 10, "pageNum": 2, "pageSize": 10})
 
         self.assertEqual(by_idx[4][0], "POST")
         self.assertTrue(by_idx[4][1].endswith(vehicle.EP_GRIC_FENCE_PAGE))
@@ -1600,7 +1618,7 @@ class TestVehicleModule(unittest.TestCase):
         self.assertTrue(by_idx[9][1].endswith(f"{vehicle.EP_GRIC_SHARE_HISTORIES}?current=4&size=8"))
         self.assertIsNone(by_idx[9][2])
 
-        # Verify GET fallback for get_driving_trips uses current & size
+        # Verify GET fallback for get_driving_trips uses current & pageSize
         fallback_calls: list[tuple[str, str]] = []
         sess_fb = MagicMock()
 
@@ -1620,32 +1638,40 @@ class TestVehicleModule(unittest.TestCase):
         c_fb.get_driving_trips(page_num=2, page_size=7)
         self.assertEqual(fallback_calls[0][0], "POST")
         self.assertEqual(fallback_calls[1][0], "GET")
-        self.assertTrue(fallback_calls[1][1].endswith("?current=2&size=7"))
+        self.assertTrue(fallback_calls[1][1].endswith("?current=2&pageSize=7"))
 
-    def test_fetch_charging_records_sends_time_window_and_falls_back_to_hcharger(self) -> None:
+    def test_fetch_charging_records_hub_fallback_and_clean_404(self) -> None:
         raw_vin = "L6T79999X9P222333"
         ref_ts = 1798200000.0
         future_exp = int(ref_ts) + 86400 * 5
         cached_jwt = _make_fake_jwt(future_exp)
         seen_gric_body: dict = {}
-        seen_hcharger_body: dict = {}
+        seen_urls: list[str] = []
         sess = MagicMock()
 
         def _req(method, url, **kwargs):
+            seen_urls.append(url)
+            if vehicle.EP_HCHARGER_MY_RECORDS in url:
+                raise AssertionError("must NOT fall back to BASE_URL hcharger HTML 404 endpoint")
             if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
                 return _mock_resp({
                     "code": "0",
-                    "data": [{"vin": raw_vin, "seriesCode": "L743", "defaultCarFlag": True}],
+                    "data": [{
+                        "vin": raw_vin,
+                        "seriesCode": "L743",
+                        "tspHost": "https://gric-g-api.geely.com",
+                        "defaultCarFlag": True,
+                    }],
                 })
             if vehicle.EP_GRIC_CHARGE_RECORD_QUERY in url:
                 seen_gric_body.update(json.loads((kwargs.get("data") or b"{}").decode("utf-8")))
-                return _mock_resp({"code": "00A01", "message": "404 Not Found"})
-            if url.endswith(vehicle.EP_HCHARGER_MY_RECORDS):
-                seen_hcharger_body.update(json.loads((kwargs.get("data") or b"{}").decode("utf-8")))
-                return _mock_resp({
-                    "code": "success",
-                    "data": {"total": 1, "list": [{"orderId": "HC_01", "chargePower": 31.2}]},
-                })
+                if url.startswith("https://gric-g-api.geely.com"):
+                    return _mock_resp({"code": "00A01", "message": "404 Not Found"})
+                if url.startswith(vehicle.GRIC_API_BASE_URL):
+                    return _mock_resp({
+                        "code": "0",
+                        "data": {"total": 1, "records": [{"orderId": "HUB_01", "chargePower": 31.2}]},
+                    })
             raise AssertionError(f"Unexpected: {method} {url}")
 
         sess.request.side_effect = _req
@@ -1662,9 +1688,8 @@ class TestVehicleModule(unittest.TestCase):
             now_ts=ref_ts,
         )
         self.assertTrue(res["ok"])
-        self.assertEqual(res["source"], "lynkco_hcharger")
         self.assertEqual(res["total"], 1)
-        self.assertEqual(res["records"][0]["orderId"], "HC_01")
+        self.assertEqual(res["records"][0]["orderId"], "HUB_01")
         expected_end = int(ref_ts * 1000)
         expected_start = expected_end - 180 * 86400 * 1000
         self.assertEqual(seen_gric_body["startTimeStart"], expected_start)
@@ -1673,21 +1698,26 @@ class TestVehicleModule(unittest.TestCase):
         self.assertEqual(seen_gric_body["size"], 15)
         self.assertEqual(seen_gric_body["pageNum"], 2)
         self.assertEqual(seen_gric_body["pageSize"], 15)
-        self.assertEqual(seen_hcharger_body, {"pageNum": 2, "pageSize": 15, "current": 2, "size": 15})
+        self.assertFalse(any(vehicle.EP_HCHARGER_MY_RECORDS in u for u in seen_urls))
 
-        # Both GRIC and native fallback failing -> clean combined error
+        # Both tspHost and GRIC_API_BASE_URL return 00A01 404 -> clean Chinese message, no HTML
         sess_fail = MagicMock()
 
         def _req_fail(method, url, **kwargs):
+            if vehicle.EP_HCHARGER_MY_RECORDS in url:
+                raise AssertionError("must NOT call hcharger endpoint on BASE_URL")
             if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
                 return _mock_resp({
                     "code": "0",
-                    "data": [{"vin": raw_vin, "seriesCode": "L743", "defaultCarFlag": True}],
+                    "data": [{
+                        "vin": raw_vin,
+                        "seriesCode": "L743",
+                        "tspHost": "https://gric-g-api.geely.com",
+                        "defaultCarFlag": True,
+                    }],
                 })
             if vehicle.EP_GRIC_CHARGE_RECORD_QUERY in url:
                 return _mock_resp({"code": "00A01", "message": "404 Not Found"})
-            if url.endswith(vehicle.EP_HCHARGER_MY_RECORDS):
-                return _mock_resp({"code": "500", "message": "native unavailable"})
             raise AssertionError(f"Unexpected: {method} {url}")
 
         sess_fail.request.side_effect = _req_fail
@@ -1703,8 +1733,255 @@ class TestVehicleModule(unittest.TestCase):
         )
         self.assertFalse(res_fail["ok"])
         self.assertIn("00A01", res_fail["message"])
-        self.assertIn("native unavailable", res_fail["message"])
+        self.assertIn("浩瀚能源", res_fail["message"])
+        self.assertNotIn("<h1", res_fail["message"].lower())
+        self.assertNotIn("hcharger", res_fail["message"].lower())
         self.assertEqual(res_fail["records"], [])
+
+    def test_remote_ac_sync_1000n001_fallback_and_no_retry_on_business_error(self) -> None:
+        raw_vin = "L6T79999X9P333444"
+        future_exp = int(time.time()) + 86400
+        cached_jwt = _make_fake_jwt(future_exp)
+
+        # Case 1: tspPlatform=3, tboxPlatform=0 -> ZAF fails (1000N001) -> ZAF op=4 fails -> RCE_2 succeeds
+        sent_1: list[dict] = []
+        sess_1 = MagicMock()
+
+        def _req_1(method, url, **kwargs):
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({
+                    "code": "0",
+                    "data": [{
+                        "vin": raw_vin,
+                        "seriesCode": "L743",
+                        "tspPlatform": 3,
+                        "tboxPlatform": "0",
+                        "defaultCarFlag": True,
+                    }],
+                })
+            if url.endswith(vehicle.EP_GRIC_REMOTE_CONTROL):
+                body = json.loads((kwargs.get("data") or b"{}").decode("utf-8"))
+                sent_1.append(body)
+                if body["serviceId"] == "ZAF":
+                    return _mock_resp({"code": "1000N001", "message": "内部错误"})
+                return _mock_resp({"code": "0", "data": {"sessionId": "SID_RCE2"}})
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        sess_1.request.side_effect = _req_1
+        res_1 = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="climate_start",
+            params={"temperature": 22, "duration_min": 15},
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            poll_result=False,
+            session=sess_1,
+        )
+        self.assertTrue(res_1["ok"])
+        self.assertEqual(res_1["service_id"], "RCE_2")
+        self.assertEqual(len(sent_1), 3)
+        self.assertEqual(sent_1[0]["serviceId"], "ZAF")
+        self.assertEqual(sent_1[1]["serviceId"], "ZAF")
+        self.assertIn({"key": "operation", "value": "4"}, sent_1[1]["setting"]["serviceParameters"])
+        win = sent_1[2]
+        self.assertEqual(win["serviceId"], "RCE_2")
+        self.assertNotIn("operationScheduling", win)
+        self.assertEqual(win["setting"]["operationScheduling"], {"duration": 15})
+        win_pm = {p["key"]: p["value"] for p in win["setting"]["serviceParameters"]}
+        self.assertEqual(win_pm, {"rce.conditioner": "1", "rce.temp": "22.0"})
+
+        # Case 2: tspPlatform=3, tboxPlatform=1 -> climate_stop tries RCE before RCE_2
+        sent_2: list[dict] = []
+        sess_2 = MagicMock()
+
+        def _req_2(method, url, **kwargs):
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({
+                    "code": "0",
+                    "data": [{
+                        "vin": raw_vin,
+                        "seriesCode": "L743",
+                        "tspPlatform": 3,
+                        "tboxPlatform": "1",
+                        "defaultCarFlag": True,
+                    }],
+                })
+            if url.endswith(vehicle.EP_GRIC_REMOTE_CONTROL):
+                body = json.loads((kwargs.get("data") or b"{}").decode("utf-8"))
+                sent_2.append(body)
+                if body["serviceId"] == "ZAF":
+                    return _mock_resp({"code": "1000N001", "message": "内部错误"})
+                return _mock_resp({"code": "0", "data": {"sessionId": "SID_RCE_STOP"}})
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        sess_2.request.side_effect = _req_2
+        res_2 = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="climate_stop",
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            poll_result=False,
+            session=sess_2,
+        )
+        self.assertTrue(res_2["ok"])
+        self.assertEqual(res_2["service_id"], "RCE")
+        self.assertEqual([b["serviceId"] for b in sent_2], ["ZAF", "RCE"])
+        self.assertEqual(sent_2[1]["command"], "stop")
+        self.assertEqual(sent_2[1]["setting"]["serviceParameters"], [{"key": "rce.conditioner", "value": "0"}])
+
+        # Case 3: business rejection stops after 1 call
+        rc_calls_3: list[dict] = []
+        sess_3 = MagicMock()
+
+        def _req_3(method, url, **kwargs):
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({
+                    "code": "0",
+                    "data": [{"vin": raw_vin, "seriesCode": "L743", "tspPlatform": 3, "defaultCarFlag": True}],
+                })
+            if url.endswith(vehicle.EP_GRIC_REMOTE_CONTROL):
+                rc_calls_3.append(json.loads((kwargs.get("data") or b"{}").decode("utf-8")))
+                return _mock_resp({"code": "20001", "message": "车门未关"})
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        sess_3.request.side_effect = _req_3
+        res_3 = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="climate_start",
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            poll_result=False,
+            session=sess_3,
+        )
+        self.assertFalse(res_3["ok"])
+        self.assertEqual(len(rc_calls_3), 1)
+        self.assertIn("车门未关", res_3["message"])
+
+        # Case 4: network timeout stops after 1 call
+        rc_calls_4 = 0
+        sess_4 = MagicMock()
+
+        def _req_4(method, url, **kwargs):
+            nonlocal rc_calls_4
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({
+                    "code": "0",
+                    "data": [{"vin": raw_vin, "seriesCode": "L743", "tspPlatform": 3, "defaultCarFlag": True}],
+                })
+            if url.endswith(vehicle.EP_GRIC_REMOTE_CONTROL):
+                rc_calls_4 += 1
+                raise vehicle.requests.Timeout("read timed out")
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        sess_4.request.side_effect = _req_4
+        res_4 = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="climate_start",
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            poll_result=False,
+            session=sess_4,
+        )
+        self.assertFalse(res_4["ok"])
+        self.assertEqual(rc_calls_4, 1)
+
+        # Case 5: all candidates return 1000N001 -> lists tried serviceIds
+        sess_5 = MagicMock()
+
+        def _req_5(method, url, **kwargs):
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({
+                    "code": "0",
+                    "data": [{
+                        "vin": raw_vin,
+                        "seriesCode": "L743",
+                        "tspPlatform": 3,
+                        "tboxPlatform": "0",
+                        "defaultCarFlag": True,
+                    }],
+                })
+            if url.endswith(vehicle.EP_GRIC_REMOTE_CONTROL):
+                return _mock_resp({"code": "1000N001", "message": "内部错误"})
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        sess_5.request.side_effect = _req_5
+        res_5 = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="climate_start",
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            poll_result=False,
+            session=sess_5,
+        )
+        self.assertFalse(res_5["ok"])
+        self.assertIn("ZAF", res_5["message"])
+        self.assertIn("RCE_2", res_5["message"])
+        self.assertIn("RCE", res_5["message"])
+        self.assertIn("RCC", res_5["message"])
+
+    def test_parking_photos_v2_to_v1_fallback_and_alarm_event_query_params(self) -> None:
+        raw_vin = "L6T79999X9P555666"
+        ref_ts = 1798200000.0
+        end_ms = int(ref_ts * 1000)
+        start_ms = end_ms - 30 * 86400 * 1000
+        future_exp = int(ref_ts) + 86400
+        cached_jwt = _make_fake_jwt(future_exp)
+        seen: list[tuple[str, str]] = []
+        sess = MagicMock()
+
+        def _req(method, url, **kwargs):
+            seen.append((method, url))
+            if url.endswith(vehicle.EP_GRIC_SENTINEL_PIC_LIST_V2):
+                return _mock_resp({"code": "00A01", "message": "404 Not Found"})
+            if url.endswith(vehicle.EP_GRIC_SENTINEL_PIC_LIST_V1):
+                return _mock_resp({"code": "0", "data": {"pics": [{"picName": "v1_park.jpg"}]}})
+            if vehicle.EP_GRIC_SENTINEL_ALARM_EVENTS_V2 in url:
+                return _mock_resp({"code": "00A01", "message": "404 Not Found"})
+            if vehicle.EP_GRIC_SENTINEL_ALARM_EVENTS_V1 in url:
+                return _mock_resp({"code": "0", "data": {"items": [{"id": 77}]}})
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        sess.request.side_effect = _req
+        client = vehicle.GricTelematicsClient(
+            authorization=cached_jwt,
+            gric_secret=self.gric_secret,
+            device_id=self.device_id,
+            session=sess,
+        )
+        pics = client.get_parking_photos()
+        self.assertTrue(vehicle.is_api_ok(pics))
+        self.assertEqual(pics["data"]["pics"][0]["picName"], "v1_park.jpg")
+
+        events = client.get_sentinel_alarm_events(vin=raw_vin, page_num=1, page_size=20, now_ts=ref_ts)
+        self.assertTrue(vehicle.is_api_ok(events))
+        self.assertEqual(events["data"]["items"][0]["id"], 77)
+
+        expected_q = (
+            f"alarmEndTime={end_ms}&alarmStartTime={start_ms}&alarmVin={raw_vin}&pageNo=1&pageSize=20"
+        )
+        self.assertEqual(seen[0][0], "GET")
+        self.assertTrue(seen[0][1].endswith(vehicle.EP_GRIC_SENTINEL_PIC_LIST_V2))
+        self.assertEqual(seen[1][0], "GET")
+        self.assertTrue(seen[1][1].endswith(vehicle.EP_GRIC_SENTINEL_PIC_LIST_V1))
+        self.assertEqual(seen[2][0], "GET")
+        self.assertTrue(seen[2][1].endswith(f"{vehicle.EP_GRIC_SENTINEL_ALARM_EVENTS_V2}?{expected_q}"))
+        self.assertEqual(seen[3][0], "GET")
+        self.assertTrue(seen[3][1].endswith(f"{vehicle.EP_GRIC_SENTINEL_ALARM_EVENTS_V1}?{expected_q}"))
 
 
 if __name__ == "__main__":

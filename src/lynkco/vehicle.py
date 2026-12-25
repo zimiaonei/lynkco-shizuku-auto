@@ -177,6 +177,10 @@ EP_GRIC_CAR_MESSAGE_LIST_INDEX = "/ms-app-message-center/api/v1.0/car/message/li
 
 EP_GRIC_SENTINEL_PHOTOS = "/ms-vehicle-guard/api/v1.0/sentinel/queryPhotoList"
 EP_GRIC_SENTINEL_FILES = "/ms-vehicle-guard/api/v1.0/sentinel/getFileList"
+EP_GRIC_SENTINEL_PIC_LIST_V2 = "/sentinel-monitoring-service/api/v2.0/pic/list"
+EP_GRIC_SENTINEL_PIC_LIST_V1 = "/sentinel-monitoring-service/api/v1/pic/list"
+EP_GRIC_SENTINEL_ALARM_EVENTS_V2 = "/sentinel-monitoring-service/api/v2.0/alarm/event/query"
+EP_GRIC_SENTINEL_ALARM_EVENTS_V1 = "/sentinel-monitoring-service/api/v1/alarm/event/query"
 
 EP_GRIC_FENCE_PAGE = "/ms-vehicle-defence/api/v1.0/fence/page"
 
@@ -1311,12 +1315,12 @@ class GricTelematicsClient:
 
     def get_driving_trips(self, *, page_num: int = 1, page_size: int = 20) -> dict[str, Any]:
         pn, ps = max(1, int(page_num)), max(1, int(page_size))
-        body = json.dumps({"current": pn, "size": ps}, separators=(",", ":"))
+        body = json.dumps({"current": pn, "pageSize": ps}, separators=(",", ":"))
         return self.request_read_flexible(
             EP_GRIC_TRIP_LIST,
             preferred_method="POST",
             body=body,
-            fallback_query=f"current={pn}&size={ps}",
+            fallback_query=f"current={pn}&pageSize={ps}",
         )
 
     def get_trip_trackpoints(
@@ -1358,6 +1362,7 @@ class GricTelematicsClient:
         page_num: int = 1,
         page_size: int = 20,
         now_ts: float | None = None,
+        base_url: str | None = None,
     ) -> dict[str, Any]:
         pn, ps = max(1, int(page_num)), max(1, int(page_size))
         end_ms = int((now_ts if now_ts is not None else time.time()) * 1000)
@@ -1376,6 +1381,7 @@ class GricTelematicsClient:
         return self.request_read_flexible(
             EP_GRIC_CHARGE_RECORD_QUERY,
             preferred_method="POST",
+            base_url=base_url,
             body=body,
             fallback_query=f"current={pn}&size={ps}&pageNum={pn}&pageSize={ps}",
         )
@@ -1447,14 +1453,70 @@ class GricTelematicsClient:
             ),
         )
 
-    # ---- Section A.9 哨兵模式 ----
+    # ---- Section A.9 哨兵模式与驻车拍照 ----
+    def get_parking_photos(self) -> dict[str, Any]:
+        return self._read_with_fallback(
+            lambda: self.request_read_flexible(EP_GRIC_SENTINEL_PIC_LIST_V2, preferred_method="GET"),
+            lambda: self.request_read_flexible(EP_GRIC_SENTINEL_PIC_LIST_V1, preferred_method="GET"),
+        )
+
+    def get_sentinel_alarm_events(
+        self,
+        *,
+        vin: str = "",
+        page_num: int = 1,
+        page_size: int = 20,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        pn, ps = max(1, int(page_num)), max(1, int(page_size))
+        end_ms = int((now_ts if now_ts is not None else time.time()) * 1000)
+        start_ms = end_ms - 30 * 86400 * 1000
+        cleaned_vin = str(vin or "").strip()
+        parts = [f"alarmEndTime={end_ms}", f"alarmStartTime={start_ms}"]
+        if cleaned_vin:
+            parts.append(f"alarmVin={quote(cleaned_vin, safe='')}")
+        parts.extend([f"pageNo={pn}", f"pageSize={ps}"])
+        q = "&".join(parts)
+        fb_payload: dict[str, Any] = {
+            "alarmStartTime": start_ms,
+            "alarmEndTime": end_ms,
+            "pageNo": pn,
+            "pageSize": ps,
+        }
+        if cleaned_vin:
+            fb_payload["alarmVin"] = cleaned_vin
+        fb_body = json.dumps(fb_payload, separators=(",", ":"))
+        return self._read_with_fallback(
+            lambda: self.request_read_flexible(
+                EP_GRIC_SENTINEL_ALARM_EVENTS_V2,
+                preferred_method="GET",
+                query=q,
+                fallback_body=fb_body,
+            ),
+            lambda: self.request_read_flexible(
+                EP_GRIC_SENTINEL_ALARM_EVENTS_V1,
+                preferred_method="GET",
+                query=q,
+                fallback_body=fb_body,
+            ),
+        )
+
     def get_sentinel_photos(self, *, page_num: int = 1, page_size: int = 20) -> dict[str, Any]:
         pn, ps = max(1, int(page_num)), max(1, int(page_size))
         return self.request_read_flexible(
             EP_GRIC_SENTINEL_PHOTOS,
             preferred_method="POST",
-            body=json.dumps({"current": pn, "size": ps, "pageNum": pn, "pageSize": ps}, separators=(",", ":")),
-            fallback_query=f"current={pn}&size={ps}",
+            body=json.dumps(
+                {
+                    "current": pn,
+                    "size": ps,
+                    "pageNum": pn,
+                    "pageSize": ps,
+                    "fileType": ["PARKING_PHOTO"],
+                },
+                separators=(",", ":"),
+            ),
+            fallback_query=f"current={pn}&pageSize={ps}",
         )
 
     def get_sentinel_files(self, *, page_num: int = 1, page_size: int = 20) -> dict[str, Any]:
@@ -2275,11 +2337,13 @@ def _bootstrap_gric_vehicle_session(
     car_vin = ""
     series_code = ""
     tsp_platform = "2"
+    tbox_platform = ""
     if chosen_car is not None:
         car_vin = _safe_str(chosen_car.get("vin"))
         series_code = _safe_str(chosen_car.get("seriesCode"))
         tsp_host = _resolve_safe_tsp_host(chosen_car.get("tspHost"))
         tsp_platform = _safe_str(chosen_car.get("tspPlatform")) or "2"
+        tbox_platform = _safe_str(chosen_car.get("tboxPlatform"))
         tenant_id = _safe_str(chosen_car.get("tenantId")) or "LYNKCO"
         vehicle_brand = _safe_str(chosen_car.get("brandCode")) or "LYNKCO"
         veh_id_enc = encrypt_vehicle_identifier(car_vin) if car_vin else ""
@@ -2309,6 +2373,7 @@ def _bootstrap_gric_vehicle_session(
         "car_vin": car_vin,
         "series_code": series_code,
         "tsp_platform": tsp_platform,
+        "tbox_platform": tbox_platform,
         "active_exp": active_exp,
         "gric_jwt_updated": gric_jwt_updated,
         "new_gric_jwt": new_gric_jwt,
@@ -2735,9 +2800,8 @@ def fetch_vehicle_and_profile_snapshot(
                         "widget_status": _safe_gric_ext("gric_widget_status", veh_client.get_widget_status),
                         "capabilities": _safe_gric_ext("gric_capabilities", veh_client.get_capabilities),
                         "permissions": _safe_gric_ext("gric_permissions", veh_client.get_permissions),
-                        "journal_log_status": _safe_gric_ext(
-                            "gric_journal_log_on_off", veh_client.get_journal_log_on_off
-                        ),
+                        # journalLog/onOff 是写开关接口（serviceId=JOU），只读快照严禁主动调用。
+                        "journal_log_status": None,
                         "charging": {
                             "latest_soc": _safe_gric_ext("gric_charge_latest_soc", veh_client.get_latest_soc),
                             "latest_discharge_soc": _safe_gric_ext(
@@ -2769,8 +2833,19 @@ def fetch_vehicle_and_profile_snapshot(
                             "gric_car_message_list", veh_client.get_car_message_list
                         ),
                         "sentinel": {
-                            "photos": _safe_gric_ext("gric_sentinel_photos", veh_client.get_sentinel_photos),
-                            "files": _safe_gric_ext("gric_sentinel_files", veh_client.get_sentinel_files),
+                            "parking_pics": _safe_gric_ext(
+                                "gric_parking_pics", veh_client.get_parking_photos
+                            ),
+                            "alarm_events": _safe_gric_ext(
+                                "gric_sentinel_events",
+                                lambda: veh_client.get_sentinel_alarm_events(vin=car_vin, now_ts=ref_ts),
+                            ),
+                            "photos": _safe_gric_ext(
+                                "gric_sentinel_photos", veh_client.get_sentinel_photos
+                            ),
+                            "files": _safe_gric_ext(
+                                "gric_sentinel_files", veh_client.get_sentinel_files
+                            ),
                         },
                         "fences": _safe_gric_ext("gric_fences", veh_client.get_fences),
                         "cabin": {
@@ -3136,51 +3211,34 @@ def fetch_gric_charging_records(
         resp = veh_client.get_charging_records(page_num=pn, page_size=ps, now_ts=ref_ts)
         if not is_api_ok(resp):
             ec, em = _extract_code_and_msg(resp)
-            gric_err = f"{ec}: {em}" if ec and em else (em or ec or "充电记录查询失败")
-            fb_note = ""
-            own_fb_session = session is None
-            fb_sess = session if session is not None else requests.Session()
-            if own_fb_session:
-                fb_sess.trust_env = False
-            try:
-                native_client = LynkCoProfileVehicleClient(
-                    token,
-                    session=fb_sess,
-                    device_id=device_id or None,
-                    secrets=secrets,
-                )
-                fb_resp = native_client.get_hcharger_records(page_num=pn, page_size=ps)
-                if is_api_ok(fb_resp):
-                    fb_raw = fb_resp.get("data")
-                    fb_records, fb_total = _extract_paged_items(
-                        fb_raw, "chargeRecords", "chargingRecords", "list", "records"
+            if (
+                (ec.strip().upper() == "00A01" or "404" in em)
+                and veh_client.base_url.rstrip("/") != GRIC_API_BASE_URL.rstrip("/")
+            ):
+                try:
+                    hub_resp = veh_client.get_charging_records(
+                        page_num=pn,
+                        page_size=ps,
+                        now_ts=ref_ts,
+                        base_url=GRIC_API_BASE_URL,
                     )
-                    return {
-                        "ok": True,
-                        "source": "lynkco_hcharger",
-                        "message": "充电记录查询成功（领克充电路由）",
-                        "vin": car_vin,
-                        "page_num": pn,
-                        "page_size": ps,
-                        "total": fb_total,
-                        "records": fb_records,
-                        "raw_data": fb_raw,
-                        "checked_at": checked_at,
-                        "gric_jwt_updated": jwt_updated,
-                        "new_gric_jwt": new_jwt,
-                        "new_gric_jwt_exp": new_exp,
-                    }
-                fb_ec, fb_em = _extract_code_and_msg(fb_resp)
-                fb_note = fb_em or fb_ec or "非成功响应"
-            except Exception as fb_exc:
-                fb_note = str(fb_exc)
-            finally:
-                if own_fb_session:
-                    fb_sess.close()
-            combined_msg = f"{gric_err}（原生充电路由回退失败：{fb_note}）" if fb_note else gric_err
+                except Exception:
+                    hub_resp = None
+                if hub_resp is not None and is_api_ok(hub_resp):
+                    resp = hub_resp
+        if not is_api_ok(resp):
+            ec, em = _extract_code_and_msg(resp)
+            gric_err = f"{ec}: {em}" if ec and em else (em or ec or "充电记录查询失败")
+            if ec.strip().upper() == "00A01" or "404" in gric_err:
+                clean_msg = (
+                    "当前车型 GRIC 网关未开放历史充电记录接口（00A01: 404 Not Found）；"
+                    "家充桩与公共充电订单由浩瀚能源独立账户托管，暂不支持直连拉取。"
+                )
+            else:
+                clean_msg = redact_text(gric_err)[:180]
             return {
                 "ok": False,
-                "message": redact_text(combined_msg)[:180],
+                "message": clean_msg,
                 "vin": car_vin,
                 "page_num": pn,
                 "page_size": ps,
@@ -3297,158 +3355,232 @@ def _validate_remote_control_params(
     return normalized
 
 
-def _build_remote_control_request(
+def _is_rc_sync_dispatch_error(resp: Mapping[str, Any] | None) -> bool:
+    """仅当网关同步拒绝且未生成任何 sessionId（指令绝未下发至车辆）时允许切换候选协议。"""
+    if not isinstance(resp, Mapping) or is_api_ok(resp):
+        return False
+    data = resp.get("data")
+    if isinstance(data, Mapping) and _first_present(data, "sessionId", "eventId", "commandId", "taskId"):
+        return False
+    if isinstance(data, str) and data.strip():
+        return False
+    ec, _ = _extract_code_and_msg(resp)
+    ec_up = ec.strip().upper()
+    return ec_up in ("1000N001", "00A01", "400", "404", "500") or ec_up.startswith("1051P")
+
+
+def _build_remote_control_candidates(
     action: str,
     normalized_params: Mapping[str, Any],
     *,
     tsp_platform: str = "2",
+    tbox_platform: str = "",
     pin_code: str = "",
-) -> tuple[str, str, dict[str, Any]]:
-    """根据动作与车辆 `tspPlatform`（2 vs 3）构造 `(endpoint, service_id, body_dict)`。
+) -> list[tuple[str, str, dict[str, Any]]]:
+    """根据动作、`tspPlatform` 与 `tboxPlatform` 构造有序候选 `(endpoint, service_id, body_dict)` 列表。
 
     严格遵循 APK `RemoteControlReq(command, serviceId, setting)` / `EnergyBaseRequest` 契约：
     顶层禁止携带 `operationScheduling`（否则 GRIC 返回 `1000N001: 内部错误`），
-    定时信息仅在 v2 需要时置于 `setting.operationScheduling`。
+    定时信息仅在 RCE/RCE_2/RSH/RCC 等需要时置于 `setting.operationScheduling`。
     """
     is_v3 = str(tsp_platform or "2").strip() not in ("1", "2")
-    endpoint = EP_GRIC_REMOTE_CONTROL
-    command = "start"
-    setting_scheduling: dict[str, Any] | None = None
-    service_params: list[dict[str, str]] = []
+    cleaned_pin = str(pin_code or "").strip()
+    if cleaned_pin:
+        register_secret_value(cleaned_pin)
+
+    def _pack(
+        endpoint: str,
+        command: str,
+        service_id: str,
+        service_params: list[dict[str, str]],
+        setting_scheduling: dict[str, Any] | None = None,
+    ) -> tuple[str, str, dict[str, Any]]:
+        setting: dict[str, Any] = {}
+        if setting_scheduling is not None:
+            setting["operationScheduling"] = setting_scheduling
+        setting["serviceParameters"] = service_params
+        body: dict[str, Any] = {
+            "command": command,
+            "serviceId": service_id,
+            "setting": setting,
+        }
+        if cleaned_pin:
+            body["pinCode"] = cleaned_pin
+        return endpoint, service_id, body
+
+    rce_first, rce_second = (
+        ("RCE_2", "RCE") if str(tbox_platform or "").strip() == "0" else ("RCE", "RCE_2")
+    )
 
     if action == "lock_doors":
-        service_id = "RDL"
-        service_params = [{"key": "door", "value": "all"}]
-    elif action == "unlock_doors":
-        service_id = "RDU"
-        command = "stop"
-        service_params = [{"key": "door", "value": "all"}]
-    elif action == "find_car_horn_flash":
-        service_id = "RHL"
-        service_params = [{"key": "rhl", "value": "horn-light-flash"}]
-    elif action == "find_car_flash":
-        service_id = "RHL"
-        service_params = [{"key": "rhl", "value": "light-flash"}]
-    elif action == "close_windows":
-        service_id = "RWS"
-        command = "stop"
-        service_params = [{"key": "target", "value": "window"}]
-    elif action == "vent_windows":
-        service_id = "RWS"
-        command = "start"
-        service_params = [{"key": "target", "value": "ventilate"}]
-    elif action == "unlock_trunk":
+        return [_pack(EP_GRIC_REMOTE_CONTROL, "start", "RDL", [{"key": "door", "value": "all"}])]
+    if action == "unlock_doors":
+        return [_pack(EP_GRIC_REMOTE_CONTROL, "stop", "RDU", [{"key": "door", "value": "all"}])]
+    if action == "find_car_horn_flash":
+        return [_pack(EP_GRIC_REMOTE_CONTROL, "start", "RHL", [{"key": "rhl", "value": "horn-light-flash"}])]
+    if action == "find_car_flash":
+        return [_pack(EP_GRIC_REMOTE_CONTROL, "start", "RHL", [{"key": "rhl", "value": "light-flash"}])]
+    if action == "close_windows":
+        return [_pack(EP_GRIC_REMOTE_CONTROL, "stop", "RWS", [{"key": "target", "value": "window"}])]
+    if action == "vent_windows":
+        return [_pack(EP_GRIC_REMOTE_CONTROL, "start", "RWS", [{"key": "target", "value": "ventilate"}])]
+    if action == "unlock_trunk":
+        sid = "RDU" if is_v3 else "RTU"
+        return [_pack(EP_GRIC_REMOTE_CONTROL, "start", sid, [{"key": "target", "value": "trunk"}])]
+    if action == "lock_trunk":
         if is_v3:
-            service_id = "RDU"
-        else:
-            service_id = "RTU"
-        service_params = [{"key": "target", "value": "trunk"}]
-    elif action == "lock_trunk":
-        if is_v3:
-            service_id = "RDL"
-            service_params = [{"key": "door", "value": "all"}]
-        else:
-            service_id = "RTL"
-            service_params = [{"key": "target", "value": "trunk"}]
-    elif action == "climate_start":
+            return [_pack(EP_GRIC_REMOTE_CONTROL, "start", "RDL", [{"key": "door", "value": "all"}])]
+        return [_pack(EP_GRIC_REMOTE_CONTROL, "start", "RTL", [{"key": "target", "value": "trunk"}])]
+    if action == "climate_start":
         duration = int(normalized_params["duration_min"])
         temp = float(normalized_params["temperature"])
-        if is_v3:
-            service_id = "ZAF"
-            service_params = [
+        zaf_std = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            "start",
+            "ZAF",
+            [
                 {"key": "AC", "value": "true"},
                 {"key": "AC.temp", "value": f"{temp:.1f}"},
                 {"key": "AC.duration", "value": str(duration)},
-            ]
-        else:
-            service_id = "RCE"
-            setting_scheduling = {"duration": duration}
-            service_params = [
+            ],
+        )
+        zaf_op4 = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            "start",
+            "ZAF",
+            [
+                {"key": "AC", "value": "true"},
+                {"key": "AC.temp", "value": f"{temp:.1f}"},
+                {"key": "AC.duration", "value": str(duration)},
+                {"key": "operation", "value": "4"},
+            ],
+        )
+        rce_1 = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            "start",
+            rce_first,
+            [
                 {"key": "rce.conditioner", "value": "1"},
                 {"key": "rce.temp", "value": f"{temp:.1f}"},
-            ]
-    elif action == "climate_stop":
+            ],
+            {"duration": duration},
+        )
+        rce_2 = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            "start",
+            rce_second,
+            [
+                {"key": "rce.conditioner", "value": "1"},
+                {"key": "rce.temp", "value": f"{temp:.1f}"},
+            ],
+            {"duration": duration},
+        )
+        rcc = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            "start",
+            "RCC",
+            [
+                {"key": "rcc.conditioner", "value": "1"},
+                {"key": "rcc.temp", "value": f"{temp:.1f}"},
+            ],
+            {"duration": duration},
+        )
         if is_v3:
-            service_id = "ZAF"
-            service_params = [{"key": "AC", "value": "false"}]
-        else:
-            service_id = "RCE"
-            command = "stop"
-            service_params = [{"key": "rce.conditioner", "value": "0"}]
-    elif action == "seat_heat":
+            return [zaf_std, zaf_op4, rce_1, rce_2, rcc]
+        return [rce_1, rce_2, rcc, zaf_std]
+    if action == "climate_stop":
+        zaf_stop = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            "start",
+            "ZAF",
+            [{"key": "AC", "value": "false"}],
+        )
+        rce_1_stop = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            "stop",
+            rce_first,
+            [{"key": "rce.conditioner", "value": "0"}],
+        )
+        rce_2_stop = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            "stop",
+            rce_second,
+            [{"key": "rce.conditioner", "value": "0"}],
+        )
+        rcc_stop = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            "stop",
+            "RCC",
+            [{"key": "rcc.conditioner", "value": "0"}],
+        )
+        if is_v3:
+            return [zaf_stop, rce_1_stop, rce_2_stop, rcc_stop]
+        return [rce_1_stop, rce_2_stop, rcc_stop, zaf_stop]
+    if action == "seat_heat":
         level = int(normalized_params["level"])
         duration = int(normalized_params["duration_min"])
         seat = str(normalized_params["seat"])
         if is_v3:
-            service_id = "ZAF"
             code = "SH.11" if seat == "driver" else "SH.19"
             if level > 0:
-                service_params = [
+                sp = [
                     {"key": code, "value": "true"},
                     {"key": f"{code}.level", "value": str(level)},
                     {"key": f"{code}.duration", "value": str(duration)},
                 ]
             else:
-                service_params = [{"key": code, "value": "false"}]
-        else:
-            service_id = "RSH"
-            command = "start" if level > 0 else "stop"
-            if level > 0:
-                setting_scheduling = {"duration": duration}
-            service_params = [
-                {"key": "rsh.seat", "value": seat},
-                {"key": "rsh.level", "value": str(level)},
-            ]
-    elif action == "steering_heat":
+                sp = [{"key": code, "value": "false"}]
+            return [_pack(EP_GRIC_REMOTE_CONTROL, "start", "ZAF", sp)]
+        cmd = "start" if level > 0 else "stop"
+        sched = {"duration": duration} if level > 0 else None
+        sp = [
+            {"key": "rsh.seat", "value": seat},
+            {"key": "rsh.level", "value": str(level)},
+        ]
+        return [_pack(EP_GRIC_REMOTE_CONTROL, cmd, "RSH", sp, sched)]
+    if action == "steering_heat":
         enable = bool(normalized_params["enable"])
         duration = int(normalized_params["duration_min"])
         if is_v3:
-            service_id = "ZAF"
             if enable:
-                service_params = [
+                sp = [
                     {"key": "SW", "value": "true"},
                     {"key": "SW.duration", "value": str(duration)},
                     {"key": "SW.level", "value": "3"},
                 ]
             else:
-                service_params = [{"key": "SW", "value": "false"}]
-        else:
-            service_id = "RCC"
-            command = "start" if enable else "stop"
-            if enable:
-                setting_scheduling = {"duration": duration}
-            service_params = [
-                {"key": "rcc.target", "value": "steering"},
-                {"key": "rcc.heat", "value": "1" if enable else "0"},
-            ]
-    elif action == "charge_start":
-        endpoint = EP_GRIC_CHARGE_CONTROL
-        service_id = "RCS"
-        command = "start"
-        service_params = [{"key": "rcs.restart", "value": "1"}]
-    elif action == "charge_stop":
-        endpoint = EP_GRIC_CHARGE_CONTROL
-        service_id = "RCS"
-        command = "stop"
-        service_params = [{"key": "rcs.terminate", "value": "1"}]
-    else:
-        raise ValueError(f"不支持的远程车控动作: {action!r}")
+                sp = [{"key": "SW", "value": "false"}]
+            return [_pack(EP_GRIC_REMOTE_CONTROL, "start", "ZAF", sp)]
+        cmd = "start" if enable else "stop"
+        sched = {"duration": duration} if enable else None
+        sp = [
+            {"key": "rcc.target", "value": "steering"},
+            {"key": "rcc.heat", "value": "1" if enable else "0"},
+        ]
+        return [_pack(EP_GRIC_REMOTE_CONTROL, cmd, "RCC", sp, sched)]
+    if action == "charge_start":
+        return [_pack(EP_GRIC_CHARGE_CONTROL, "start", "RCS", [{"key": "rcs.restart", "value": "1"}])]
+    if action == "charge_stop":
+        return [_pack(EP_GRIC_CHARGE_CONTROL, "stop", "RCS", [{"key": "rcs.terminate", "value": "1"}])]
+    raise ValueError(f"不支持的远程车控动作: {action!r}")
 
-    setting: dict[str, Any] = {}
-    if setting_scheduling is not None:
-        setting["operationScheduling"] = setting_scheduling
-    setting["serviceParameters"] = service_params
 
-    body: dict[str, Any] = {
-        "command": command,
-        "serviceId": service_id,
-        "setting": setting,
-    }
-    cleaned_pin = str(pin_code or "").strip()
-    if cleaned_pin:
-        register_secret_value(cleaned_pin)
-        body["pinCode"] = cleaned_pin
-    return endpoint, service_id, body
+def _build_remote_control_request(
+    action: str,
+    normalized_params: Mapping[str, Any],
+    *,
+    tsp_platform: str = "2",
+    tbox_platform: str = "",
+    pin_code: str = "",
+) -> tuple[str, str, dict[str, Any]]:
+    """根据动作与车辆 `tspPlatform`（2 vs 3）返回首选 `(endpoint, service_id, body_dict)`。"""
+    return _build_remote_control_candidates(
+        action,
+        normalized_params,
+        tsp_platform=tsp_platform,
+        tbox_platform=tbox_platform,
+        pin_code=pin_code,
+    )[0]
 
 
 def _normalize_command_status(payload: Mapping[str, Any] | None) -> tuple[str, str, str]:
@@ -3616,19 +3748,32 @@ def execute_gric_remote_control(
                 "new_gric_jwt_exp": new_exp,
             }
 
-        endpoint, service_id, req_body = _build_remote_control_request(
+        tbox_platform = _safe_str(boot.get("tbox_platform"))
+        candidates = _build_remote_control_candidates(
             action,
             normalized_params,
             tsp_platform=tsp_platform,
+            tbox_platform=tbox_platform,
             pin_code=cleaned_pin,
         )
-        send_resp = veh_client.send_remote_control(req_body, endpoint=endpoint)
-        if not is_api_ok(send_resp):
+        tried_sids: list[str] = []
+        send_resp: dict[str, Any] | None = None
+        for idx, (cand_ep, cand_sid, cand_body) in enumerate(candidates):
+            service_id = cand_sid
+            if cand_sid not in tried_sids:
+                tried_sids.append(cand_sid)
+            send_resp = veh_client.send_remote_control(cand_body, endpoint=cand_ep)
+            if is_api_ok(send_resp):
+                break
+            if idx + 1 < len(candidates) and _is_rc_sync_dispatch_error(send_resp):
+                continue
+            break
+        if send_resp is None or not is_api_ok(send_resp):
             ec, em = _extract_code_and_msg(send_resp)
-            err_text = _redact_pin(
-                f"{ec}: {em}" if ec and em else (em or ec or "远程车控指令下发失败"),
-                cleaned_pin,
-            )[:180]
+            base_err = f"{ec}: {em}" if ec and em else (em or ec or "远程车控指令下发失败")
+            if len(tried_sids) > 1:
+                base_err = f"{base_err}（已依次尝试 {' / '.join(tried_sids)}）"
+            err_text = _redact_pin(base_err, cleaned_pin)[:180]
             return {
                 "ok": False,
                 "action": action,

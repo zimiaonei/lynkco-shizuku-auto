@@ -1549,6 +1549,18 @@
     return [];
   }
 
+  function safeHttpsUrl(raw) {
+    if (typeof raw !== "string") return "";
+    const trimmed = raw.trim();
+    if (!trimmed) return "";
+    try {
+      const u = new URL(trimmed);
+      return u.protocol === "https:" ? u.href : "";
+    } catch {
+      return "";
+    }
+  }
+
   function createExtJsonCard(title, data, summaryPairs = [], extraOpts = {}) {
     const opts = extraOpts && typeof extraOpts === "object" ? extraOpts : {};
     const bodyNodes = Array.isArray(opts.bodyNodes) ? opts.bodyNodes.filter(Boolean) : [];
@@ -1879,24 +1891,130 @@
       if (scroll) cmBodyNodes.push(scroll);
     }
 
-    // 5. 哨兵模式照片 / 录像
+    // 5. 驻车拍照与哨兵影像
     const sentinel = gricExt.sentinel && typeof gricExt.sentinel === "object" ? gricExt.sentinel : null;
-    const sPhotos = sentinel ? extractExtArray(sentinel.photos) : [];
-    const sFiles = sentinel ? extractExtArray(sentinel.files) : [];
+    const sParking = sentinel ? extractExtArray(sentinel.parking_pics, "pics", "photos", "picList") : [];
+    const sEvents = sentinel ? extractExtArray(sentinel.alarm_events, "events", "videos") : [];
+    const sPhotos = sentinel ? extractExtArray(sentinel.photos, "pics", "photos", "picList") : [];
+    const sFiles = sentinel ? extractExtArray(sentinel.files, "files", "videos") : [];
     const sPairs = [];
     const sBodyNodes = [];
-    if (sPhotos.length > 0 || sFiles.length > 0) {
-      sPairs.push(["照片数", `${sPhotos.length} 张`, "tnum"]);
-      sPairs.push(["录像文件数", `${sFiles.length} 个`, "tnum"]);
-      const merged = [...sPhotos.slice(0, 20), ...sFiles.slice(0, 20)];
-      const scroll = makeExtScrollList(merged, (it) => {
-        if (!it || typeof it !== "object") return null;
-        return makeExtListItem(
-          it.fileName || it.eventType || it.name || "哨兵记录",
-          formatCompactDateTime(it.createTime || it.eventTime || it.timestamp),
-          "",
-          it.type ? [{ text: String(it.type) }] : []
-        );
+    if (sParking.length > 0) sPairs.push(["驻车拍照", `${sParking.length} 张`, "tnum"]);
+    if (sEvents.length > 0) sPairs.push(["哨兵告警", `${sEvents.length} 条`, "tnum"]);
+    if (sPhotos.length > 0) sPairs.push(["哨兵照片", `${sPhotos.length} 张`, "tnum"]);
+    if (sFiles.length > 0) sPairs.push(["录像文件", `${sFiles.length} 个`, "tnum"]);
+
+    const normalizedMedia = [];
+    const pushMediaGroup = (items, tag) => {
+      for (const it of items) {
+        if (normalizedMedia.length >= 24) return;
+        if (typeof it === "string") {
+          const imgUrl = safeHttpsUrl(it);
+          if (imgUrl) {
+            normalizedMedia.push({ tag, title: tag, timeText: "", imgUrl, videoUrl: "", extraType: "" });
+          }
+          continue;
+        }
+        if (!it || typeof it !== "object") continue;
+        const imgUrl = [
+          it.picUrl,
+          it.alarmImageUrl,
+          it.thumbnailUrl,
+          it.imageUrl,
+          it.imgUrl,
+          it.url,
+          it.fileUrl,
+          it.picPath,
+          it.ossUrl,
+        ]
+          .map((cand) => safeHttpsUrl(cand))
+          .find(Boolean) || "";
+        const videoUrl = [it.alarmVideoUrl, it.videoUrl]
+          .map((cand) => safeHttpsUrl(cand))
+          .find(Boolean) || "";
+        normalizedMedia.push({
+          tag,
+          title: it.picName || it.fileName || it.name || it.eventType || it.alarmType || tag,
+          timeText: formatCompactDateTime(it.createTime || it.alarmTime || it.shootTime || it.eventTime || it.timestamp),
+          imgUrl,
+          videoUrl,
+          extraType: it.type ? String(it.type) : "",
+        });
+      }
+    };
+    pushMediaGroup(sParking, "驻车拍照");
+    pushMediaGroup(sEvents, "哨兵告警");
+    pushMediaGroup(sPhotos, "哨兵照片");
+    pushMediaGroup(sFiles, "录像文件");
+
+    const visualItems = normalizedMedia.filter((m) => m.imgUrl || m.videoUrl);
+    const metaOnlyItems = normalizedMedia.filter((m) => !m.imgUrl && !m.videoUrl);
+    if (visualItems.length > 0) {
+      const thumbGrid = document.createElement("div");
+      thumbGrid.className = "photo-thumb-grid";
+      for (const m of visualItems) {
+        const card = document.createElement("div");
+        card.className = "photo-thumb-card";
+        if (m.imgUrl) {
+          const link = document.createElement("a");
+          link.className = "photo-thumb-link";
+          link.href = m.imgUrl;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          const img = document.createElement("img");
+          img.className = "photo-thumb-img";
+          img.src = m.imgUrl;
+          img.alt = String(m.title || m.tag);
+          img.loading = "lazy";
+          img.referrerPolicy = "no-referrer";
+          link.append(img);
+          card.append(link);
+        }
+        const meta = document.createElement("div");
+        meta.className = "photo-thumb-meta";
+        const pill = document.createElement("span");
+        pill.className = m.tag === "哨兵告警" ? "pill pill-warning" : "pill pill-brand";
+        pill.style.alignSelf = "flex-start";
+        pill.textContent = m.tag;
+        meta.append(pill);
+        const titleEl = document.createElement("strong");
+        titleEl.textContent = String(m.title || m.tag);
+        meta.append(titleEl);
+        if (m.timeText) {
+          const timeEl = document.createElement("span");
+          timeEl.className = "hint tnum";
+          timeEl.textContent = m.timeText;
+          meta.append(timeEl);
+        }
+        const actions = document.createElement("div");
+        actions.className = "photo-thumb-actions";
+        if (m.imgUrl) {
+          const orig = document.createElement("a");
+          orig.href = m.imgUrl;
+          orig.target = "_blank";
+          orig.rel = "noopener noreferrer";
+          orig.textContent = "查看原图";
+          actions.append(orig);
+        }
+        if (m.videoUrl) {
+          const vid = document.createElement("a");
+          vid.href = m.videoUrl;
+          vid.target = "_blank";
+          vid.rel = "noopener noreferrer";
+          vid.textContent = "查看录像";
+          actions.append(vid);
+        }
+        if (actions.children.length > 0) meta.append(actions);
+        card.append(meta);
+        thumbGrid.append(card);
+      }
+      sBodyNodes.push(thumbGrid);
+    }
+    if (metaOnlyItems.length > 0) {
+      const scroll = makeExtScrollList(metaOnlyItems, (m) => {
+        const pills = [{ text: m.tag, cls: m.tag === "哨兵告警" ? "pill-warning" : "" }];
+        if (m.extraType) pills.push({ text: m.extraType });
+        return makeExtListItem(m.title, m.timeText, "", pills);
       });
       if (scroll) sBodyNodes.push(scroll);
     }
@@ -1991,9 +2109,15 @@
         bodyNodes: cmBodyNodes,
         emptyNote: summarizeEndpointErrors(epStatuses, ["gric_car_message_list"]),
       }),
-      createExtJsonCard("哨兵模式照片 / 录像", hasMeaningfulValue(sentinel) ? sentinel : null, sPairs, {
+      createExtJsonCard("驻车拍照与哨兵影像", hasMeaningfulValue(sentinel) ? sentinel : null, sPairs, {
         bodyNodes: sBodyNodes,
-        emptyNote: summarizeEndpointErrors(epStatuses, ["gric_sentinel_photos", "gric_sentinel_files"]),
+        emptyNote:
+          summarizeEndpointErrors(epStatuses, [
+            "gric_parking_pics",
+            "gric_sentinel_events",
+            "gric_sentinel_photos",
+            "gric_sentinel_files",
+          ]) || "暂无驻车拍照或哨兵影像记录。",
       }),
       createExtJsonCard("电子围栏列表", hasMeaningfulValue(fences) ? fences : null, fPairs, {
         bodyNodes: fBodyNodes,

@@ -25,7 +25,12 @@ import weakref
 import requests
 
 from server.config import ServerConfig, now_shanghai, today_shanghai_str
-from server.crypto import CryptoBox
+from server.crypto import (
+    USER_VAULT_DATA_PREFIX,
+    CryptoBox,
+    seal_user_vault_data,
+    unseal_user_vault_data,
+)
 from server.db import Database
 from server.services.app_secrets import AppSecretsService
 from server.services.errors import (
@@ -41,7 +46,15 @@ from src.lynkco.coupon import (
     scan_and_claim_aftersale_coupons,
 )
 from src.lynkco.daily_tasks import run_daily_tasks, run_status_only
-from src.lynkco.vehicle import fetch_vehicle_and_profile_snapshot
+from src.lynkco.vehicle import (
+    REMOTE_CONTROL_ACTIONS,
+    execute_gric_remote_control,
+    fetch_gric_charging_records,
+    fetch_gric_driving_trips,
+    fetch_gric_trip_trackpoints,
+    fetch_vehicle_and_profile_snapshot,
+    poll_gric_remote_control_result,
+)
 from src.lynkco.notify import (
     _extract_growth,
     _extract_point,
@@ -54,10 +67,44 @@ from src.lynkco.notify import (
 from src.lynkco.sign import LynkCoSignClient
 
 _RUN_LOGS_RETENTION = 30
+_REMOTE_CONTROL_LOGS_RETENTION = 30
 _RETRY_DELAY_SEC = 1800
 _COUPON_SEEN_LIMIT = 200
 _COUPON_LAST_CLAIMED_LIMIT = 10
 _NOTIFY_SECRET_KEYS = ("barkKey", "feishuWebhook", "dingtalkWebhook", "wecomWebhook")
+_CREDENTIAL_ONLY_KEYS = frozenset(
+    {
+        "token",
+        "accesstoken",
+        "access_token",
+        "refreshtoken",
+        "refresh_token",
+        "appsecret",
+        "app_secret",
+        "nativeappsecret",
+        "native_app_secret",
+        "nativeappcode",
+        "native_app_code",
+        "loginappcode",
+        "login_app_code",
+        "gricsecret",
+        "gric_secret",
+        "lynkcoappsecret",
+        "lynkco_appsecret",
+        "gricjwt",
+        "gric_jwt",
+        "new_gric_jwt",
+        "accesscode",
+        "access_code",
+        "password",
+        "pin_code",
+        "pincode",
+        "pin",
+        "authorization",
+        "x_signature",
+        "x_ca_signature",
+    }
+)
 
 _GATEWAY_KEYWORDS = (
     "invalidsignature",
@@ -392,6 +439,46 @@ def _redact_obj(value: Any, extra_secrets: tuple[str, ...]) -> Any:
     if isinstance(masked, str):
         return redact_text(masked, extra_secrets=extra_secrets)
     return masked
+
+
+def _scrub_credentials_only(value: Any, extra_secrets: tuple[str, ...]) -> Any:
+    """
+    仅剥离凭据/密钥字段与已知密文字符串，完整保留车主本人的车辆档案、VIN、车牌、GPS、
+    行车日志与个人资料等未脱敏业务字段（数据将经用户 X25519 公钥封存，管理员不可见）。
+    """
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            norm_k = str(k).replace("-", "_").lower()
+            if norm_k in _CREDENTIAL_ONLY_KEYS:
+                continue
+            out[str(k)] = _scrub_credentials_only(v, extra_secrets)
+        return out
+    if isinstance(value, list):
+        return [_scrub_credentials_only(item, extra_secrets) for item in value]
+    if isinstance(value, tuple):
+        return [_scrub_credentials_only(item, extra_secrets) for item in value]
+    if isinstance(value, str):
+        cleaned = value
+        for sec in sorted((s for s in extra_secrets if isinstance(s, str) and len(s) >= 6), key=len, reverse=True):
+            if sec in cleaned:
+                cleaned = cleaned.replace(sec, "***")
+        return cleaned
+    return value
+
+
+def _sanitize_rc_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
+    """清洗控车审计日志参数，严禁任何 pin/password/secret/token 字段落库。"""
+    if not isinstance(params, Mapping):
+        return {}
+    cleaned: dict[str, Any] = {}
+    for k, v in params.items():
+        key_str = str(k)
+        lowered = key_str.replace("-", "_").lower()
+        if any(bad in lowered for bad in ("pin", "password", "secret", "token")):
+            continue
+        cleaned[key_str] = v
+    return cleaned
 
 
 def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
@@ -3246,6 +3333,8 @@ class TaskExecutor:
                         cached_gric_jwt_exp=jwt_exp_val,
                         session=sess,
                         include_gric=True,
+                        include_extended=True,
+                        mask_personal_data=False,
                         now_ts=now_ts,
                     ),
                     observe_gateway=True,
@@ -3326,12 +3415,12 @@ class TaskExecutor:
                 extra_secrets = tuple(dict.fromkeys((*extra_secrets, new_gric_jwt)))
 
             raw_snap.pop("ok", None)
-            safe_snapshot = _redact_obj(raw_snap, extra_secrets)
-            ep_statuses = safe_snapshot.get("endpoint_statuses") or {}
+            owner_snapshot = _scrub_credentials_only(raw_snap, extra_secrets)
+            ep_statuses = owner_snapshot.get("endpoint_statuses") or {}
             ok_cnt = sum(1 for v in ep_statuses.values() if isinstance(v, Mapping) and v.get("ok"))
             total_ep = len(ep_statuses)
-            gric_info = safe_snapshot.get("gric") or {}
-            vehicles_list = safe_snapshot.get("vehicles") or []
+            gric_info = owner_snapshot.get("gric") or {}
+            vehicles_list = owner_snapshot.get("vehicles") or []
 
             _record_step(
                 "VEHICLE_DIRECT",
@@ -3356,8 +3445,32 @@ class TaskExecutor:
                 if gric_st == "ok"
                 else ("direct_only" if gric_st == "not_configured" else "gric_unavailable")
             )
-            snap_json = json.dumps(safe_snapshot, ensure_ascii=False, separators=(",", ":"))
+            snap_json = json.dumps(owner_snapshot, ensure_ascii=False, separators=(",", ":"))
             with self.db.transaction() as conn:
+                key_row = conn.execute(
+                    "SELECT user_vault_pub_key FROM accounts WHERE id = ?",
+                    (account_id,),
+                ).fetchone()
+                if key_row is None:
+                    if is_scheduled:
+                        return _skipped_veh("账号在执行期间已被销毁")
+                    raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
+                vault_pub_key = str(key_row["user_vault_pub_key"] or "").strip()
+                if vault_pub_key:
+                    snap_enc = seal_user_vault_data(
+                        vault_pub_key,
+                        snap_json,
+                        account_id=account_id,
+                        column="vehicle_snapshot_enc",
+                    )
+                else:
+                    snap_enc = self.crypto.encrypt_field(
+                        snap_json,
+                        table="accounts",
+                        record_id=account_id,
+                        column="vehicle_snapshot_enc",
+                    )
+
                 if gric_jwt_updated and new_gric_jwt:
                     jwt_enc = self.crypto.encrypt_field(
                         new_gric_jwt,
@@ -3370,25 +3483,27 @@ class TaskExecutor:
                         UPDATE accounts
                         SET vehicle_jwt_enc = ?,
                             vehicle_jwt_expire_at = ?,
-                            vehicle_snapshot_json = ?,
+                            vehicle_snapshot_enc = ?,
+                            vehicle_snapshot_json = '',
                             last_vehicle_check_at = ?,
                             last_vehicle_check_status = ?,
                             updated_at = ?
                         WHERE id = ?
                         """,
-                        (jwt_enc, new_gric_jwt_exp or None, snap_json, now_iso, veh_check_status, now_iso, account_id),
+                        (jwt_enc, new_gric_jwt_exp or None, snap_enc, now_iso, veh_check_status, now_iso, account_id),
                     )
                 else:
                     cur = conn.execute(
                         """
                         UPDATE accounts
-                        SET vehicle_snapshot_json = ?,
+                        SET vehicle_snapshot_enc = ?,
+                            vehicle_snapshot_json = '',
                             last_vehicle_check_at = ?,
                             last_vehicle_check_status = ?,
                             updated_at = ?
                         WHERE id = ?
                         """,
-                        (snap_json, now_iso, veh_check_status, now_iso, account_id),
+                        (snap_enc, now_iso, veh_check_status, now_iso, account_id),
                     )
                 if cur.rowcount == 0:
                     if is_scheduled:
@@ -3410,9 +3525,429 @@ class TaskExecutor:
                 "biz_date": biz_date,
                 "checked_at": now_iso,
                 "duration_ms": int((time.monotonic() - started_mono) * 1000),
-                "snapshot": safe_snapshot,
+                "snapshot": owner_snapshot,
                 "gric_configured": bool(gric_secret),
                 "summary": redact_text("；".join(summary_parts), extra_secrets=extra_secrets),
                 "token_status": _token_status(),
                 "steps": steps,
             }
+
+    async def _run_gric_account_operation(
+        self,
+        account_id: str,
+        *,
+        action_label: str,
+        invoke_fn: Callable[[Any, str, str, Mapping[str, str], str, str, str, int, float], dict[str, Any]],
+        extra_error_secrets: tuple[str, ...] = (),
+    ) -> tuple[dict[str, Any], dict[str, Any], tuple[str, ...]]:
+        """
+        通用 GRIC 按需读写操作包装（行程、轨迹、充电记录、远控执行/轮询）：
+        - 持有每账号 `asyncio.Lock`；
+        - 校验账号活跃、领克凭据与 `gricSecret` 就绪；
+        - 自动续期过期 token，持久化更新后的加密 GRIC JWT，绝不向返回体泄露凭据。
+        """
+        lock = self._get_account_lock(account_id)
+        async with lock:
+            now_dt = self._now_dt()
+            now_ts = now_dt.timestamp()
+            now_iso = now_dt.isoformat()
+
+            row = self._load_account_row(account_id)
+            if row is None:
+                raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
+            acct_status = str(row.get("status") or "")
+            if acct_status == "lynkco_logged_out":
+                raise ServiceError(
+                    409,
+                    "lynkco_logged_out",
+                    f"当前已手动登出领克 App，请先点击「登录领克 App」后再{action_label}",
+                )
+            if acct_status in ("auth_invalid", "disabled_by_admin"):
+                raise ServiceError(
+                    409,
+                    "account_not_active",
+                    f"账号当前状态为 {acct_status}，无法{action_label}",
+                )
+
+            secrets = self.secrets_svc.get_secrets()
+            if not secrets:
+                raise ServiceError(
+                    503,
+                    "system_secrets_not_configured",
+                    "服务端尚未配置领克应用签名密钥，请联系管理员初始化",
+                )
+            gric_secret = str(secrets.get("gricSecret") or "").strip()
+            if not gric_secret:
+                raise ServiceError(
+                    503,
+                    "gric_not_configured",
+                    f"服务端尚未配置 gricSecret，无法{action_label}",
+                )
+            lynkco_appsecret = str(secrets.get("lynkcoAppsecret") or "").strip()
+
+            cached_tok, refresh_tok, device_id, notify_cfg = self._decrypt_account_fields(
+                account_id, row
+            )
+            token_expire_at = row.get("token_expire_at")
+            extra_secrets = _collect_account_secrets(
+                secrets,
+                token=cached_tok,
+                refresh_token=refresh_tok,
+                notify_cfg=notify_cfg,
+            )
+
+            cached_gric_jwt = ""
+            cached_gric_jwt_exp = 0
+            raw_jwt_enc = str(row.get("vehicle_jwt_enc") or "")
+            if raw_jwt_enc:
+                try:
+                    cached_gric_jwt = self.crypto.decrypt_field(
+                        raw_jwt_enc,
+                        table="accounts",
+                        record_id=account_id,
+                        column="vehicle_jwt_enc",
+                    )
+                    if cached_gric_jwt:
+                        register_secret_value(cached_gric_jwt)
+                        extra_secrets = tuple(dict.fromkeys((*extra_secrets, cached_gric_jwt)))
+                except Exception:
+                    cached_gric_jwt = ""
+            raw_jwt_exp = row.get("vehicle_jwt_expire_at")
+            if raw_jwt_exp is not None:
+                try:
+                    cached_gric_jwt_exp = int(raw_jwt_exp)
+                except (TypeError, ValueError):
+                    cached_gric_jwt_exp = 0
+
+            valid_cached = lynkco_login._cached_token_valid(
+                cached_tok, token_expire_at, now_ms=float(now_ts) * 1000.0
+            )
+            active_token = valid_cached
+            if not active_token:
+                if not refresh_tok or not device_id:
+                    raise ServiceError(401, "auth_invalid", "缺少有效领克登录凭据，请重新登录领克 App")
+                try:
+                    refreshed = await self._refresh_and_persist(
+                        account_id,
+                        refresh_tok,
+                        device_id,
+                        secrets=secrets,
+                    )
+                except _AccountDeletedDuringExecution:
+                    raise ServiceError(404, "account_not_found", "账号不存在或已销毁") from None
+                except Exception as exc:
+                    kind, msg = _classify_exception(exc, extra_secrets)
+                    if kind == "gateway_error":
+                        raise ServiceError(502, "gateway_error", f"上游网关异常：{msg}") from None
+                    raise ServiceError(401, "auth_invalid", f"领克登录态已失效：{msg}") from None
+                active_token = refreshed["token"]
+                refresh_tok = refreshed["refreshToken"]
+                extra_secrets = _collect_account_secrets(
+                    secrets,
+                    token=active_token,
+                    refresh_token=refresh_tok,
+                    notify_cfg=notify_cfg,
+                )
+                if cached_gric_jwt:
+                    extra_secrets = tuple(dict.fromkeys((*extra_secrets, cached_gric_jwt)))
+
+            err_secrets = tuple(dict.fromkeys((*extra_secrets, *extra_error_secrets)))
+
+            def _exec_sync() -> dict[str, Any]:
+                return self._call_with_session(
+                    lambda sess: invoke_fn(
+                        sess,
+                        active_token,
+                        device_id,
+                        secrets,
+                        gric_secret,
+                        lynkco_appsecret,
+                        cached_gric_jwt,
+                        cached_gric_jwt_exp,
+                        now_ts,
+                    ),
+                    observe_gateway=True,
+                )
+
+            try:
+                raw_res = await asyncio.to_thread(_exec_sync)
+            except ValueError as exc:
+                safe_v = redact_text(str(exc), extra_secrets=err_secrets)
+                for sec in extra_error_secrets:
+                    if sec:
+                        safe_v = safe_v.replace(sec, "***")
+                raise ServiceError(400, "invalid_request_params", safe_v) from None
+            except Exception as exc:
+                kind, msg = _classify_exception(exc, err_secrets)
+                for sec in extra_error_secrets:
+                    if sec:
+                        msg = msg.replace(sec, "***")
+                if kind == "gateway_error":
+                    raise ServiceError(502, "gateway_error", f"上游网关异常：{msg}") from None
+                raise ServiceError(502, "gric_operation_failed", f"{action_label}失败：{msg}") from None
+
+            new_gric_jwt = str(raw_res.pop("new_gric_jwt", "") or "")
+            new_gric_jwt_exp = int(raw_res.pop("new_gric_jwt_exp", 0) or 0)
+            gric_jwt_updated = bool(raw_res.pop("gric_jwt_updated", False))
+            if new_gric_jwt:
+                register_secret_value(new_gric_jwt)
+                extra_secrets = tuple(dict.fromkeys((*extra_secrets, new_gric_jwt)))
+
+            if gric_jwt_updated and new_gric_jwt:
+                jwt_enc = self.crypto.encrypt_field(
+                    new_gric_jwt,
+                    table="accounts",
+                    record_id=account_id,
+                    column="vehicle_jwt_enc",
+                )
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                        SET vehicle_jwt_enc = ?,
+                            vehicle_jwt_expire_at = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (jwt_enc, new_gric_jwt_exp or None, now_iso, account_id),
+                    )
+
+            clean_res = _scrub_credentials_only(raw_res, tuple(dict.fromkeys((*extra_secrets, *extra_error_secrets))))
+            return row, clean_res, extra_secrets
+
+    async def run_vehicle_trips(
+        self,
+        account_id: str,
+        *,
+        page_num: int = 1,
+        page_size: int = 20,
+    ) -> dict[str, Any]:
+        """按需只读分页查询 GRIC 行车日志（完整未脱敏，复用/持久化加密 GRIC JWT）。"""
+        _, clean_res, _ = await self._run_gric_account_operation(
+            account_id,
+            action_label="查询行车日志",
+            invoke_fn=lambda sess, tok, dev, sec, gs, appsec, jwt, exp, ts: fetch_gric_driving_trips(
+                token=tok,
+                device_id=dev,
+                secrets=sec,
+                gric_secret=gs,
+                lynkco_appsecret=appsec,
+                cached_gric_jwt=jwt,
+                cached_gric_jwt_exp=exp,
+                page_num=page_num,
+                page_size=page_size,
+                session=sess,
+                now_ts=ts,
+            ),
+        )
+        return clean_res
+
+    async def run_vehicle_trip_trackpoints(
+        self,
+        account_id: str,
+        *,
+        trip_id: str,
+    ) -> dict[str, Any]:
+        """按需只读查询指定行程的完整 GPS 轨迹点列表。"""
+        _, clean_res, _ = await self._run_gric_account_operation(
+            account_id,
+            action_label="查询行程轨迹",
+            invoke_fn=lambda sess, tok, dev, sec, gs, appsec, jwt, exp, ts: fetch_gric_trip_trackpoints(
+                token=tok,
+                device_id=dev,
+                secrets=sec,
+                gric_secret=gs,
+                trip_id=trip_id,
+                lynkco_appsecret=appsec,
+                cached_gric_jwt=jwt,
+                cached_gric_jwt_exp=exp,
+                session=sess,
+                now_ts=ts,
+            ),
+        )
+        return clean_res
+
+    async def run_vehicle_charging_records(
+        self,
+        account_id: str,
+        *,
+        page_num: int = 1,
+        page_size: int = 20,
+    ) -> dict[str, Any]:
+        """按需只读分页查询 GRIC 历史充电记录。"""
+        _, clean_res, _ = await self._run_gric_account_operation(
+            account_id,
+            action_label="查询充电记录",
+            invoke_fn=lambda sess, tok, dev, sec, gs, appsec, jwt, exp, ts: fetch_gric_charging_records(
+                token=tok,
+                device_id=dev,
+                secrets=sec,
+                gric_secret=gs,
+                lynkco_appsecret=appsec,
+                cached_gric_jwt=jwt,
+                cached_gric_jwt_exp=exp,
+                page_num=page_num,
+                page_size=page_size,
+                session=sess,
+                now_ts=ts,
+            ),
+        )
+        return clean_res
+
+    async def run_vehicle_remote_control(
+        self,
+        account_id: str,
+        *,
+        action: str,
+        params: Mapping[str, Any] | None = None,
+        pin_code: str = "",
+        vault_priv_raw: bytes | None = None,
+    ) -> dict[str, Any]:
+        """
+        执行受控 GRIC 远程车控指令并将脱 PIN 审计记录用用户 X25519 公钥封存至 `remote_control_logs_enc`。
+        """
+        if action not in REMOTE_CONTROL_ACTIONS:
+            raise ServiceError(400, "unknown_remote_control_action", f"不支持的远程车控指令：{action}")
+        action_meta = REMOTE_CONTROL_ACTIONS[action]
+        cleaned_pin = str(pin_code or "").strip()
+        pin_scrub = (cleaned_pin,) if cleaned_pin else ()
+
+        _, clean_res, extra_secrets = await self._run_gric_account_operation(
+            account_id,
+            action_label="执行远程车控",
+            invoke_fn=lambda sess, tok, dev, sec, gs, appsec, jwt, exp, ts: execute_gric_remote_control(
+                token=tok,
+                device_id=dev,
+                secrets=sec,
+                gric_secret=gs,
+                action=action,
+                params=params,
+                pin_code=cleaned_pin,
+                lynkco_appsecret=appsec,
+                cached_gric_jwt=jwt,
+                cached_gric_jwt_exp=exp,
+                poll_result=True,
+                poll_attempts=3,
+                poll_interval_sec=2.0,
+                session=sess,
+                now_ts=ts,
+            ),
+            extra_error_secrets=pin_scrub,
+        )
+
+        # 确保任何返回文本都不包含 pin_code
+        msg_text = str(clean_res.get("message") or "")
+        if cleaned_pin and cleaned_pin in msg_text:
+            msg_text = msg_text.replace(cleaned_pin, "***")
+            clean_res["message"] = msg_text
+
+        now_iso = self._now_dt().isoformat()
+        audit_entry = {
+            "executed_at": str(clean_res.get("executed_at") or now_iso),
+            "action": action,
+            "action_label": str(clean_res.get("action_label") or action_meta.get("label") or action),
+            "risk_level": str(action_meta.get("risk_level") or "medium"),
+            "params": _sanitize_rc_params(params),
+            "service_id": str(clean_res.get("service_id") or ""),
+            "session_id": str(clean_res.get("session_id") or ""),
+            "command_status": str(clean_res.get("command_status") or ""),
+            "ok": bool(clean_res.get("ok")),
+            "message": redact_text(msg_text, extra_secrets=extra_secrets)[:200],
+        }
+
+        uv_prefix = f"{USER_VAULT_DATA_PREFIX}:"
+        has_valid_priv = isinstance(vault_priv_raw, (bytes, bytearray)) and len(vault_priv_raw) == 32
+        with self.db.transaction() as conn:
+            rc_row = conn.execute(
+                "SELECT user_vault_pub_key, remote_control_logs_enc FROM accounts WHERE id = ?",
+                (account_id,),
+            ).fetchone()
+            if rc_row is not None:
+                vault_pub_key = str(rc_row["user_vault_pub_key"] or "").strip()
+                existing_enc = str(rc_row["remote_control_logs_enc"] or "").strip()
+                existing_logs: list[dict[str, Any]] = []
+                can_safely_update_logs = True
+                if existing_enc.startswith(uv_prefix):
+                    if not has_valid_priv:
+                        # 防御性保护：缺少用户解密私钥时绝不盲目覆盖既有 uv1: 密文历史记录
+                        can_safely_update_logs = False
+                    else:
+                        try:
+                            plain_logs = unseal_user_vault_data(
+                                bytes(vault_priv_raw),
+                                existing_enc,
+                                account_id=account_id,
+                                column="remote_control_logs_enc",
+                            )
+                            parsed_logs = json.loads(plain_logs)
+                            if isinstance(parsed_logs, list):
+                                existing_logs = [it for it in parsed_logs if isinstance(it, dict)]
+                        except (ValueError, json.JSONDecodeError):
+                            can_safely_update_logs = False
+                elif existing_enc.startswith("v1:"):
+                    try:
+                        plain_logs = self.crypto.decrypt_field(
+                            existing_enc,
+                            table="accounts",
+                            record_id=account_id,
+                            column="remote_control_logs_enc",
+                        )
+                        parsed_logs = json.loads(plain_logs)
+                        if isinstance(parsed_logs, list):
+                            existing_logs = [it for it in parsed_logs if isinstance(it, dict)]
+                    except Exception:
+                        existing_logs = []
+
+                if can_safely_update_logs:
+                    merged_logs = ([audit_entry] + existing_logs)[:_REMOTE_CONTROL_LOGS_RETENTION]
+                    logs_json = json.dumps(merged_logs, ensure_ascii=False, separators=(",", ":"))
+                    if vault_pub_key:
+                        sealed_logs = seal_user_vault_data(
+                            vault_pub_key,
+                            logs_json,
+                            account_id=account_id,
+                            column="remote_control_logs_enc",
+                        )
+                    else:
+                        sealed_logs = self.crypto.encrypt_field(
+                            logs_json,
+                            table="accounts",
+                            record_id=account_id,
+                            column="remote_control_logs_enc",
+                        )
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                        SET remote_control_logs_enc = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (sealed_logs, now_iso, account_id),
+                    )
+
+        return clean_res
+
+    async def poll_vehicle_remote_control(
+        self,
+        account_id: str,
+        *,
+        session_id: str,
+    ) -> dict[str, Any]:
+        """按 `session_id` 单次轮询远程车控指令异步执行状态。"""
+        _, clean_res, _ = await self._run_gric_account_operation(
+            account_id,
+            action_label="轮询远程车控状态",
+            invoke_fn=lambda sess, tok, dev, sec, gs, appsec, jwt, exp, ts: poll_gric_remote_control_result(
+                token=tok,
+                device_id=dev,
+                secrets=sec,
+                gric_secret=gs,
+                session_id=session_id,
+                lynkco_appsecret=appsec,
+                cached_gric_jwt=jwt,
+                cached_gric_jwt_exp=exp,
+                session=sess,
+                now_ts=ts,
+            ),
+        )
+        return clean_res

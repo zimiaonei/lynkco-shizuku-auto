@@ -20,6 +20,7 @@ from server.routers import (
     get_http_session,
     resolve_client_ip,
     set_user_session_cookie,
+    set_user_vault_cookie,
 )
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -76,7 +77,12 @@ async def sms_complete(
         client_ip,
         session=http_sess,
     )
+    vault_priv_raw = res.pop("vault_priv_raw", None)
     set_user_session_cookie(response, st, res["account_id"], int(res["token_version"]))
+    if isinstance(vault_priv_raw, (bytes, bytearray)) and len(vault_priv_raw) == 32:
+        set_user_vault_cookie(
+            response, st, res["account_id"], int(res["token_version"]), bytes(vault_priv_raw)
+        )
     return res
 
 
@@ -96,7 +102,12 @@ async def import_json(
         client_ip,
         session=http_sess,
     )
+    vault_priv_raw = res.pop("vault_priv_raw", None)
     set_user_session_cookie(response, st, res["account_id"], int(res["token_version"]))
+    if isinstance(vault_priv_raw, (bytes, bytearray)) and len(vault_priv_raw) == 32:
+        set_user_vault_cookie(
+            response, st, res["account_id"], int(res["token_version"]), bytes(vault_priv_raw)
+        )
     return res
 
 
@@ -110,7 +121,12 @@ async def login_password(
     st = request.app.state
     client_ip = resolve_client_ip(request)
     res = st.auth_svc.login_with_password(req, client_ip)
+    vault_priv_raw = res.pop("vault_priv_raw", None)
     set_user_session_cookie(response, st, res["account_id"], int(res["token_version"]))
+    if isinstance(vault_priv_raw, (bytes, bytearray)) and len(vault_priv_raw) == 32:
+        set_user_vault_cookie(
+            response, st, res["account_id"], int(res["token_version"]), bytes(vault_priv_raw)
+        )
     probe = await st.executor.probe_lynkco_session(res["account_id"])
     if probe.get("status"):
         res["status"] = str(probe["status"])

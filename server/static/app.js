@@ -39,6 +39,19 @@
     cooldownBannerAction: "",
     cooldownBannerPrefix: "",
     tickerId: null,
+    activeVehicleTab: "tab-veh-live",
+    tripsPage: 1,
+    tripsPageSize: 20,
+    tripsTotal: 0,
+    chargingPage: 1,
+    chargingPageSize: 20,
+    chargingTotal: 0,
+    rcDisclaimerIntervalId: null,
+    rcDisclaimerDeadlineMs: 0,
+    rcDisclaimerVersion: "",
+    rcDisclaimerRemaining: 0,
+    rcPendingAction: null,
+    rcLastSessionId: "",
   };
 
   /* ---------- Utilities & Safe DOM Helpers ---------- */
@@ -878,9 +891,16 @@
     const pill = document.getElementById("vehicle-gric-pill");
     const updatedEl = document.getElementById("vehicle-updated-at");
     const wrap = document.getElementById("vehicle-content-wrap");
+    const liveEmpty = document.getElementById("vehicle-live-empty");
+    const chargeExtWrap = document.getElementById("vehicle-charge-ext-wrap");
+    const guardExtWrap = document.getElementById("vehicle-guard-ext-wrap");
+    const cabinExtWrap = document.getElementById("vehicle-cabin-ext-wrap");
     if (!pill || !updatedEl || !wrap) return;
 
     const gric = (snapshot && snapshot.gric) || {};
+    const gricExt = (gric && gric.extended) || {};
+    const extDirect = (snapshot && snapshot.extended_direct) || {};
+
     pill.className = "pill";
     if (gric.status === "ok") {
       pill.textContent = "GRIC 实时车况已连通";
@@ -893,16 +913,29 @@
     }
 
     if (!snapshot || typeof snapshot !== "object") {
-      updatedEl.textContent = "尚未采集";
+      updatedEl.textContent = state.account?.vault_locked ? "加密已锁定" : "尚未采集";
       wrap.hidden = true;
       wrap.replaceChildren();
+      if (liveEmpty) {
+        liveEmpty.hidden = false;
+        liveEmpty.textContent = state.account?.vault_locked
+          ? "个人数据端到端加密已锁定，请在上方输入站内密码解锁后查看完整只读数据。"
+          : "尚未采集车辆快照，点击上方「抓取完整车辆与账户参数」即可读取最新完整档案与 GRIC 实时车况。";
+      }
+      renderExtendedTabPlaceholder(chargeExtWrap, "暂无充电与能耗快照，请先抓取完整车辆参数。");
+      renderExtendedTabPlaceholder(guardExtWrap, "暂无车机与安防快照，请先抓取完整车辆参数。");
+      renderExtendedTabPlaceholder(cabinExtWrap, "暂无座舱与钥匙快照，请先抓取完整车辆参数。");
       return;
     }
 
+    if (liveEmpty) liveEmpty.hidden = true;
     updatedEl.textContent = snapshot.checked_at ? `采集于 ${formatIsoShort(snapshot.checked_at)}` : "已采集";
     wrap.replaceChildren();
     wrap.hidden = false;
 
+    const hasVal = (v) => v !== null && v !== undefined && v !== "";
+    const fmtNum = (v, unit = "") => (hasVal(v) ? `${v}${unit ? ` ${unit}` : ""}` : "--");
+    const fmtBool = (v, t = "是", f = "否") => (v === true ? t : v === false ? f : "--");
     const formatDateYmd = (raw) => {
       const s = String(raw || "").trim();
       if (!s) return "";
@@ -922,13 +955,14 @@
       dt.textContent = label;
       const dd = document.createElement("dd");
       if (extraClass) dd.className = extraClass;
-      dd.textContent = val !== null && val !== undefined && val !== "" ? String(val) : "--";
+      dd.textContent = hasVal(val) ? String(val) : "--";
       item.append(dt, dd);
       dl.append(item);
     };
 
-    // 1. 车辆档案卡片列表
+    // 1. 车辆档案卡片列表（完整无脱敏 VIN / 车牌 / 硬件标识）
     const vehicles = Array.isArray(snapshot.vehicles) ? snapshot.vehicles : [];
+    const vehDetail = gric.vehicle_detail && typeof gric.vehicle_detail === "object" ? gric.vehicle_detail : null;
     if (vehicles.length > 0) {
       const grid = document.createElement("div");
       grid.className = "vehicle-grid";
@@ -936,10 +970,11 @@
         const card = document.createElement("article");
         card.className = "vehicle-item-card";
         const heading = document.createElement("h4");
-        heading.textContent = v.vehicle_type_name || v.item_name || v.vehicle_type || "领克车辆";
+        heading.textContent = v.vehicle_type_name || v.item_name || v.vehicle_type || v.model_name || "领克车辆";
         const dl = document.createElement("dl");
         dl.className = "vehicle-kv-grid";
-        addKv(dl, "脱敏车架号", v.vin_masked, "mono");
+        addKv(dl, "完整车架号 (VIN)", v.vin || v.vin_masked, "mono");
+        addKv(dl, "车牌号", v.plate_no || v.plate_masked, "mono");
         addKv(dl, "车身颜色", v.color_name || v.color_code);
         addKv(dl, "年款 / 配置", [v.year_edition_name, v.sale_version_name, v.appearance_name].filter(Boolean).join(" · ") || v.item_name);
         addKv(dl, "动力 / 驱动", [v.engine_name, v.transmission_name].filter(Boolean).join(" · "));
@@ -947,37 +982,97 @@
         if (v.sim_cert) {
           const certDate = formatDateYmd(v.sim_cert.auth_date);
           addKv(dl, "SIM 实名状态", `${v.sim_cert.auth_result || v.sim_cert.auth_status || "--"}${certDate ? `（${certDate}）` : ""}`);
+          if (v.sim_cert.owner_info && typeof v.sim_cert.owner_info === "object") {
+            const oi = v.sim_cert.owner_info;
+            const oiText = [oi.name || oi.realName, oi.mobile || oi.phone, oi.idCard || oi.idNo].filter(Boolean).join(" · ");
+            if (oiText) addKv(dl, "实名车主信息", oiText);
+          }
+          if (v.sim_cert.agent_info && typeof v.sim_cert.agent_info === "object") {
+            const ai = v.sim_cert.agent_info;
+            const aiText = [ai.name || ai.realName, ai.mobile || ai.phone, ai.idCard || ai.idNo].filter(Boolean).join(" · ");
+            if (aiText) addKv(dl, "代办人信息", aiText);
+          }
+        }
+        if (hasVal(v.iccid || vehDetail?.iccid)) addKv(dl, "SIM ICCID", v.iccid || vehDetail?.iccid, "mono");
+        if (hasVal(v.imsi || vehDetail?.imsi)) addKv(dl, "SIM IMSI", v.imsi || vehDetail?.imsi, "mono");
+        if (hasVal(v.msisdn || vehDetail?.msisdn)) addKv(dl, "SIM MSISDN", v.msisdn || vehDetail?.msisdn, "mono");
+        if (hasVal(v.tbox_id || v.tboxId || vehDetail?.tbox_id || vehDetail?.tboxId)) {
+          addKv(dl, "T-BOX ID", v.tbox_id || v.tboxId || vehDetail?.tbox_id || vehDetail?.tboxId, "mono");
         }
         card.append(heading, dl);
         grid.append(card);
       }
       wrap.append(grid);
+    } else if (vehDetail) {
+      const hwCard = document.createElement("article");
+      hwCard.className = "vehicle-item-card";
+      const h = document.createElement("h4");
+      h.textContent = "车机硬件与 SIM 档案";
+      const dl = document.createElement("dl");
+      dl.className = "vehicle-kv-grid";
+      addKv(dl, "完整 VIN", vehDetail.vin, "mono");
+      addKv(dl, "SIM ICCID", vehDetail.iccid, "mono");
+      addKv(dl, "SIM IMSI", vehDetail.imsi, "mono");
+      addKv(dl, "SIM MSISDN", vehDetail.msisdn, "mono");
+      addKv(dl, "T-BOX ID", vehDetail.tbox_id || vehDetail.tboxId, "mono");
+      hwCard.append(h, dl);
+      wrap.append(hwCard);
     }
 
-    // 2. 账户扩展参数
+    // 2. 账户完整档案（车主本人无脱敏）
     const prof = snapshot.profile || {};
     const counts = prof.counts || {};
     const exp = prof.expiring_energy || {};
     const profCard = document.createElement("article");
     profCard.className = "vehicle-item-card";
     const profTitle = document.createElement("h4");
-    profTitle.textContent = "账户与卡券扩展参数（直连）";
+    profTitle.textContent = "车主完整账户与会员档案";
     const profDl = document.createElement("dl");
     profDl.className = "vehicle-kv-grid";
     addKv(profDl, "昵称", prof.display_name);
-    addKv(profDl, "认证车主", prof.is_car_owner === true ? "是" : prof.is_car_owner === false ? "否" : "--");
-    addKv(profDl, "会员等级", [prof.member_level, prof.vehicle_identify].filter(Boolean).join(" · "));
-    addKv(profDl, "持有卡券总数", counts.coupon_count !== null && counts.coupon_count !== undefined ? `${counts.coupon_count} 张` : "--", "tnum");
+    if (hasVal(prof.real_name)) addKv(profDl, "真实姓名", prof.real_name);
+    if (hasVal(prof.mobile)) addKv(profDl, "手机号", prof.mobile, "mono");
+    if (hasVal(prof.email)) addKv(profDl, "邮箱", prof.email, "mono");
+    if (hasVal(prof.id_code)) addKv(profDl, "证件号", prof.id_code, "mono");
+    addKv(profDl, "认证车主", fmtBool(prof.is_car_owner));
+    addKv(profDl, "会员等级", [prof.member_level, (prof.member_level_expire_at || prof.member_expire_date) ? `至 ${formatDateYmd(prof.member_level_expire_at || prof.member_expire_date)}` : ""].filter(Boolean).join(" "));
+    if (hasVal(prof.vehicle_identify)) addKv(profDl, "车主标识", prof.vehicle_identify);
+    const commText = Array.isArray(prof.community_identify)
+      ? prof.community_identify.filter(Boolean).join("、")
+      : (hasVal(prof.community_identify) ? String(prof.community_identify) : "");
+    if (commText) addKv(profDl, "社区标识", commText);
+    addKv(profDl, "卡券总数", hasVal(counts.coupon_count) ? `${counts.coupon_count} 张` : "--", "tnum");
+    addKv(profDl, "Co客积分 / 成长值", `${counts.point_balance ?? counts.point ?? counts.points ?? "--"} / ${counts.growth ?? counts.growth_value ?? "--"}`, "tnum");
     addKv(profDl, "勋章 / 粉丝 / 关注", `${counts.medal_count ?? "--"} / ${counts.fans_count ?? "--"} / ${counts.focus_count ?? "--"}`, "tnum");
-    addKv(profDl, "即将过期积分", exp.point !== null && exp.point !== undefined ? `${exp.point} 分${exp.expired_date ? `（${exp.expired_date}）` : ""}` : "--", "tnum");
+    addKv(profDl, "收藏 / 发布", `${counts.collection_count ?? "--"} / ${counts.publish_count ?? "--"}`, "tnum");
+    addKv(profDl, "即将过期积分", hasVal(exp.point) ? `${exp.point} 分${exp.expired_date ? `（${exp.expired_date}）` : ""}` : "--", "tnum");
+    if (extDirect.mall_unread_count !== undefined && extDirect.mall_unread_count !== null) {
+      addKv(profDl, "商城未读消息", `${typeof extDirect.mall_unread_count === "object" ? (extDirect.mall_unread_count.count ?? extDirect.mall_unread_count.unreadCount ?? "--") : extDirect.mall_unread_count} 条`, "tnum");
+    }
+    if (extDirect.birthday_reminder) {
+      const br = extDirect.birthday_reminder;
+      addKv(profDl, "生日权益提醒", typeof br === "object" ? (br.message || br.tip || br.title || (br.isBirthday ? "今日生日" : "正常")) : String(br));
+    }
     profCard.append(profTitle, profDl);
+
+    if (Array.isArray(prof.medals) && prof.medals.length > 0) {
+      const medalWrap = document.createElement("div");
+      medalWrap.className = "badge-row";
+      for (const m of prof.medals.slice(0, 16)) {
+        const mp = document.createElement("span");
+        mp.className = "pill";
+        mp.textContent = typeof m === "string" ? m : (m.name || m.medalName || m.title || "勋章");
+        medalWrap.append(mp);
+      }
+      profCard.append(medalWrap);
+    }
     wrap.append(profCard);
 
-    // 3. GRIC 实时车况子面板
+    // 3. GRIC 实时车况与精确 GPS 定位
     const gricCard = document.createElement("article");
     gricCard.className = "vehicle-item-card";
     const gricTitle = document.createElement("h4");
-    gricTitle.textContent = "GRIC 实时车况";
+    gricTitle.textContent = "GRIC 实时车况与精确 GPS 定位";
     gricCard.append(gricTitle);
 
     if (gric.status === "ok" && gric.vehicle_status) {
@@ -989,61 +1084,236 @@
       const maint = vs.maintenance || {};
       const tires = vs.tires || {};
       const pos = vs.position || {};
-      const gricDl = document.createElement("dl");
-      gricDl.className = "vehicle-kv-grid";
-      if (energy.soc_pct !== null && energy.soc_pct !== undefined) addKv(gricDl, "动力电池 SOC", `${energy.soc_pct}%`, "tnum");
-      if (energy.ev_range_km !== null && energy.ev_range_km !== undefined) addKv(gricDl, "纯电续航", `${energy.ev_range_km} km`, "tnum");
-      if (energy.fuel_level_pct !== null && energy.fuel_level_pct !== undefined) {
-        const fuelText = energy.fuel_level_l !== null && energy.fuel_level_l !== undefined
-          ? `${energy.fuel_level_pct}%（${energy.fuel_level_l} L）`
-          : `${energy.fuel_level_pct}%`;
-        addKv(gricDl, "油量", fuelText, "tnum");
+
+      // 3a. 精确 GPS 定位与安全地图跳转
+      const posTitle = document.createElement("div");
+      posTitle.className = "vehicle-section-subtitle";
+      posTitle.textContent = "精确 GPS 位置";
+      gricCard.append(posTitle);
+      const posDl = document.createElement("dl");
+      posDl.className = "vehicle-kv-grid";
+      const coords = validateLatLng(pos.latitude, pos.longitude);
+      addKv(posDl, "定位状态", pos.located ? "已定位（完整坐标）" : (coords ? "有坐标记录" : "无定位"));
+      addKv(posDl, "纬度 / 经度", coords ? `${coords.lat.toFixed(6)}, ${coords.lng.toFixed(6)}` : "--", "mono tnum");
+      if (hasVal(pos.altitude)) addKv(posDl, "海拔", `${pos.altitude} m`, "tnum");
+      if (hasVal(pos.direction)) addKv(posDl, "航向角", `${pos.direction}°`, "tnum");
+      if (hasVal(pos.updated_at || vs.updated_at)) addKv(posDl, "上报时间", formatIsoShort(pos.updated_at || vs.updated_at), "tnum");
+      gricCard.append(posDl);
+      if (coords) {
+        gricCard.append(createMapLinks(coords.lat, coords.lng, "车辆位置"));
       }
-      if (
-        energy.fuel_range_km !== null && energy.fuel_range_km !== undefined
-        && energy.ev_range_km !== null && energy.ev_range_km !== undefined
-      ) {
-        addKv(gricDl, "燃油续航", `${energy.fuel_range_km} km`, "tnum");
+
+      // 3b. 能源、电池与充电
+      const energyTitle = document.createElement("div");
+      energyTitle.className = "vehicle-section-subtitle";
+      energyTitle.textContent = "能源、电池与充电";
+      gricCard.append(energyTitle);
+      const energyDl = document.createElement("dl");
+      energyDl.className = "vehicle-kv-grid";
+      if (hasVal(energy.soc_pct)) addKv(energyDl, "动力电池 SOC", `${energy.soc_pct}%`, "tnum");
+      if (hasVal(energy.ev_range_km)) addKv(energyDl, "纯电续航", `${energy.ev_range_km} km`, "tnum");
+      if (hasVal(energy.ev_range_100_km)) addKv(energyDl, "满电预计续航", `${energy.ev_range_100_km} km`, "tnum");
+      if (hasVal(energy.ev_range_20_km)) addKv(energyDl, "20% SOC 续航", `${energy.ev_range_20_km} km`, "tnum");
+      if (hasVal(energy.fuel_level_pct)) {
+        addKv(energyDl, "油量", hasVal(energy.fuel_level_l) ? `${energy.fuel_level_pct}%（${energy.fuel_level_l} L）` : `${energy.fuel_level_pct}%`, "tnum");
       }
-      if (energy.total_range_km !== null && energy.total_range_km !== undefined) addKv(gricDl, "综合续航", `${energy.total_range_km} km`, "tnum");
-      if (energy.odometer_km !== null && energy.odometer_km !== undefined) {
-        const odoText = energy.ev_odometer_km !== null && energy.ev_odometer_km !== undefined
-          ? `${energy.odometer_km} km（纯电 ${energy.ev_odometer_km} km）`
-          : `${energy.odometer_km} km`;
-        addKv(gricDl, "总里程", odoText, "tnum");
+      if (hasVal(energy.fuel_range_km)) addKv(energyDl, "燃油续航", `${energy.fuel_range_km} km`, "tnum");
+      if (hasVal(energy.total_range_km)) addKv(energyDl, "综合续航", `${energy.total_range_km} km`, "tnum");
+      if (hasVal(energy.odometer_km)) {
+        addKv(energyDl, "总里程", hasVal(energy.ev_odometer_km) ? `${energy.odometer_km} km（纯电 ${energy.ev_odometer_km} km）` : `${energy.odometer_km} km`, "tnum");
       }
+      if (hasVal(energy.avg_power_consumption || energy.aver_power_consumption)) {
+        addKv(energyDl, "平均电耗", `${energy.avg_power_consumption ?? energy.aver_power_consumption} kWh/100km`, "tnum");
+      }
+      if (hasVal(energy.battery_12v)) addKv(energyDl, "12V 蓄电池", `${energy.battery_12v} V`, "tnum");
+      if (hasVal(energy.hv_battery_voltage ?? energy.hv_voltage ?? energy.battery_voltage)) {
+        addKv(energyDl, "高压电池电压", `${energy.hv_battery_voltage ?? energy.hv_voltage ?? energy.battery_voltage} V`, "tnum");
+      }
+      if (hasVal(energy.hv_battery_temp_c ?? energy.battery_temp_c ?? energy.battery_temp_smart_c)) {
+        addKv(energyDl, "动力电池温度", `${energy.hv_battery_temp_c ?? energy.battery_temp_c ?? energy.battery_temp_smart_c}°C`, "tnum");
+      }
+      if (hasVal(energy.soh_pct)) addKv(energyDl, "电池健康度 SOH", `${energy.soh_pct}%`, "tnum");
       let chgText = chg.status || "--";
       if (chg.is_charging === true) {
         const extras = [];
-        if (chg.power_kw !== null && chg.power_kw !== undefined) extras.push(`${chg.power_kw} kW`);
-        if (chg.time_to_full_min !== null && chg.time_to_full_min !== undefined) extras.push(`约 ${chg.time_to_full_min} 分钟充满`);
+        if (hasVal(chg.power_kw)) extras.push(`${chg.power_kw} kW`);
+        if (hasVal(chg.time_to_full_min)) extras.push(`约 ${chg.time_to_full_min} 分钟充满`);
         chgText = extras.length > 0 ? `充电中（${extras.join(" · ")}）` : "充电中";
       } else if (chg.is_charging === false) {
         chgText = "未充电";
       }
-      addKv(gricDl, "充电状态", chgText);
-      addKv(gricDl, "中控锁", sec.central_locked === true ? "已锁车" : sec.central_locked === false ? "未锁车" : "--");
-      addKv(gricDl, "门 / 窗未关数", `${sec.doors_open_count ?? 0} / ${sec.windows_open_count ?? 0}`, "tnum");
-      const tempText = `${cli.interior_temp_c ?? "--"}°C / ${cli.exterior_temp_c ?? "--"}°C${cli.interior_humidity_pct !== null && cli.interior_humidity_pct !== undefined ? ` · 湿度 ${cli.interior_humidity_pct}%` : ""}`;
-      addKv(gricDl, "车内 / 车外温度", tempText, "tnum");
-      const hasAnyTire = [tires.fl, tires.fr, tires.rl, tires.rr].some((t) => t && t.pressure_bar !== null && t.pressure_bar !== undefined);
-      const fmtTire = (t) => (t && t.pressure_bar !== null && t.pressure_bar !== undefined ? `${t.pressure_bar}` : "--");
-      addKv(gricDl, "胎压（前左/前右/后左/后右）", `${fmtTire(tires.fl)} / ${fmtTire(tires.fr)} / ${fmtTire(tires.rl)} / ${fmtTire(tires.rr)}${hasAnyTire ? " bar" : ""}`, "tnum");
-      addKv(gricDl, "距下次保养", `${maint.distance_to_service_km ?? "--"} km / ${maint.days_to_service ?? "--"} 天`, "tnum");
-      if (
-        (energy.battery_12v !== null && energy.battery_12v !== undefined)
-        || (maint.oil_health_pct !== null && maint.oil_health_pct !== undefined)
-      ) {
-        addKv(
-          gricDl,
-          "12V 电压 / 机油寿命",
-          `${energy.battery_12v !== null && energy.battery_12v !== undefined ? `${energy.battery_12v} V` : "--"} / ${maint.oil_health_pct !== null && maint.oil_health_pct !== undefined ? `${maint.oil_health_pct}%` : "--"}`,
-          "tnum"
-        );
+      addKv(energyDl, "充电状态", chgText);
+      if (hasVal(energy.charge_mode || chg.charge_mode)) addKv(energyDl, "充电模式", energy.charge_mode || chg.charge_mode);
+      if (hasVal(energy.charge_lid_status || chg.charge_lid_status)) addKv(energyDl, "充电口盖", energy.charge_lid_status || chg.charge_lid_status);
+      if (energy.discharging === true || chg.discharging === true) addKv(energyDl, "对外放电", "放电中");
+      gricCard.append(energyDl);
+
+      // 3c. 安防、车门与车窗
+      const secTitle = document.createElement("div");
+      secTitle.className = "vehicle-section-subtitle";
+      secTitle.textContent = "安防、车门与车窗";
+      gricCard.append(secTitle);
+      const secDl = document.createElement("dl");
+      secDl.className = "vehicle-kv-grid";
+      const parseOpenState = (raw) => {
+        if (raw === null || raw === undefined || raw === "") return null;
+        if (typeof raw === "boolean") return raw;
+        const s = String(raw).trim().toLowerCase();
+        if (["1", "open", "true", "ajar", "vent"].includes(s)) return true;
+        if (["0", "2", "closed", "close", "false"].includes(s)) return false;
+        return null;
+      };
+      const parseLockState = (raw) => {
+        if (raw === null || raw === undefined || raw === "") return null;
+        if (typeof raw === "boolean") return raw;
+        const s = String(raw).trim().toLowerCase();
+        if (["1", "2", "locked", "true"].includes(s)) return true;
+        if (["0", "unlocked", "false"].includes(s)) return false;
+        return null;
+      };
+
+      addKv(secDl, "中控锁", fmtBool(sec.central_locked, "已锁车", "未锁车"));
+      addKv(secDl, "发动机 / 点火", fmtBool(sec.engine_running, "运行中", "已熄火"));
+      addKv(secDl, "电子手刹", fmtBool(sec.electric_park_brake ?? sec.park_brake_status, "已拉起", "已释放"));
+      addKv(secDl, "后备箱", [hasVal(sec.trunk_open) ? (sec.trunk_open ? "开启" : "关闭") : "", hasVal(sec.trunk_locked) ? (sec.trunk_locked ? "已锁" : "未锁") : ""].filter(Boolean).join(" / ") || "--");
+      addKv(secDl, "前机舱盖", fmtBool(sec.hood_open, "开启", "关闭"));
+      addKv(secDl, "天窗 / 遮阳帘", [
+        hasVal(cli.sunroof_open ?? sec.sunroof_open) ? ((cli.sunroof_open ?? sec.sunroof_open) ? "天窗开" : "天窗关") : "",
+        hasVal(cli.sunroof_pos) ? `位置 ${cli.sunroof_pos}%` : "",
+        hasVal(cli.sunshade) ? `遮阳帘 ${cli.sunshade}` : "",
+      ].filter(Boolean).join(" · ") || "--");
+      if (hasVal(sec.slide_door_left) || hasVal(sec.slide_door_right)) {
+        addKv(secDl, "电动侧滑门 (左/右)", `${sec.slide_door_left ?? "--"} / ${sec.slide_door_right ?? "--"}`);
       }
-      addKv(gricDl, "未读车联消息 / 定位", `${gric.unread_car_messages ?? "--"} 条 / ${pos.located ? "已定位(已脱敏)" : "无"}`);
-      if (vs.updated_at) addKv(gricDl, "车况上报时间", formatIsoShort(vs.updated_at), "tnum");
-      gricCard.append(gricDl);
+      gricCard.append(secDl);
+
+      const dwGrid = document.createElement("div");
+      dwGrid.className = "door-window-grid";
+      const doorLocks = sec.door_locks || {};
+      const doorOpen = sec.door_open || sec.doors || {};
+      const doorPos = sec.door_positions || {};
+      const winOpen = sec.windows || sec.window_open || {};
+      const winPos = cli.window_positions || sec.window_positions || {};
+      const posNames = [
+        ["driver", "主驾"],
+        ["passenger", "副驾"],
+        ["driver_rear", "左后"],
+        ["passenger_rear", "右后"],
+      ];
+      for (const [k, label] of posNames) {
+        const dOpen = parseOpenState(doorOpen[k]);
+        const dLock = parseLockState(doorLocks[k]);
+        const dPosVal = doorPos[k];
+        const wOpen = parseOpenState(winOpen[k]);
+        const wPosVal = winPos[k];
+        const hasAnyDW = hasVal(doorOpen[k]) || hasVal(doorLocks[k]) || hasVal(dPosVal) || hasVal(winOpen[k]) || hasVal(wPosVal);
+        if (!hasAnyDW) continue;
+        const cell = document.createElement("div");
+        const alertFlag = dOpen === true || dLock === false || wOpen === true;
+        cell.className = `dw-cell${alertFlag ? " is-alert" : ""}`;
+        const ck = document.createElement("span");
+        ck.className = "dw-cell-k";
+        ck.textContent = label;
+        const cv = document.createElement("span");
+        cv.className = "dw-cell-v";
+        const doorText = dOpen !== null ? (dOpen ? "门开" : "门关") : (hasVal(dPosVal) ? `门 ${dPosVal}` : "门--");
+        const lockText = dLock !== null ? (dLock ? "已锁" : "未锁") : "";
+        const winText = wOpen !== null ? (wOpen ? "窗开" : "窗关") : (hasVal(wPosVal) ? `窗 ${wPosVal}%` : "");
+        cv.textContent = [doorText, lockText, winText].filter(Boolean).join(" · ");
+        cell.append(ck, cv);
+        dwGrid.append(cell);
+      }
+      if (dwGrid.children.length > 0) gricCard.append(dwGrid);
+
+      // 3d. 四轮胎压、胎温与报警徽章
+      const tireTitle = document.createElement("div");
+      tireTitle.className = "vehicle-section-subtitle";
+      tireTitle.textContent = "胎压、胎温与告警";
+      gricCard.append(tireTitle);
+      const tireGrid = document.createElement("div");
+      tireGrid.className = "tire-grid";
+      for (const [tk, tlabel] of [["fl", "前左"], ["fr", "前右"], ["rl", "后左"], ["rr", "后右"]]) {
+        const t = tires[tk] || {};
+        const pWarn = Boolean(t.warning && t.warning !== "0" && t.warning !== 0 && t.warning !== "NORMAL");
+        const tWarn = Boolean(t.temp_warning && t.temp_warning !== "0" && t.temp_warning !== 0 && t.temp_warning !== "NORMAL");
+        const tc = document.createElement("div");
+        tc.className = `tire-card${pWarn || tWarn ? " has-warning" : ""}`;
+        const head = document.createElement("div");
+        head.className = "tire-card-head";
+        const hl = document.createElement("span");
+        hl.textContent = tlabel;
+        head.append(hl);
+        if (pWarn || tWarn) {
+          const wb = document.createElement("span");
+          wb.className = "pill pill-warning";
+          wb.style.padding = "0.08rem 0.42rem";
+          wb.style.fontSize = "0.7rem";
+          wb.textContent = pWarn && tWarn ? "压/温告警" : pWarn ? "胎压告警" : "胎温告警";
+          head.append(wb);
+        }
+        const tv = document.createElement("span");
+        tv.className = "tire-card-val tnum";
+        const pStr = hasVal(t.pressure_bar)
+          ? `${t.pressure_bar} bar`
+          : hasVal(t.pressure_kpa)
+            ? `${t.pressure_kpa} kPa`
+            : "--";
+        const pExtra = hasVal(t.pressure_bar) && hasVal(t.pressure_kpa) ? ` (${t.pressure_kpa} kPa)` : "";
+        tv.textContent = `${pStr}${pExtra}`;
+        const tm = document.createElement("span");
+        tm.className = "hint tnum";
+        tm.textContent = hasVal(t.temp_c) ? `胎温 ${t.temp_c}°C` : "胎温 --";
+        tc.append(head, tv, tm);
+        tireGrid.append(tc);
+      }
+      gricCard.append(tireGrid);
+
+      // 3e. 空调、空气质量与座舱舒适
+      const cliTitle = document.createElement("div");
+      cliTitle.className = "vehicle-section-subtitle";
+      cliTitle.textContent = "空调、空气与舒适";
+      gricCard.append(cliTitle);
+      const cliDl = document.createElement("dl");
+      cliDl.className = "vehicle-kv-grid";
+      addKv(cliDl, "车内 / 车外温度", `${cli.interior_temp_c ?? "--"}°C / ${cli.exterior_temp_c ?? "--"}°C`, "tnum");
+      if (hasVal(cli.interior_humidity_pct)) addKv(cliDl, "车内湿度", `${cli.interior_humidity_pct}%`, "tnum");
+      if (hasVal(cli.pm25) || hasVal(cli.aqi)) addKv(cliDl, "PM2.5 / AQI", `${cli.pm25 ?? "--"} / ${cli.aqi ?? "--"}`, "tnum");
+      if (hasVal(cli.ac_on ?? cli.air_blower_active)) addKv(cliDl, "空调 / 鼓风机", fmtBool(cli.ac_on ?? cli.air_blower_active, "开启", "关闭"));
+      if (hasVal(cli.pre_climate_active)) addKv(cliDl, "预调节空调", fmtBool(cli.pre_climate_active, "运行中", "关闭"));
+      if (hasVal(cli.defrost_active)) addKv(cliDl, "除霜除雾", fmtBool(cli.defrost_active, "开启", "关闭"));
+      if (hasVal(cli.seat_heat_active) || hasVal(cli.seat_heat_level)) {
+        addKv(cliDl, "座椅加热", `${fmtBool(cli.seat_heat_active, "开", "关")}${hasVal(cli.seat_heat_level) ? ` · ${cli.seat_heat_level} 档` : ""}`);
+      }
+      if (hasVal(cli.seat_vent_active) || hasVal(cli.seat_vent_level)) {
+        addKv(cliDl, "座椅通风", `${fmtBool(cli.seat_vent_active, "开", "关")}${hasVal(cli.seat_vent_level) ? ` · ${cli.seat_vent_level} 档` : ""}`);
+      }
+      if (hasVal(cli.steering_heat_active)) addKv(cliDl, "方向盘加热", fmtBool(cli.steering_heat_active, "开启", "关闭"));
+      if (hasVal(cli.fragrance_level)) addKv(cliDl, "车载香氛档位", String(cli.fragrance_level));
+      gricCard.append(cliDl);
+
+      // 3f. 保养、油液与灯光
+      const maintTitle = document.createElement("div");
+      maintTitle.className = "vehicle-section-subtitle";
+      maintTitle.textContent = "保养、油液与灯光";
+      gricCard.append(maintTitle);
+      const maintDl = document.createElement("dl");
+      maintDl.className = "vehicle-kv-grid";
+      addKv(maintDl, "距下次保养", `${maint.distance_to_service_km ?? "--"} km / ${maint.days_to_service ?? "--"} 天`, "tnum");
+      if (hasVal(maint.service_warning)) addKv(maintDl, "保养告警", String(maint.service_warning));
+      if (hasVal(maint.oil_health_pct)) addKv(maintDl, "机油寿命", `${maint.oil_health_pct}%`, "tnum");
+      if (hasVal(maint.oil_level_status)) addKv(maintDl, "机油液位", String(maint.oil_level_status));
+      if (hasVal(maint.oil_pressure_status)) addKv(maintDl, "机油压力", String(maint.oil_pressure_status));
+      if (hasVal(maint.oil_temp_c)) addKv(maintDl, "机油温度", `${maint.oil_temp_c}°C`, "tnum");
+      if (hasVal(maint.brake_fluid_status)) addKv(maintDl, "制动液", String(maint.brake_fluid_status));
+      if (hasVal(maint.washer_fluid_status)) addKv(maintDl, "玻璃水", String(maint.washer_fluid_status));
+      if (hasVal(maint.coolant_level) || hasVal(maint.coolant_temp_c)) {
+        addKv(maintDl, "冷却液", `${maint.coolant_level ?? "--"}${hasVal(maint.coolant_temp_c) ? ` · ${maint.coolant_temp_c}°C` : ""}`);
+      }
+      if (hasVal(maint.high_beam) || hasVal(maint.low_beam)) {
+        addKv(maintDl, "远光 / 近光灯", `${fmtBool(maint.high_beam, "开", "关")} / ${fmtBool(maint.low_beam, "开", "关")}`);
+      }
+      if (hasVal(gric.unread_car_messages)) addKv(maintDl, "未读车联消息", `${gric.unread_car_messages} 条`, "tnum");
+      gricCard.append(maintDl);
     } else {
       const hint = document.createElement("p");
       hint.className = "hint";
@@ -1052,6 +1322,805 @@
       gricCard.append(hint);
     }
     wrap.append(gricCard);
+
+    // 4. 渲染扩展子标签页（充电与能耗 / 车机与安防 / 座舱与钥匙）
+    renderChargingExtendedPanel(chargeExtWrap, gricExt.charging);
+    renderGuardExtendedPanel(guardExtWrap, gricExt);
+    renderCabinExtendedPanel(cabinExtWrap, gricExt, extDirect);
+  }
+
+  /* ---------- Safe Map Links, Extended Panels & SVG Trajectory Helpers ---------- */
+
+  function validateLatLng(latRaw, lngRaw) {
+    if (latRaw === null || latRaw === undefined || latRaw === "" || lngRaw === null || lngRaw === undefined || lngRaw === "") {
+      return null;
+    }
+    const lat = Number(latRaw);
+    const lng = Number(lngRaw);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+    if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+    if (lat === 0 && lng === 0) return null;
+    return { lat, lng };
+  }
+
+  function createMapLinks(lat, lng, label = "车辆位置") {
+    const wrap = document.createElement("div");
+    wrap.className = "map-links";
+    const safeLat = lat.toFixed(6);
+    const safeLng = lng.toFixed(6);
+
+    const amap = document.createElement("a");
+    amap.className = "map-link-btn";
+    amap.href = `https://uri.amap.com/marker?position=${encodeURIComponent(`${safeLng},${safeLat}`)}&name=${encodeURIComponent(label)}`;
+    amap.target = "_blank";
+    amap.rel = "noopener noreferrer";
+    amap.textContent = "↗ 高德地图查看";
+
+    const osm = document.createElement("a");
+    osm.className = "map-link-btn";
+    osm.href = `https://www.openstreetmap.org/?mlat=${encodeURIComponent(safeLat)}&mlon=${encodeURIComponent(safeLng)}#map=16/${encodeURIComponent(safeLat)}/${encodeURIComponent(safeLng)}`;
+    osm.target = "_blank";
+    osm.rel = "noopener noreferrer";
+    osm.textContent = "↗ OpenStreetMap";
+
+    wrap.append(amap, osm);
+    return wrap;
+  }
+
+  function renderExtendedTabPlaceholder(container, msg) {
+    if (!container) return;
+    container.replaceChildren();
+    const p = document.createElement("p");
+    p.className = "hint";
+    p.style.margin = "0";
+    p.textContent = msg;
+    container.append(p);
+  }
+
+  function createExtJsonCard(title, data, summaryPairs = []) {
+    const card = document.createElement("article");
+    card.className = "vehicle-item-card";
+    const h = document.createElement("h4");
+    h.textContent = title;
+    card.append(h);
+
+    if (data === null || data === undefined || (typeof data === "object" && Object.keys(data).length === 0)) {
+      const p = document.createElement("p");
+      p.className = "hint";
+      p.style.margin = "0";
+      p.textContent = "暂无数据（车型可能不支持或接口未返回）。";
+      card.append(p);
+      return card;
+    }
+
+    if (Array.isArray(summaryPairs) && summaryPairs.length > 0) {
+      const dl = document.createElement("dl");
+      dl.className = "vehicle-kv-grid";
+      for (const [k, v] of summaryPairs) {
+        if (v === undefined || v === null || v === "") continue;
+        const item = document.createElement("div");
+        item.className = "vehicle-kv-item";
+        const dt = document.createElement("dt");
+        dt.textContent = k;
+        const dd = document.createElement("dd");
+        dd.textContent = typeof v === "object" ? JSON.stringify(v).slice(0, 120) : String(v);
+        item.append(dt, dd);
+        dl.append(item);
+      }
+      if (dl.children.length > 0) card.append(dl);
+    }
+
+    const det = document.createElement("details");
+    det.className = "ext-json-details";
+    const sum = document.createElement("summary");
+    sum.textContent = "查看完整字段 JSON";
+    const pre = document.createElement("pre");
+    pre.className = "ext-json-pre";
+    pre.textContent = JSON.stringify(data, null, 2).slice(0, 12000);
+    det.append(sum, pre);
+    card.append(det);
+    return card;
+  }
+
+  function renderChargingExtendedPanel(container, charging) {
+    if (!container) return;
+    container.replaceChildren();
+    if (!charging || typeof charging !== "object") {
+      renderExtendedTabPlaceholder(container, "暂未获取到充电预约与目标 SOC 配置（请确认已配置 GRIC 密钥并抓取完整车辆参数）。");
+      return;
+    }
+    const grid = document.createElement("div");
+    grid.className = "vehicle-grid";
+    const soc = charging.target_soc ?? charging.latest_soc;
+    const dischargeSoc = charging.discharge_soc ?? charging.latest_discharge_soc;
+    const compactObj = (obj) => {
+      const out = {};
+      for (const [k, v] of Object.entries(obj)) {
+        if (v !== undefined && v !== null && v !== "") out[k] = v;
+      }
+      return Object.keys(out).length > 0 ? out : null;
+    };
+    const chargePlanCombined = compactObj({
+      charging_plan: charging.charging_plan ?? charging.charging_plans,
+      once_charging_plan: charging.once_charging_plan ?? charging.once_plan,
+      booking_charge: charging.booking_charge,
+    });
+    const travelCombined = compactObj({
+      travel_plan: charging.travel_plan,
+      booking_vtm: charging.booking_vtm,
+    });
+    grid.append(
+      createExtJsonCard("目标 SOC 与放电阈值", { target_soc: soc, discharge_soc: dischargeSoc }, [
+        ["目标充电 SOC", soc !== undefined && soc !== null ? (typeof soc === "object" ? (soc.soc ?? soc.targetSoc ?? JSON.stringify(soc)) : `${soc}%`) : null],
+        ["放电截止 SOC", dischargeSoc !== undefined && dischargeSoc !== null ? (typeof dischargeSoc === "object" ? (dischargeSoc.soc ?? dischargeSoc.dischargeSoc ?? JSON.stringify(dischargeSoc)) : `${dischargeSoc}%`) : null],
+      ]),
+      createExtJsonCard("充电计划与预约", chargePlanCombined, []),
+      createExtJsonCard("出行计划与 VTM 预约", travelCombined, [])
+    );
+    container.append(grid);
+  }
+
+  function renderGuardExtendedPanel(container, gricExt) {
+    if (!container) return;
+    container.replaceChildren();
+    if (!gricExt || typeof gricExt !== "object") {
+      renderExtendedTabPlaceholder(container, "暂未获取到车机与安防数据。");
+      return;
+    }
+    const grid = document.createElement("div");
+    grid.className = "vehicle-grid";
+    grid.append(
+      createExtJsonCard("电源模式与桌面组件", { power_mode: gricExt.power_mode, widget_status: gricExt.widget_status }),
+      createExtJsonCard("车机流量信息", gricExt.flow),
+      createExtJsonCard("OTA 车机版本与检测", gricExt.ota),
+      createExtJsonCard("车联消息列表", gricExt.car_messages),
+      createExtJsonCard("哨兵模式照片 / 录像", gricExt.sentinel),
+      createExtJsonCard("电子围栏列表", gricExt.fences),
+      createExtJsonCard("车辆能力集与权限", { capabilities: gricExt.capabilities, permissions: gricExt.permissions })
+    );
+    container.append(grid);
+  }
+
+  function renderCabinExtendedPanel(container, gricExt, extDirect) {
+    if (!container) return;
+    container.replaceChildren();
+    const grid = document.createElement("div");
+    grid.className = "vehicle-grid";
+    grid.append(
+      createExtJsonCard("座舱舒适（空调预约/香氛/冷暖箱/供氧）", gricExt ? gricExt.cabin : null),
+      createExtJsonCard("数字钥匙（蓝牙/NFC/CCC 与余量）", gricExt ? gricExt.digital_keys : null),
+      createExtJsonCard("车辆授权分享与历史", gricExt ? gricExt.vehicle_shares : null),
+      createExtJsonCard("站内消息与经销商档案", extDirect || null)
+    );
+    container.append(grid);
+  }
+
+  function activateVehicleTab(tabId) {
+    state.activeVehicleTab = tabId;
+    const tabs = Array.from(document.querySelectorAll(".vehicle-subtab"));
+    for (const tab of tabs) {
+      const selected = tab.id === tabId;
+      tab.setAttribute("aria-selected", selected ? "true" : "false");
+      const panel = document.getElementById(tab.getAttribute("aria-controls") || "");
+      if (panel) panel.hidden = !selected;
+      if (selected && typeof tab.scrollIntoView === "function") {
+        try {
+          tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  /* ---------- Driving Trips & SVG Trackpoints ---------- */
+
+  function extractTripsArray(data) {
+    if (!data) return [];
+    if (Array.isArray(data.trips)) return data.trips;
+    if (Array.isArray(data.list)) return data.list;
+    if (Array.isArray(data.records)) return data.records;
+    if (data.data && Array.isArray(data.data.list)) return data.data.list;
+    if (data.data && Array.isArray(data.data.records)) return data.data.records;
+    return [];
+  }
+
+  function renderTripsView(res) {
+    const statusHint = document.getElementById("trips-status-hint");
+    const rankingsWrap = document.getElementById("trips-rankings-wrap");
+    const listWrap = document.getElementById("trips-list-wrap");
+    const pageInfo = document.getElementById("trips-page-info");
+    const prevBtn = document.getElementById("btn-trips-prev");
+    const nextBtn = document.getElementById("btn-trips-next");
+    if (!listWrap) return;
+
+    const trips = extractTripsArray(res);
+    const total = Number(res.total ?? res.data?.total ?? trips.length);
+    state.tripsTotal = Number.isFinite(total) ? total : trips.length;
+    if (pageInfo) pageInfo.textContent = `第 ${state.tripsPage} 页${total > 0 ? ` · 共 ${total} 条` : ""}`;
+    if (prevBtn) prevBtn.disabled = state.tripsPage <= 1;
+    if (nextBtn) nextBtn.disabled = trips.length < state.tripsPageSize;
+    if (statusHint) {
+      statusHint.textContent = trips.length > 0 ? `已拉取 ${trips.length} 条行程记录。` : (res.message || "当前页暂无行程记录。");
+    }
+
+    // Rankings (from snapshot or response)
+    const rankings = res.rankings || state.account?.vehicle_snapshot?.gric?.extended?.rankings || null;
+    if (rankingsWrap) {
+      rankingsWrap.replaceChildren();
+      if (rankings && typeof rankings === "object" && Object.keys(rankings).length > 0) {
+        rankingsWrap.hidden = false;
+        rankingsWrap.append(
+          createExtJsonCard("能耗与里程排行", rankings)
+        );
+      } else {
+        rankingsWrap.hidden = true;
+      }
+    }
+
+    listWrap.replaceChildren();
+    for (const trip of trips) {
+      const card = document.createElement("article");
+      card.className = "trip-card";
+      const tripId = String(trip.tripId ?? trip.trip_id ?? trip.id ?? "");
+      const startTime = trip.startTime ?? trip.start_time ?? "--";
+      const endTime = trip.endTime ?? trip.end_time ?? "--";
+      const dist = trip.distance ?? trip.mileage ?? trip.totalDistance;
+      const dur = trip.duration ?? trip.drivingTime ?? trip.costTime;
+      const avgSpeed = trip.avgSpeed ?? trip.averageSpeed ?? trip.avg_speed;
+      const energy = trip.electricityConsumption ?? trip.powerConsumption ?? trip.energy ?? trip.fuelConsumption;
+      const startAddr = trip.startAddress ?? trip.start_address ?? trip.startLocation ?? "";
+      const endAddr = trip.endAddress ?? trip.end_address ?? trip.endLocation ?? "";
+
+      const head = document.createElement("div");
+      head.className = "trip-card-head";
+      const title = document.createElement("strong");
+      title.className = "tnum";
+      title.textContent = `${formatIsoShort(startTime)} → ${formatIsoShort(endTime)}`;
+      head.append(title);
+      if (tripId) {
+        const trackBtn = document.createElement("button");
+        trackBtn.type = "button";
+        trackBtn.className = "btn-sm btn-ghost";
+        trackBtn.textContent = "查看 GPS 轨迹";
+        trackBtn.addEventListener("click", () => loadTripTrackpoints(tripId, trackBtn));
+        head.append(trackBtn);
+      }
+      card.append(head);
+
+      const dl = document.createElement("dl");
+      dl.className = "vehicle-kv-grid";
+      const addItem = (k, v) => {
+        if (v === undefined || v === null || v === "") return;
+        const item = document.createElement("div");
+        item.className = "vehicle-kv-item";
+        const dt = document.createElement("dt");
+        dt.textContent = k;
+        const dd = document.createElement("dd");
+        dd.textContent = String(v);
+        item.append(dt, dd);
+        dl.append(item);
+      };
+      addItem("行程里程", dist !== undefined && dist !== null ? `${dist} km` : "--");
+      addItem("行程时长", dur !== undefined && dur !== null ? `${dur}` : "--");
+      addItem("平均车速", avgSpeed !== undefined && avgSpeed !== null ? `${avgSpeed} km/h` : "--");
+      addItem("能耗 / 油耗", energy !== undefined && energy !== null ? String(energy) : "--");
+      if (startAddr) addItem("起点", startAddr);
+      if (endAddr) addItem("终点", endAddr);
+      card.append(dl);
+
+      const sc = validateLatLng(trip.startLat ?? trip.startLatitude ?? trip.start_lat, trip.startLng ?? trip.startLongitude ?? trip.start_lng);
+      const ec = validateLatLng(trip.endLat ?? trip.endLatitude ?? trip.end_lat, trip.endLng ?? trip.endLongitude ?? trip.end_lng);
+      if (sc || ec) {
+        const row = document.createElement("div");
+        row.className = "map-links";
+        if (sc) {
+          const a = document.createElement("a");
+          a.className = "map-link-btn";
+          a.href = `https://uri.amap.com/marker?position=${encodeURIComponent(`${sc.lng.toFixed(6)},${sc.lat.toFixed(6)}`)}&name=${encodeURIComponent("行程起点")}`;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = "起点地图";
+          row.append(a);
+        }
+        if (ec) {
+          const a = document.createElement("a");
+          a.className = "map-link-btn";
+          a.href = `https://uri.amap.com/marker?position=${encodeURIComponent(`${ec.lng.toFixed(6)},${ec.lat.toFixed(6)}`)}&name=${encodeURIComponent("行程终点")}`;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = "终点地图";
+          row.append(a);
+        }
+        card.append(row);
+      }
+      listWrap.append(card);
+    }
+  }
+
+  function renderTrackpointsSvg(points) {
+    const NS = "http://www.w3.org/2000/svg";
+    const W = 600;
+    const H = 220;
+    const PAD = 24;
+    const svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    svg.setAttribute("class", "trackpoints-svg");
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", `包含 ${points.length} 个 GPS 轨迹点的折线示意图`);
+
+    let minLat = Infinity;
+    let maxLat = -Infinity;
+    let minLng = Infinity;
+    let maxLng = -Infinity;
+    for (const p of points) {
+      if (p.lat < minLat) minLat = p.lat;
+      if (p.lat > maxLat) maxLat = p.lat;
+      if (p.lng < minLng) minLng = p.lng;
+      if (p.lng > maxLng) maxLng = p.lng;
+    }
+    const spanLng = Math.max(0.0001, maxLng - minLng);
+    const spanLat = Math.max(0.0001, maxLat - minLat);
+    const innerW = W - PAD * 2;
+    const innerH = H - PAD * 2;
+    const scale = Math.min(innerW / spanLng, innerH / spanLat);
+    const offsetX = PAD + (innerW - spanLng * scale) / 2;
+    const offsetY = PAD + (innerH - spanLat * scale) / 2;
+
+    const mapPt = (p) => [
+      (offsetX + (p.lng - minLng) * scale).toFixed(1),
+      (offsetY + (maxLat - p.lat) * scale).toFixed(1),
+    ];
+
+    const poly = document.createElementNS(NS, "polyline");
+    poly.setAttribute("fill", "none");
+    poly.setAttribute("stroke", "#319af6");
+    poly.setAttribute("stroke-width", "3");
+    poly.setAttribute("stroke-linecap", "round");
+    poly.setAttribute("stroke-linejoin", "round");
+    poly.setAttribute("points", points.map((p) => mapPt(p).join(",")).join(" "));
+    svg.append(poly);
+
+    const [sx, sy] = mapPt(points[0]);
+    const startCircle = document.createElementNS(NS, "circle");
+    startCircle.setAttribute("cx", sx);
+    startCircle.setAttribute("cy", sy);
+    startCircle.setAttribute("r", "5.5");
+    startCircle.setAttribute("fill", "#1b7f52");
+    svg.append(startCircle);
+
+    const [ex, ey] = mapPt(points[points.length - 1]);
+    const endCircle = document.createElementNS(NS, "circle");
+    endCircle.setAttribute("cx", ex);
+    endCircle.setAttribute("cy", ey);
+    endCircle.setAttribute("r", "5.5");
+    endCircle.setAttribute("fill", "#c23344");
+    svg.append(endCircle);
+
+    return svg;
+  }
+
+  async function loadTripsPage(pageNum) {
+    const btn = document.getElementById("btn-load-trips");
+    if (btn) btn.disabled = true;
+    showToast("正在拉取行车日志…", "info");
+    try {
+      const res = await apiFetch("/api/account/vehicle/trips", {
+        method: "POST",
+        body: JSON.stringify({ page_num: pageNum, page_size: state.tripsPageSize }),
+      });
+      state.tripsPage = pageNum;
+      renderTripsView(res);
+      showToast("行车日志已更新", "success");
+    } catch (err) {
+      showToast(err.message, "danger");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function loadTripTrackpoints(tripId, triggerBtn) {
+    if (triggerBtn) triggerBtn.disabled = true;
+    const panel = document.getElementById("trip-trackpoints-panel");
+    const summaryEl = document.getElementById("trackpoints-summary");
+    const svgWrap = document.getElementById("trackpoints-svg-wrap");
+    const linksWrap = document.getElementById("trackpoints-links");
+    try {
+      const res = await apiFetch("/api/account/vehicle/trips/trackpoints", {
+        method: "POST",
+        body: JSON.stringify({ trip_id: tripId }),
+      });
+      const rawPts = res.trackpoints || res.points || res.data?.list || res.data || [];
+      const validPts = [];
+      for (const item of Array.isArray(rawPts) ? rawPts : []) {
+        const c = validateLatLng(item.lat ?? item.latitude, item.lng ?? item.lon ?? item.longitude);
+        if (c) validPts.push(c);
+      }
+      if (panel) panel.hidden = false;
+      if (svgWrap) svgWrap.replaceChildren();
+      if (linksWrap) linksWrap.replaceChildren();
+
+      if (validPts.length >= 2) {
+        if (summaryEl) {
+          summaryEl.textContent = `行程 ${tripId} 共 ${validPts.length} 个有效 GPS 轨迹点（绿点=起点，红点=终点）。`;
+        }
+        if (svgWrap) svgWrap.append(renderTrackpointsSvg(validPts));
+        if (linksWrap) {
+          linksWrap.append(createMapLinks(validPts[validPts.length - 1].lat, validPts[validPts.length - 1].lng, `行程终点 ${tripId}`));
+        }
+      } else if (validPts.length === 1) {
+        if (summaryEl) summaryEl.textContent = `行程 ${tripId} 仅返回 1 个坐标点。`;
+        if (linksWrap) linksWrap.append(createMapLinks(validPts[0].lat, validPts[0].lng, `行程点 ${tripId}`));
+      } else {
+        if (summaryEl) summaryEl.textContent = res.message || `行程 ${tripId} 未返回可用 GPS 轨迹点。`;
+      }
+      showToast("GPS 轨迹已加载", "success");
+    } catch (err) {
+      showToast(err.message, "danger");
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
+  async function loadChargingRecordsPage(pageNum) {
+    const btn = document.getElementById("btn-load-charging-records");
+    const statusHint = document.getElementById("charge-status-hint");
+    const wrap = document.getElementById("charge-records-wrap");
+    const pageInfo = document.getElementById("charge-page-info");
+    const prevBtn = document.getElementById("btn-charge-prev");
+    const nextBtn = document.getElementById("btn-charge-next");
+    if (btn) btn.disabled = true;
+    showToast("正在查询历史充电记录…", "info");
+    try {
+      const res = await apiFetch("/api/account/vehicle/charging-records", {
+        method: "POST",
+        body: JSON.stringify({ page_num: pageNum, page_size: state.chargingPageSize }),
+      });
+      state.chargingPage = pageNum;
+      const list = res.records || res.list || res.data?.list || res.data?.records || [];
+      const arr = Array.isArray(list) ? list : [];
+      if (pageInfo) pageInfo.textContent = `第 ${pageNum} 页`;
+      if (prevBtn) prevBtn.disabled = pageNum <= 1;
+      if (nextBtn) nextBtn.disabled = arr.length < state.chargingPageSize;
+      if (statusHint) statusHint.textContent = arr.length > 0 ? `已返回 ${arr.length} 条充电记录。` : (res.message || "当前页暂无充电记录。");
+      if (wrap) {
+        wrap.replaceChildren();
+        for (const rec of arr) {
+          const item = document.createElement("div");
+          item.className = "ext-item";
+          const head = document.createElement("div");
+          head.className = "ext-item-head";
+          const title = document.createElement("strong");
+          title.textContent = rec.stationName || rec.address || formatIsoShort(rec.startTime || rec.start_time) || "充电记录";
+          const badge = document.createElement("span");
+          badge.className = "pill pill-brand tnum";
+          badge.textContent = rec.chargePower !== undefined || rec.energy !== undefined ? `${rec.chargePower ?? rec.energy} kWh` : (rec.chargeType || "充电");
+          head.append(title, badge);
+          const meta = document.createElement("div");
+          meta.className = "hint tnum";
+          meta.textContent = [
+            rec.startTime ? `开始 ${formatIsoShort(rec.startTime)}` : "",
+            rec.endTime ? `结束 ${formatIsoShort(rec.endTime)}` : "",
+            rec.startSoc !== undefined && rec.endSoc !== undefined ? `SOC ${rec.startSoc}% → ${rec.endSoc}%` : "",
+          ].filter(Boolean).join(" · ") || JSON.stringify(rec).slice(0, 120);
+          item.append(head, meta);
+          wrap.append(item);
+        }
+      }
+      showToast("充电记录已更新", "success");
+    } catch (err) {
+      showToast(err.message, "danger");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  /* ---------- Remote Vehicle Control (50s Disclaimer + Secondary Confirmation) ---------- */
+
+  function stopRcDisclaimerTimer() {
+    if (state.rcDisclaimerIntervalId !== null) {
+      clearInterval(state.rcDisclaimerIntervalId);
+      state.rcDisclaimerIntervalId = null;
+    }
+  }
+
+  function updateRcDisclaimerCountdownUi() {
+    const cdEl = document.getElementById("rc-disclaimer-countdown");
+    const chk = document.getElementById("rc-disclaimer-checkbox");
+    const confirmBtn = document.getElementById("btn-rc-disclaimer-confirm");
+    const remMs = state.rcDisclaimerDeadlineMs > 0 ? state.rcDisclaimerDeadlineMs - Date.now() : 0;
+    const remSec = remMs > 0 ? Math.ceil(remMs / 1000) : 0;
+    state.rcDisclaimerRemaining = remSec;
+
+    if (cdEl) {
+      if (remSec > 0) {
+        cdEl.className = "pill pill-warning rc-countdown-pill tnum";
+        cdEl.textContent = `请仔细阅读全部风险条款（剩余 ${remSec} 秒）`;
+      } else {
+        cdEl.className = "pill pill-success rc-countdown-pill tnum";
+        cdEl.textContent = "阅读计时已完成（勾选后可启用）";
+        stopRcDisclaimerTimer();
+      }
+    }
+    if (confirmBtn) {
+      confirmBtn.disabled = !(remSec <= 0 && Boolean(chk && chk.checked));
+    }
+  }
+
+  function startRcDisclaimerCountdown(remainingSec) {
+    stopRcDisclaimerTimer();
+    const sec = Math.max(0, Number(remainingSec || 0));
+    state.rcDisclaimerDeadlineMs = sec > 0 ? Date.now() + sec * 1000 : 0;
+    updateRcDisclaimerCountdownUi();
+    if (sec > 0) {
+      state.rcDisclaimerIntervalId = window.setInterval(updateRcDisclaimerCountdownUi, 250);
+    }
+  }
+
+  function riskBadgeMeta(level) {
+    if (level === "high") return ["高风险", "rc-risk-high", "risk-high"];
+    if (level === "medium") return ["中风险", "rc-risk-medium", "risk-medium"];
+    return ["低风险", "rc-risk-low", "risk-low"];
+  }
+
+  function buildRcParamsForAction(actionObj) {
+    const a = actionObj.action || "";
+    if (a === "climate_start") {
+      const tempEl = document.getElementById("rc-param-temp");
+      const durEl = document.getElementById("rc-param-duration");
+      const temperature = tempEl ? Number(tempEl.value || 22) : 22;
+      const duration_min = durEl ? Number(durEl.value || 15) : 15;
+      return {
+        params: { temperature, duration_min },
+        summary: `目标温度 ${temperature}°C · 持续 ${duration_min} 分钟`,
+      };
+    }
+    if (a === "seat_heat") {
+      const seatEl = document.getElementById("rc-param-seat");
+      const lvlEl = document.getElementById("rc-param-seat-level");
+      const seat = seatEl ? seatEl.value : "driver";
+      const level = lvlEl ? Number(lvlEl.value) : 2;
+      return {
+        params: { seat, level },
+        summary: `${seat === "passenger" ? "副驾座椅" : "主驾座椅"} · ${level} 档${level === 0 ? "（关闭）" : ""}`,
+      };
+    }
+    if (a === "steering_heat") {
+      const stEl = document.getElementById("rc-param-steering-enable");
+      const enable = stEl ? stEl.value === "true" : true;
+      return {
+        params: { enable },
+        summary: enable ? "开启方向盘加热" : "关闭方向盘加热",
+      };
+    }
+    return { params: {}, summary: "" };
+  }
+
+  function openRcConfirmDialog(actionObj) {
+    const { params, summary } = buildRcParamsForAction(actionObj);
+    state.rcPendingAction = { actionObj, params, summary };
+    const dlg = document.getElementById("rc-confirm-dialog");
+    const riskBadge = document.getElementById("rc-confirm-risk-badge");
+    const labelEl = document.getElementById("rc-confirm-action-label");
+    const warnEl = document.getElementById("rc-confirm-warning");
+    const paramsEl = document.getElementById("rc-confirm-params");
+    const errEl = document.getElementById("rc-confirm-error");
+    const [riskText, riskCls] = riskBadgeMeta(actionObj.risk_level);
+
+    if (riskBadge) {
+      riskBadge.className = `pill ${riskCls}`;
+      riskBadge.textContent = riskText;
+    }
+    if (labelEl) labelEl.textContent = actionObj.label || actionObj.action;
+    if (warnEl) warnEl.textContent = actionObj.confirm_warning || "即将向车辆发送远程物理控制指令，请确认周边环境安全。";
+    if (paramsEl) {
+      if (summary) {
+        paramsEl.hidden = false;
+        paramsEl.textContent = `指令参数：${summary}`;
+      } else {
+        paramsEl.hidden = true;
+        paramsEl.textContent = "";
+      }
+    }
+    if (errEl) errEl.hidden = true;
+    if (dlg && !dlg.open) dlg.showModal();
+  }
+
+  function renderRcFeedback(res) {
+    const box = document.getElementById("rc-feedback-box");
+    const pill = document.getElementById("rc-fb-status-pill");
+    const msg = document.getElementById("rc-fb-message");
+    const meta = document.getElementById("rc-fb-meta");
+    const pollBtn = document.getElementById("btn-rc-poll");
+    if (!box) return;
+
+    box.hidden = false;
+    const status = String(res.command_status || (res.ok ? "success" : "failed")).toLowerCase();
+    state.rcLastSessionId = String(res.session_id || "");
+
+    const isPending = ["submitted", "processing", "pending", "queued", "running", "accepted"].includes(status);
+    const isOk = res.ok && !isPending && ["success", "cmd_success", "completed", "finished"].includes(status);
+    if (pill) {
+      pill.className = `pill ${isPending ? "pill-warning" : isOk ? "pill-success" : "pill-danger"}`;
+      pill.textContent = isPending ? "执行中" : isOk ? "✓ 已完成" : status || "异常";
+    }
+    if (msg) msg.textContent = res.message || (res.ok ? "指令已下发" : "指令执行未成功");
+    if (meta) {
+      meta.textContent = [
+        res.service_id ? `serviceId: ${res.service_id}` : "",
+        res.session_id ? `sessionId: ${res.session_id}` : "",
+        res.executed_at ? `时间: ${formatIsoShort(res.executed_at)}` : "",
+      ].filter(Boolean).join(" · ");
+    }
+    if (pollBtn) {
+      pollBtn.hidden = !(isPending && Boolean(state.rcLastSessionId));
+    }
+  }
+
+  function renderRemoteControlActions(actions) {
+    const grid = document.getElementById("rc-actions-grid");
+    if (!grid) return;
+    grid.replaceChildren();
+    const list = Array.isArray(actions) ? actions : [];
+    const catMeta = {
+      lock: "门锁与后备箱",
+      find: "寻车提醒",
+      window: "车窗控制",
+      climate: "空调与舒适",
+      charge: "充电控制",
+    };
+    const grouped = new Map();
+    for (const act of list) {
+      const cat = act.category || "other";
+      if (!grouped.has(cat)) grouped.set(cat, []);
+      grouped.get(cat).push(act);
+    }
+
+    for (const [cat, items] of grouped.entries()) {
+      const card = document.createElement("article");
+      card.className = "rc-category-card";
+      const h = document.createElement("h4");
+      h.textContent = catMeta[cat] || cat;
+      card.append(h);
+
+      if (cat === "climate") {
+        const pBar = document.createElement("div");
+        pBar.className = "rc-inline-params";
+
+        const makeNumField = (id, label, min, max, step, val) => {
+          const f = document.createElement("div");
+          f.className = "field";
+          const lb = document.createElement("label");
+          lb.htmlFor = id;
+          lb.textContent = label;
+          const inp = document.createElement("input");
+          inp.type = "number";
+          inp.id = id;
+          inp.min = String(min);
+          inp.max = String(max);
+          inp.step = String(step);
+          inp.value = String(val);
+          f.append(lb, inp);
+          return f;
+        };
+
+        const makeSelField = (id, label, opts, val) => {
+          const f = document.createElement("div");
+          f.className = "field";
+          const lb = document.createElement("label");
+          lb.htmlFor = id;
+          lb.textContent = label;
+          const sel = document.createElement("select");
+          sel.id = id;
+          for (const [ov, ol] of opts) {
+            const o = document.createElement("option");
+            o.value = String(ov);
+            o.textContent = ol;
+            if (String(ov) === String(val)) o.selected = true;
+            sel.append(o);
+          }
+          f.append(lb, sel);
+          return f;
+        };
+
+        pBar.append(
+          makeNumField("rc-param-temp", "空调温度(°C)", 16, 30, 0.5, 22),
+          makeNumField("rc-param-duration", "运行时长(分)", 5, 30, 1, 15),
+          makeSelField("rc-param-seat", "加热座椅", [["driver", "主驾"], ["passenger", "副驾"]], "driver"),
+          makeSelField("rc-param-seat-level", "加热档位", [[0, "0(关)"], [1, "1档"], [2, "2档"], [3, "3档"]], 2),
+          makeSelField("rc-param-steering-enable", "方向盘加热", [["true", "开启"], ["false", "关闭"]], "true")
+        );
+        card.append(pBar);
+      }
+
+      const row = document.createElement("div");
+      row.className = "rc-action-btn-row";
+      for (const act of items) {
+        const [, , btnRiskCls] = riskBadgeMeta(act.risk_level);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `rc-action-btn ${btnRiskCls}`;
+        btn.textContent = act.label || act.action;
+        btn.addEventListener("click", () => openRcConfirmDialog(act));
+        row.append(btn);
+      }
+      card.append(row);
+      grid.append(card);
+    }
+  }
+
+  function renderRemoteControlPanel(acc) {
+    const rc = acc.remote_control || {};
+    const adminOffEl = document.getElementById("rc-state-admin-off");
+    const needDiscEl = document.getElementById("rc-state-need-disclaimer");
+    const readyEl = document.getElementById("rc-state-ready");
+    const userToggle = document.getElementById("rc-user-enabled-toggle");
+    const userStatusPill = document.getElementById("rc-user-status-pill");
+    const acceptedMeta = document.getElementById("rc-accepted-meta");
+    const disabledHint = document.getElementById("rc-controls-disabled-hint");
+    const controlsArea = document.getElementById("rc-controls-area");
+    const logsList = document.getElementById("rc-logs-list");
+
+    const adminEnabled = Boolean(rc.admin_enabled);
+    const discAccepted = Boolean(rc.disclaimer_accepted);
+    const userEnabled = Boolean(rc.user_enabled);
+
+    if (adminOffEl) adminOffEl.hidden = adminEnabled;
+    if (needDiscEl) needDiscEl.hidden = !adminEnabled || discAccepted;
+    if (readyEl) readyEl.hidden = !adminEnabled || !discAccepted;
+
+    if (adminEnabled && discAccepted) {
+      if (userToggle) userToggle.checked = userEnabled;
+      if (userStatusPill) {
+        userStatusPill.className = `pill ${userEnabled ? "pill-success" : ""}`;
+        userStatusPill.textContent = userEnabled ? "已开启" : "已关闭";
+      }
+      if (acceptedMeta) {
+        acceptedMeta.textContent = rc.disclaimer_accepted_at
+          ? `免责确认于 ${formatIsoShort(rc.disclaimer_accepted_at)}`
+          : "";
+      }
+      if (disabledHint) disabledHint.hidden = userEnabled;
+      if (controlsArea) controlsArea.hidden = !userEnabled;
+      if (userEnabled) renderRemoteControlActions(rc.actions || []);
+    }
+
+    // 个人端到端加密控车记录
+    if (logsList) {
+      logsList.replaceChildren();
+      const logs = Array.isArray(acc.remote_control_logs) ? acc.remote_control_logs : [];
+      if (acc.vault_locked) {
+        const p = document.createElement("p");
+        p.className = "hint";
+        p.style.margin = "0";
+        p.textContent = "个人数据端到端加密已锁定，解锁后可查看历史控车记录。";
+        logsList.append(p);
+      } else if (logs.length === 0) {
+        const p = document.createElement("p");
+        p.className = "hint";
+        p.style.margin = "0";
+        p.textContent = "暂无控车操作记录。";
+        logsList.append(p);
+      } else {
+        for (const item of logs) {
+          const row = document.createElement("div");
+          row.className = "rc-log-item";
+          const left = document.createElement("div");
+          const title = document.createElement("strong");
+          title.textContent = item.action_label || item.action || "控车指令";
+          const meta = document.createElement("span");
+          meta.className = "hint mono";
+          meta.style.marginInlineStart = "0.5rem";
+          meta.textContent = `${formatIsoShort(item.executed_at || item.created_at)} · ${item.message || item.command_status || ""}`;
+          left.append(title, meta);
+          const badge = document.createElement("span");
+          badge.className = `pill ${item.ok ? "pill-success" : "pill-danger"}`;
+          badge.textContent = item.command_status || (item.ok ? "成功" : "失败");
+          row.append(left, badge);
+          logsList.append(row);
+        }
+      }
+    }
   }
 
   function renderTelemetryConsole(payload) {
@@ -1625,7 +2694,17 @@
         vehAutoPill.textContent = "定时关闭";
       }
     }
+    const vaultLockedCard = document.getElementById("vault-locked-card");
+    const e2eePill = document.getElementById("vehicle-e2ee-pill");
+    if (vaultLockedCard) vaultLockedCard.hidden = !acc.vault_locked;
+    if (e2eePill) {
+      e2eePill.className = acc.vault_locked ? "pill pill-warning" : "pill pill-brand";
+      e2eePill.textContent = acc.vault_locked
+        ? "端到端加密已锁定 · 请输入密码解锁"
+        : "用户密钥端到端加密 · 管理员不可见";
+    }
     renderVehicleCard(acc.vehicle_snapshot || null, Boolean(acc.gric_configured));
+    renderRemoteControlPanel(acc);
 
     const ch = acc.notify_channels || {};
     const channelLabels = [
@@ -2215,6 +3294,8 @@
       "pw-old",
       "pw-new",
       "rebind-json-input",
+      "vault-unlock-password",
+      "rc-pin-code",
       "lynkco-sms-mobile",
       "lynkco-sms-code",
       "lynkco-rebind-json-input",
@@ -2509,6 +3590,245 @@
         }
       });
     });
+
+    // Vehicle subtabs + full keyboard navigation (ArrowLeft/ArrowRight/Home/End)
+    const vehTabs = Array.from(document.querySelectorAll(".vehicle-subtab"));
+    vehTabs.forEach((tab, idx) => {
+      tab.addEventListener("click", () => activateVehicleTab(tab.id));
+      tab.addEventListener("keydown", (e) => {
+        let nextIdx = -1;
+        if (e.key === "ArrowRight") nextIdx = (idx + 1) % vehTabs.length;
+        else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + vehTabs.length) % vehTabs.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = vehTabs.length - 1;
+        if (nextIdx >= 0) {
+          e.preventDefault();
+          vehTabs[nextIdx].focus();
+          activateVehicleTab(vehTabs[nextIdx].id);
+        }
+      });
+    });
+
+    // User-keyed E2EE Vault unlock form
+    const vaultUnlockForm = document.getElementById("vault-unlock-form");
+    if (vaultUnlockForm) {
+      vaultUnlockForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!vaultUnlockForm.reportValidity()) return;
+        const pwEl = document.getElementById("vault-unlock-password");
+        const errEl = document.getElementById("vault-unlock-error");
+        const btn = document.getElementById("btn-vault-unlock");
+        if (errEl) errEl.hidden = true;
+        if (btn) btn.disabled = true;
+        try {
+          const res = await apiFetch("/api/account/vault/unlock", {
+            method: "POST",
+            body: JSON.stringify({ password: pwEl.value }),
+          });
+          pwEl.value = "";
+          if (res.account) renderAccountDashboard(res.account);
+          else await refreshSessionAndPublic();
+          showToast("个人加密数据已解锁", "success");
+        } catch (err) {
+          if (errEl) {
+            errEl.textContent = err.message;
+            errEl.hidden = false;
+          }
+          showToast(err.message, "danger");
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      });
+    }
+
+    // Driving trips & trackpoints & charging records
+    const loadTripsBtn = document.getElementById("btn-load-trips");
+    if (loadTripsBtn) loadTripsBtn.addEventListener("click", () => loadTripsPage(1));
+    const tripsPrevBtn = document.getElementById("btn-trips-prev");
+    if (tripsPrevBtn) tripsPrevBtn.addEventListener("click", () => loadTripsPage(Math.max(1, state.tripsPage - 1)));
+    const tripsNextBtn = document.getElementById("btn-trips-next");
+    if (tripsNextBtn) tripsNextBtn.addEventListener("click", () => loadTripsPage(state.tripsPage + 1));
+    const tpCloseBtn = document.getElementById("btn-trackpoints-close");
+    if (tpCloseBtn) {
+      tpCloseBtn.addEventListener("click", () => {
+        const panel = document.getElementById("trip-trackpoints-panel");
+        if (panel) panel.hidden = true;
+      });
+    }
+
+    const loadChgBtn = document.getElementById("btn-load-charging-records");
+    if (loadChgBtn) loadChgBtn.addEventListener("click", () => loadChargingRecordsPage(1));
+    const chgPrevBtn = document.getElementById("btn-charge-prev");
+    if (chgPrevBtn) chgPrevBtn.addEventListener("click", () => loadChargingRecordsPage(Math.max(1, state.chargingPage - 1)));
+    const chgNextBtn = document.getElementById("btn-charge-next");
+    if (chgNextBtn) chgNextBtn.addEventListener("click", () => loadChargingRecordsPage(state.chargingPage + 1));
+
+    // Remote Control 50s disclaimer flow
+    const rcDiscDialog = document.getElementById("rc-disclaimer-dialog");
+    const rcDiscChk = document.getElementById("rc-disclaimer-checkbox");
+    const rcDiscConfirmBtn = document.getElementById("btn-rc-disclaimer-confirm");
+    const rcDiscCancelBtn = document.getElementById("btn-rc-disclaimer-cancel");
+    const rcStartDiscBtn = document.getElementById("btn-rc-start-disclaimer");
+
+    if (rcDiscDialog) {
+      rcDiscDialog.addEventListener("cancel", (e) => {
+        e.preventDefault();
+      });
+    }
+    if (rcDiscChk) {
+      rcDiscChk.addEventListener("change", () => updateRcDisclaimerCountdownUi());
+    }
+    if (rcDiscCancelBtn && rcDiscDialog) {
+      rcDiscCancelBtn.addEventListener("click", () => {
+        stopRcDisclaimerTimer();
+        closeDialogSmooth(rcDiscDialog);
+      });
+    }
+    if (rcStartDiscBtn && rcDiscDialog) {
+      rcStartDiscBtn.addEventListener("click", async () => {
+        rcStartDiscBtn.disabled = true;
+        try {
+          const res = await apiFetch("/api/account/vehicle/control/disclaimer/start", { method: "POST" });
+          state.rcDisclaimerVersion = res.version || "";
+          const verEl = document.getElementById("rc-disclaimer-version");
+          const secEl = document.getElementById("rc-disclaimer-sections");
+          const errEl = document.getElementById("rc-disclaimer-error");
+          if (verEl) verEl.textContent = state.rcDisclaimerVersion || "--";
+          if (secEl) renderLegalSections(secEl, res.sections || []);
+          if (rcDiscChk) rcDiscChk.checked = false;
+          if (errEl) errEl.hidden = true;
+          startRcDisclaimerCountdown(res.remaining_sec ?? res.wait_sec ?? 50);
+          if (!rcDiscDialog.open) rcDiscDialog.showModal();
+        } catch (err) {
+          showToast(err.message, "danger");
+        } finally {
+          rcStartDiscBtn.disabled = false;
+        }
+      });
+    }
+    if (rcDiscConfirmBtn && rcDiscDialog) {
+      rcDiscConfirmBtn.addEventListener("click", async () => {
+        if (state.rcDisclaimerRemaining > 0 || !(rcDiscChk && rcDiscChk.checked)) return;
+        rcDiscConfirmBtn.disabled = true;
+        const errEl = document.getElementById("rc-disclaimer-error");
+        if (errEl) errEl.hidden = true;
+        try {
+          const res = await apiFetch("/api/account/vehicle/control/disclaimer/accept", {
+            method: "POST",
+            body: JSON.stringify({
+              version: state.rcDisclaimerVersion,
+              accepted: true,
+            }),
+          });
+          stopRcDisclaimerTimer();
+          await closeDialogSmooth(rcDiscDialog);
+          if (res.account) renderAccountDashboard(res.account);
+          else await refreshSessionAndPublic();
+          showToast("已完成 50 秒风险免责确认，远程车控已启用", "success");
+        } catch (err) {
+          if (err.code === "disclaimer_read_time_insufficient" && err.detail?.remaining_sec !== undefined) {
+            startRcDisclaimerCountdown(Number(err.detail.remaining_sec));
+          }
+          if (errEl) {
+            errEl.textContent = err.message;
+            errEl.hidden = false;
+          }
+          showToast(err.message, "warning");
+          updateRcDisclaimerCountdownUi();
+        }
+      });
+    }
+
+    // Remote Control user self-toggle
+    const rcUserToggle = document.getElementById("rc-user-enabled-toggle");
+    if (rcUserToggle) {
+      rcUserToggle.addEventListener("change", async () => {
+        const wantEnabled = rcUserToggle.checked;
+        rcUserToggle.disabled = true;
+        try {
+          const updated = await apiFetch("/api/account/settings", {
+            method: "PUT",
+            body: JSON.stringify({ remote_control_enabled_by_user: wantEnabled }),
+          });
+          renderAccountDashboard(updated);
+          showToast(wantEnabled ? "已开启本账号远程车控" : "已关闭本账号远程车控", "success");
+        } catch (err) {
+          rcUserToggle.checked = !wantEnabled;
+          showToast(err.message, "danger");
+        } finally {
+          rcUserToggle.disabled = false;
+        }
+      });
+    }
+
+    // Remote Control secondary confirmation modal & execution
+    const rcConfirmDialog = document.getElementById("rc-confirm-dialog");
+    wireDialogAnimatedCancel(rcConfirmDialog);
+    const rcConfirmCancel = document.getElementById("btn-rc-confirm-cancel");
+    if (rcConfirmCancel && rcConfirmDialog) {
+      rcConfirmCancel.addEventListener("click", () => {
+        state.rcPendingAction = null;
+        closeDialogSmooth(rcConfirmDialog);
+      });
+    }
+    const rcConfirmSubmit = document.getElementById("btn-rc-confirm-submit");
+    if (rcConfirmSubmit && rcConfirmDialog) {
+      rcConfirmSubmit.addEventListener("click", async () => {
+        const pending = state.rcPendingAction;
+        if (!pending) return;
+        rcConfirmSubmit.disabled = true;
+        const errEl = document.getElementById("rc-confirm-error");
+        if (errEl) errEl.hidden = true;
+        const pinInput = document.getElementById("rc-pin-code");
+        const pinCode = pinInput ? pinInput.value.trim() : "";
+        try {
+          const res = await apiFetch("/api/account/vehicle/control/execute", {
+            method: "POST",
+            body: JSON.stringify({
+              action: pending.actionObj.action,
+              params: pending.params || {},
+              confirm_ack: true,
+              pin_code: pinCode,
+            }),
+          });
+          if (pinInput) pinInput.value = "";
+          state.rcPendingAction = null;
+          await closeDialogSmooth(rcConfirmDialog);
+          renderRcFeedback(res);
+          showToast(res.message || "车控指令已发送", res.ok ? "success" : "warning");
+          await refreshSessionAndPublic();
+        } catch (err) {
+          if (errEl) {
+            errEl.textContent = err.message;
+            errEl.hidden = false;
+          }
+          showToast(err.message, "danger");
+        } finally {
+          rcConfirmSubmit.disabled = false;
+        }
+      });
+    }
+
+    // Remote Control manual poll status
+    const rcPollBtn = document.getElementById("btn-rc-poll");
+    if (rcPollBtn) {
+      rcPollBtn.addEventListener("click", async () => {
+        if (!state.rcLastSessionId) return;
+        rcPollBtn.disabled = true;
+        try {
+          const res = await apiFetch("/api/account/vehicle/control/poll", {
+            method: "POST",
+            body: JSON.stringify({ session_id: state.rcLastSessionId }),
+          });
+          renderRcFeedback(res);
+          showToast(res.message || "已刷新指令状态", "info");
+        } catch (err) {
+          showToast(err.message, "danger");
+        } finally {
+          rcPollBtn.disabled = false;
+        }
+      });
+    }
 
     // Visual schedule window radio cards synced with hidden select
     document.querySelectorAll('input[name="set_window_radio"]').forEach((radio) => {
@@ -2914,6 +4234,7 @@
             if (res.cooldown.server_now_ts) syncServerClock(res.cooldown.server_now_ts);
             setActionCooldown("vehicle_check", res.cooldown.retry_after_sec, res.cooldown.cooldown_sec);
           }
+          if (state.account) state.account.vehicle_snapshot = res.snapshot || null;
           renderVehicleCard(res.snapshot || null, Boolean(res.gric_configured));
           renderTelemetryConsole(res);
           showToast(res.summary || "车辆参数采集完成", "success");

@@ -30,6 +30,7 @@ from server.models import (
     AdminOtaApplyRequest,
     AdminOtaCheckRequest,
     AdminOtaSettingsRequest,
+    AdminRemoteControlToggleRequest,
     AdminSecretsManualRequest,
     AdminSettingsUpdateRequest,
 )
@@ -226,6 +227,10 @@ def admin_overview(
         )
         pause_reason = redact_text(st.db.get_setting("scheduler_pause_reason", "", conn=conn))
         announcement = st.db.get_setting("announcement", "", conn=conn)
+        remote_control_enabled = (
+            st.db.get_setting("remote_control_enabled", "0", conn=conn).strip().lower()
+            in ("1", "true", "yes", "on")
+        )
         total_invites = int(conn.execute("SELECT COUNT(*) FROM invite_codes").fetchone()[0])
         active_invites = int(
             conn.execute(
@@ -276,6 +281,7 @@ def admin_overview(
             "require_invite_code": st.auth_svc.is_invite_required(),
             "announcement": announcement,
             "allow_custom_time": st.config.run_mode == "self_hosted",
+            "remote_control_enabled": remote_control_enabled,
         },
     }
 
@@ -780,6 +786,13 @@ def update_admin_settings(
                 conn=conn,
                 updated_at=now_iso,
             )
+        if req.remote_control_enabled is not None:
+            st.db.set_setting(
+                "remote_control_enabled",
+                "1" if req.remote_control_enabled else "0",
+                conn=conn,
+                updated_at=now_iso,
+            )
         if req.scheduler_paused is not None:
             if req.scheduler_paused:
                 st.db.set_setting("scheduler_paused", "1", conn=conn, updated_at=now_iso)
@@ -803,6 +816,10 @@ def update_admin_settings(
         )
         announcement_now = st.db.get_setting("announcement", "", conn=conn)
         max_accounts_now = st.auth_svc.get_max_accounts(conn=conn)
+        remote_control_enabled_now = (
+            st.db.get_setting("remote_control_enabled", "0", conn=conn).strip().lower()
+            in ("1", "true", "yes", "on")
+        )
 
     if req.scheduler_paused is False:
         st.scheduler.reset_circuit_breaker()
@@ -820,8 +837,27 @@ def update_admin_settings(
             "require_invite_code": st.auth_svc.is_invite_required(),
             "announcement": announcement_now,
             "allow_custom_time": st.config.run_mode == "self_hosted",
+            "remote_control_enabled": remote_control_enabled_now,
         },
     }
+
+
+@router.put("/remote-control")
+def toggle_admin_remote_control(
+    req: AdminRemoteControlToggleRequest,
+    request: Request,
+    _: dict[str, Any] = Depends(require_admin_session),
+) -> dict[str, Any]:
+    """一键开启或关闭全站远程车控总开关（默认关闭）。"""
+    st = request.app.state
+    now_iso = now_shanghai(st.clock).isoformat()
+    enabled_val = bool(req.enabled)
+    st.db.set_setting(
+        "remote_control_enabled",
+        "1" if enabled_val else "0",
+        updated_at=now_iso,
+    )
+    return {"ok": True, "remote_control_enabled": enabled_val}
 
 
 @router.get("/ota/status")

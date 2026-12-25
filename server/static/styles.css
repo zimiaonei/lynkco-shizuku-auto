@@ -2286,6 +2286,511 @@ dialog.sheet-dialog[open] {
   }
 }
 
+/* ---------- User-Keyed E2EE Vault, Vehicle Sub-Tabs, GPS, Trips & Remote Control ---------- */
+
+.vault-locked-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+  padding: 0.9rem 1.05rem;
+  margin-block-end: 0.85rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--warning-border);
+  background: var(--warning-bg);
+}
+
+.vault-locked-copy {
+  flex: 1 1 260px;
+  min-inline-size: 0;
+}
+
+.vault-unlock-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  flex: 0 1 360px;
+}
+
+.vault-unlock-form input {
+  flex: 1 1 180px;
+  min-inline-size: 0;
+  min-block-size: 38px;
+  padding: 0.36rem 0.7rem;
+}
+
+.vehicle-subtabs {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 0.25rem;
+  overflow-x: auto;
+  overflow-y: hidden;
+  border-bottom: 1px solid var(--border);
+  padding-block-end: 0;
+  margin-block-end: 0.85rem;
+  scrollbar-width: none;
+  scroll-snap-type: inline proximity;
+  scroll-padding-inline: 0.5rem;
+}
+
+.vehicle-subtabs::-webkit-scrollbar {
+  display: none;
+}
+
+.vehicle-subtab {
+  position: relative;
+  flex: 0 0 auto;
+  min-block-size: 40px;
+  padding: 0.45rem 0.85rem;
+  border: 0;
+  border-radius: var(--radius-xs) var(--radius-xs) 0 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.87rem;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  scroll-snap-align: start;
+}
+
+.vehicle-subtab:hover:not(:disabled) {
+  border: 0;
+  color: var(--text);
+  background: var(--brand-soft);
+}
+
+.vehicle-subtab[aria-selected="true"] {
+  color: var(--brand-text);
+  background: transparent;
+}
+
+.vehicle-subtab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 2.5px solid var(--brand);
+}
+
+.veh-panel-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.veh-divider {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin-block: 0.35rem;
+}
+
+.vehicle-section-subtitle {
+  margin: 0.7rem 0 0.4rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-subtle);
+  letter-spacing: 0.01em;
+}
+
+.vehicle-item-card .vehicle-section-subtitle:first-of-type {
+  margin-block-start: 0.25rem;
+}
+
+.badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-block-start: 0.4rem;
+}
+
+.map-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-block-start: 0.55rem;
+}
+
+.map-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.28rem 0.68rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-solid);
+  color: var(--brand-text);
+  font-size: 0.8rem;
+  font-weight: 500;
+  text-decoration: none;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.map-link-btn:hover {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+}
+
+.tire-grid {
+  display: grid;
+  gap: 0.5rem;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  margin-block-start: 0.35rem;
+}
+
+.tire-card {
+  padding: 0.55rem 0.68rem;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface-solid);
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+}
+
+.tire-card.has-warning {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+}
+
+.tire-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+  font-size: 0.78rem;
+  color: var(--text-subtle);
+}
+
+.tire-card-val {
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.door-window-grid {
+  display: grid;
+  gap: 0.45rem;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  margin-block-start: 0.35rem;
+}
+
+.dw-cell {
+  padding: 0.48rem 0.62rem;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface-solid);
+  font-size: 0.8rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+}
+
+.dw-cell.is-alert {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+}
+
+.dw-cell-k {
+  font-size: 0.74rem;
+  color: var(--text-subtle);
+}
+
+.dw-cell-v {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ext-list {
+  display: grid;
+  gap: 0.55rem;
+}
+
+.ext-item {
+  padding: 0.65rem 0.82rem;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface-solid);
+  font-size: 0.84rem;
+}
+
+.ext-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.4rem;
+  margin-block-end: 0.25rem;
+}
+
+.ext-json-details {
+  margin-block-start: 0.5rem;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-xs);
+  padding: 0.35rem 0.6rem;
+  background: var(--surface-elevated);
+}
+
+.ext-json-details > summary {
+  cursor: pointer;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.ext-json-pre {
+  margin: 0.45rem 0 0;
+  max-block-size: 260px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--text);
+}
+
+/* ---------- Driving Trips & GPS Trackpoints ---------- */
+
+.ranking-grid {
+  display: grid;
+  gap: 0.65rem;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  margin-block-end: 0.5rem;
+}
+
+.trip-list {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.trip-card {
+  padding: 0.8rem 0.95rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-trace);
+  display: grid;
+  gap: 0.55rem;
+}
+
+.trip-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.trackpoints-panel {
+  padding: 0.85rem 1rem;
+  border-radius: var(--radius);
+  border: 1px solid rgba(49, 154, 246, 0.3);
+  background: var(--surface-trace);
+  margin-block-end: 0.45rem;
+}
+
+.trackpoints-svg-wrap {
+  inline-size: 100%;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface-solid);
+  padding: 0.5rem;
+  overflow: hidden;
+}
+
+.trackpoints-svg {
+  display: block;
+  inline-size: 100%;
+  block-size: 220px;
+}
+
+/* ---------- Remote Vehicle Control ---------- */
+
+.rc-warning-card {
+  padding: 1rem 1.15rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--warning-border);
+  background: var(--warning-bg);
+}
+
+.rc-toggle-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem 1rem;
+  padding: 0.72rem 0.95rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-trace);
+}
+
+.rc-category-grid {
+  display: grid;
+  gap: 0.75rem;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+}
+
+.rc-category-card {
+  padding: 0.85rem 0.95rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-trace);
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.rc-category-card h4 {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--text);
+}
+
+.rc-inline-params {
+  display: grid;
+  gap: 0.45rem;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  padding: 0.55rem 0.65rem;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface-solid);
+}
+
+.rc-inline-params .field {
+  margin-block-end: 0;
+}
+
+.rc-inline-params label {
+  font-size: 0.76rem;
+  color: var(--text-subtle);
+}
+
+.rc-inline-params input,
+.rc-inline-params select {
+  min-block-size: 34px;
+  padding: 0.25rem 0.5rem;
+  font-size: 0.84rem;
+}
+
+.rc-action-btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.rc-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-block-size: 38px;
+  padding: 0.38rem 0.75rem;
+  font-size: 0.84rem;
+  border-radius: var(--radius-xs);
+}
+
+.rc-action-btn.risk-high {
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.rc-action-btn.risk-high:hover:not(:disabled) {
+  background: var(--danger-bg);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.rc-action-btn.risk-medium {
+  border-color: var(--warning-border);
+}
+
+.rc-risk-high {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.rc-risk-medium {
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+  color: var(--warning);
+}
+
+.rc-risk-low {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success);
+}
+
+.rc-feedback-box {
+  margin-block-start: 0.85rem;
+  padding: 0.8rem 0.95rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(49, 154, 246, 0.3);
+  background: var(--brand-soft);
+}
+
+.rc-log-list {
+  display: grid;
+  gap: 0.45rem;
+}
+
+.rc-log-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 0.85rem;
+  padding: 0.58rem 0.8rem;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface-solid);
+  font-size: 0.83rem;
+}
+
+.rc-countdown-pill {
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.rc-disclaimer-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  max-block-size: min(46dvh, 380px);
+  overflow-y: auto;
+  padding-inline-end: 0.2rem;
+}
+
+/* ---------- Admin Remote Control Kill-Switch Card ---------- */
+
+.admin-rc-overview-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+  margin-block-start: 0.95rem;
+  padding: 0.85rem 1rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+}
+
+.admin-rc-overview-bar.is-enabled {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+}
+
+.admin-rc-card-panel.is-enabled {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+}
+
+.admin-rc-info {
+  flex: 1 1 280px;
+  min-inline-size: 0;
+}
+
 /* ---------- Forced Colors Mode Accessibility ---------- */
 
 @media (forced-colors: active) {
@@ -2293,11 +2798,16 @@ dialog.sheet-dialog[open] {
   .kpi-card,
   .pill,
   .toast,
-  dialog {
+  dialog,
+  .vault-locked-card,
+  .rc-warning-card,
+  .rc-feedback-box,
+  .admin-rc-overview-bar {
     border: 1px solid CanvasText;
   }
 
-  .workspace-tab[aria-selected="true"]::after {
+  .workspace-tab[aria-selected="true"]::after,
+  .vehicle-subtab[aria-selected="true"]::after {
     border-block-end-color: Highlight;
   }
 }

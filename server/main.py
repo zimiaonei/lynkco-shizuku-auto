@@ -171,6 +171,7 @@ def create_app(
             "require_invite_code": "1" if cfg.require_invite_code else "0",
             "ota_auto_check_enabled": "1",
             "ota_notify_admin_on_update": "1",
+            "remote_control_enabled": "0",
         }
     )
 

@@ -130,6 +130,17 @@
             <span id="ov-secrets" class="kpi-meta">签名密钥：--</span>
           </div>
         </div>
+
+        <div class="admin-rc-card admin-rc-overview-bar" aria-label="全站远程车控总开关">
+          <div class="admin-rc-info">
+            <div class="btn-row">
+              <strong style="font-size: 0.94rem;">全站远程车控总开关</strong>
+              <span id="adm-rc-ov-pill" class="pill">已关闭（默认安全状态）</span>
+            </div>
+            <p class="hint" style="margin: 0.2rem 0 0;">开启后，车主须各自完成 50 秒风险免责确认方可启用；管理后台始终不展示任何车辆/GPS/轨迹/控车数据。</p>
+          </div>
+          <button type="button" id="btn-adm-rc-ov-toggle" class="btn-sm btn-primary">一键开启全站车控</button>
+        </div>
       </section>
 
       <!-- 管理工作区标签页 -->
@@ -523,6 +534,20 @@
             </div>
           </div>
 
+          <!-- 全站远程车控总开关（与用户端免责流程联动） -->
+          <div id="adm-rc-control-card" class="card-elevated admin-rc-card-panel" style="margin-block-end: 1.15rem;">
+            <div class="card-head" style="margin-block-end: 0.45rem;">
+              <div class="btn-row">
+                <h3 style="font-size: 1rem; margin: 0;">全站远程车控总开关</h3>
+                <span id="adm-rc-pill" class="pill">已关闭（默认安全状态）</span>
+              </div>
+              <button type="button" id="btn-adm-rc-toggle" class="btn-sm btn-primary">一键开启全站车控</button>
+            </div>
+            <p class="muted" style="margin: 0; font-size: 0.86rem;">
+              默认处于关闭状态以保障行车与资产安全。开启后用户仍须各自完整阅读 50 秒风险免责条款并开启个人开关才能发送控制指令；关闭后将立即阻断全站所有车控请求。本管理端严格遵循零明文治理，绝不展示任何用户的车辆档案、GPS 坐标、行车日志或控车记录。
+            </p>
+          </div>
+
           <form id="admin-settings-form" method="POST" action="/api/admin/settings">
             <h3 style="font-size: 1rem; margin-block-end: 0.75rem;">实例配额、公告与调度设置</h3>
             <div class="grid-2">
@@ -538,6 +563,10 @@
                 <label class="check-row">
                   <input type="checkbox" id="adm-scheduler-paused" name="scheduler_paused">
                   <span>暂停全站后台定时调度</span>
+                </label>
+                <label class="check-row">
+                  <input type="checkbox" id="adm-remote-control-enabled" name="remote_control_enabled">
+                  <span>开启全站远程车控功能（用户仍须完成 50 秒免责确认）</span>
                 </label>
               </div>
             </div>

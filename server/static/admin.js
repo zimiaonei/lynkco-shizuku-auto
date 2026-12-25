@@ -9,6 +9,7 @@
   let otaPollTimer = null;
   let otaRestartTimer = null;
   let gricPollTimer = null;
+  let currentRemoteControlEnabled = false;
 
   const PLAN_DEFAULT_DAYS = {
     monthly: 31,
@@ -205,6 +206,8 @@
       ? "注册强制要求邀请码（公网模式已锁定开启）"
       : "注册要求邀请码";
 
+    renderAdminRemoteControlState(Boolean(settings.remote_control_enabled));
+
     renderAdminAlertStatus(ov.admin_alert || {});
     if (ov.gric_extract) {
       renderGricExtractState(ov.gric_extract);
@@ -212,6 +215,82 @@
     if (ov.ota) {
       renderOtaState(ov.ota);
     }
+  }
+
+  function renderAdminRemoteControlState(enabled) {
+    currentRemoteControlEnabled = Boolean(enabled);
+    const pillText = currentRemoteControlEnabled ? "已开启" : "已关闭（默认安全状态）";
+    const pillCls = currentRemoteControlEnabled ? "pill pill-warning" : "pill";
+    const btnText = currentRemoteControlEnabled ? "一键关闭全站车控" : "一键开启全站车控";
+    const btnCls = currentRemoteControlEnabled ? "btn-sm btn-danger" : "btn-sm btn-primary";
+
+    const ovPill = document.getElementById("adm-rc-ov-pill");
+    const ovBtn = document.getElementById("btn-adm-rc-ov-toggle");
+    const ovBar = ovBtn ? ovBtn.closest(".admin-rc-overview-bar") : null;
+    if (ovPill) {
+      ovPill.textContent = pillText;
+      ovPill.className = pillCls;
+    }
+    if (ovBtn) {
+      ovBtn.textContent = btnText;
+      ovBtn.className = btnCls;
+    }
+    if (ovBar) ovBar.classList.toggle("is-enabled", currentRemoteControlEnabled);
+
+    const cardPill = document.getElementById("adm-rc-pill");
+    const cardBtn = document.getElementById("btn-adm-rc-toggle");
+    const cardEl = document.getElementById("adm-rc-control-card");
+    if (cardPill) {
+      cardPill.textContent = pillText;
+      cardPill.className = pillCls;
+    }
+    if (cardBtn) {
+      cardBtn.textContent = btnText;
+      cardBtn.className = btnCls;
+    }
+    if (cardEl) cardEl.classList.toggle("is-enabled", currentRemoteControlEnabled);
+
+    const rcCheckbox = document.getElementById("adm-remote-control-enabled");
+    if (rcCheckbox) rcCheckbox.checked = currentRemoteControlEnabled;
+  }
+
+  function bindAdminRemoteControlToggle() {
+    const doToggle = async (targetEnabled) => {
+      try {
+        const res = await apiFetch("/api/admin/remote-control", {
+          method: "PUT",
+          body: JSON.stringify({ enabled: Boolean(targetEnabled) }),
+        });
+        renderAdminRemoteControlState(Boolean(res.remote_control_enabled));
+        showToast(
+          res.remote_control_enabled
+            ? "已开启全站远程车控（用户仍须完成 50 秒风险免责确认）"
+            : "已关闭全站远程车控，所有车控请求已即时阻断",
+          res.remote_control_enabled ? "warning" : "success"
+        );
+      } catch (err) {
+        showToast(err.message, "danger");
+      }
+    };
+
+    const handleClick = () => {
+      const next = !currentRemoteControlEnabled;
+      if (next) {
+        openConfirm(
+          "开启全站远程车控总开关",
+          "开启后，托管车主将看到远程车控入口。每位用户仍须亲自完整阅读 50 秒风险免责条款并开启个人开关后才能发送指令；管理后台始终不可查看任何车辆、GPS、轨迹或控车记录。确定开启吗？",
+          () => doToggle(true),
+          { confirmLabel: "确认开启全站车控", danger: false }
+        );
+      } else {
+        doToggle(false);
+      }
+    };
+
+    const ovBtn = document.getElementById("btn-adm-rc-ov-toggle");
+    const cardBtn = document.getElementById("btn-adm-rc-toggle");
+    if (ovBtn) ovBtn.addEventListener("click", handleClick);
+    if (cardBtn) cardBtn.addEventListener("click", handleClick);
   }
 
   function stopGricPolling() {
@@ -1006,6 +1085,7 @@
     bindPasswordToggles();
     bindAdminAlertControls();
     bindOtaControls();
+    bindAdminRemoteControlToggle();
 
     // Theme controls
     syncThemeButtons();
@@ -1395,11 +1475,13 @@
       e.preventDefault();
       if (!e.currentTarget.reportValidity()) return;
       const reqInviteBox = document.getElementById("adm-require-invite");
+      const rcBox = document.getElementById("adm-remote-control-enabled");
       const payload = {
         max_accounts: Number.parseInt(document.getElementById("adm-max-accounts").value, 10),
         scheduler_paused: document.getElementById("adm-scheduler-paused").checked,
         announcement: document.getElementById("adm-announcement").value.trim(),
       };
+      if (rcBox) payload.remote_control_enabled = Boolean(rcBox.checked);
       if (!reqInviteBox.disabled) payload.require_invite_code = reqInviteBox.checked;
       try {
         await apiFetch("/api/admin/settings", {

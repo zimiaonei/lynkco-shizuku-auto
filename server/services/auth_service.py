@@ -25,7 +25,14 @@ import uuid
 from loguru import logger
 
 from server.config import SHANGHAI_TZ, ServerConfig, now_shanghai
-from server.crypto import CryptoBox
+from server.crypto import (
+    USER_VAULT_DATA_PREFIX,
+    CryptoBox,
+    generate_user_vault_keypair,
+    seal_user_vault_data,
+    unwrap_user_vault_private_key,
+    wrap_user_vault_private_key,
+)
 from server.db import Database
 from server.invite_crypto import (
     PLAN_LABELS,
@@ -324,6 +331,82 @@ class AuthService:
             current_count = int(conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0])
             if current_count >= max_accounts:
                 raise ServiceError(409, "quota_exceeded", "当前托管名额已满，请联系管理员或稍后再试")
+
+    def _migrate_legacy_vault_columns(
+        self,
+        account_id: str,
+        pub_key: str,
+        *,
+        legacy_snap_json: str,
+        existing_snap_enc: str,
+        existing_rc_logs_enc: str,
+    ) -> tuple[str, str, bool]:
+        """将旧版明文或服务端密文（v1:）车辆快照与控车日志无损迁移至用户 X25519 密文（uv1:）。"""
+        uv_prefix = f"{USER_VAULT_DATA_PREFIX}:"
+        changed = False
+
+        new_snap_enc = existing_snap_enc
+        if existing_snap_enc.startswith(uv_prefix):
+            if legacy_snap_json:
+                changed = True
+        elif existing_snap_enc.startswith("v1:"):
+            try:
+                plain_snap = self.crypto.decrypt_field(
+                    existing_snap_enc,
+                    table="accounts",
+                    record_id=account_id,
+                    column="vehicle_snapshot_enc",
+                )
+            except Exception:
+                plain_snap = ""
+            if plain_snap:
+                new_snap_enc = seal_user_vault_data(
+                    pub_key,
+                    plain_snap,
+                    account_id=account_id,
+                    column="vehicle_snapshot_enc",
+                )
+            else:
+                new_snap_enc = ""
+            changed = True
+        elif legacy_snap_json:
+            new_snap_enc = seal_user_vault_data(
+                pub_key,
+                legacy_snap_json,
+                account_id=account_id,
+                column="vehicle_snapshot_enc",
+            )
+            changed = True
+        else:
+            new_snap_enc = ""
+
+        new_rc_logs_enc = existing_rc_logs_enc
+        if existing_rc_logs_enc.startswith(uv_prefix):
+            pass
+        elif existing_rc_logs_enc.startswith("v1:"):
+            try:
+                plain_logs = self.crypto.decrypt_field(
+                    existing_rc_logs_enc,
+                    table="accounts",
+                    record_id=account_id,
+                    column="remote_control_logs_enc",
+                )
+            except Exception:
+                plain_logs = ""
+            if plain_logs:
+                new_rc_logs_enc = seal_user_vault_data(
+                    pub_key,
+                    plain_logs,
+                    account_id=account_id,
+                    column="remote_control_logs_enc",
+                )
+            else:
+                new_rc_logs_enc = ""
+            changed = True
+        else:
+            new_rc_logs_enc = ""
+
+        return new_snap_enc, new_rc_logs_enc, changed
 
     def _require_system_secrets(self) -> dict[str, str]:
         secrets = self.secrets_svc.get_secrets()
@@ -1096,6 +1179,12 @@ class AuthService:
                         else "active"
                     )
                     new_tv = int(existing["token_version"]) + 1
+                    vault_priv_raw, vault_pub_key = generate_user_vault_keypair()
+                    vault_priv_enc = wrap_user_vault_private_key(
+                        vault_priv_raw,
+                        req.password,
+                        account_id=account_id,
+                    )
                     token_enc, rt_enc, dev_enc = encrypt_account_credentials(
                         self.crypto,
                         account_id,
@@ -1118,6 +1207,11 @@ class AuthService:
                             token_expire_at = ?,
                             refresh_expire_at = ?,
                             notify_config_enc = ?,
+                            user_vault_pub_key = ?,
+                            user_vault_priv_enc = ?,
+                            vehicle_snapshot_enc = '',
+                            vehicle_snapshot_json = '',
+                            remote_control_logs_enc = '',
                             status = ?,
                             auth_invalid_reason = '',
                             auth_invalid_notified = 0,
@@ -1137,6 +1231,8 @@ class AuthService:
                             auth_result.get("expireAt"),
                             auth_result.get("refreshExpireAt"),
                             new_notify_enc,
+                            vault_pub_key,
+                            vault_priv_enc,
                             new_status,
                             LEGAL_VERSION,
                             now_iso,
@@ -1150,6 +1246,7 @@ class AuthService:
                         "display_label": display_label,
                         "is_takeover": identity_changed,
                         "notify_cleared": notify_cleared,
+                        "vault_priv_raw": vault_priv_raw,
                     }
 
                 # 新建托管账号路径
@@ -1184,6 +1281,12 @@ class AuthService:
                 )
 
                 account_id = str(uuid.uuid4())
+                vault_priv_raw, vault_pub_key = generate_user_vault_keypair()
+                vault_priv_enc = wrap_user_vault_private_key(
+                    vault_priv_raw,
+                    req.password,
+                    account_id=account_id,
+                )
                 token_enc, rt_enc, dev_enc = encrypt_account_credentials(
                     self.crypto,
                     account_id,
@@ -1198,12 +1301,13 @@ class AuthService:
                         mobile_verified, display_label, password_hash, token_version,
                         token_enc, refresh_token_enc, device_id_enc,
                         token_expire_at, refresh_expire_at, notify_config_enc,
+                        user_vault_pub_key, user_vault_priv_enc,
                         do_share, energy_delay_sec, schedule_window, assigned_minute_of_day,
                         status, auth_invalid_reason, auth_invalid_notified,
                         invite_code_id, plan_type, subscription_expires_at,
                         legal_accepted_version, legal_accepted_at,
                         created_at, updated_at
-                    ) VALUES (?, 'mobile', ?, ?, 1, ?, ?, 1, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, 'active', '', 0, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, 'mobile', ?, ?, 1, ?, ?, 1, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, 'active', '', 0, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         account_id,
@@ -1216,6 +1320,8 @@ class AuthService:
                         dev_enc,
                         auth_result.get("expireAt"),
                         auth_result.get("refreshExpireAt"),
+                        vault_pub_key,
+                        vault_priv_enc,
                         1 if req.do_share else 0,
                         int(req.energy_delay_sec),
                         req.schedule_window,
@@ -1235,6 +1341,7 @@ class AuthService:
                     "display_label": display_label,
                     "is_takeover": False,
                     "notify_cleared": False,
+                    "vault_priv_raw": vault_priv_raw,
                 }
         finally:
             with self._sessions_lock:
@@ -1336,6 +1443,12 @@ class AuthService:
             )
 
             account_id = str(uuid.uuid4())
+            vault_priv_raw, vault_pub_key = generate_user_vault_keypair()
+            vault_priv_enc = wrap_user_vault_private_key(
+                vault_priv_raw,
+                req.password,
+                account_id=account_id,
+            )
             token_enc, rt_enc, dev_enc = encrypt_account_credentials(
                 self.crypto,
                 account_id,
@@ -1361,12 +1474,13 @@ class AuthService:
                     mobile_verified, display_label, password_hash, token_version,
                     token_enc, refresh_token_enc, device_id_enc,
                     token_expire_at, refresh_expire_at, notify_config_enc,
+                    user_vault_pub_key, user_vault_priv_enc,
                     do_share, energy_delay_sec, schedule_window, assigned_minute_of_day,
                     status, auth_invalid_reason, auth_invalid_notified,
                     invite_code_id, plan_type, subscription_expires_at,
                     legal_accepted_version, legal_accepted_at,
                     created_at, updated_at
-                ) VALUES (?, 'username', ?, ?, 0, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', '', 0, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, 'username', ?, ?, 0, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', '', 0, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     account_id,
@@ -1380,6 +1494,8 @@ class AuthService:
                     refreshed.get("expireAt"),
                     refreshed.get("refreshExpireAt"),
                     notify_enc,
+                    vault_pub_key,
+                    vault_priv_enc,
                     1 if do_share else 0,
                     energy_delay_sec,
                     req.schedule_window,
@@ -1399,6 +1515,7 @@ class AuthService:
             "token_version": 1,
             "display_label": display_label,
             "login_type": "username",
+            "vault_priv_raw": vault_priv_raw,
         }
 
     def login_with_password(self, req: LoginRequest, client_ip: str) -> dict[str, Any]:
@@ -1433,7 +1550,9 @@ class AuthService:
         with self.db.connect() as conn:
             row = conn.execute(
                 """
-                SELECT id, token_version, display_label, password_hash, status, legal_accepted_version
+                SELECT id, token_version, display_label, password_hash, status,
+                       legal_accepted_version, user_vault_pub_key, user_vault_priv_enc,
+                       vehicle_snapshot_json, vehicle_snapshot_enc, remote_control_logs_enc
                 FROM accounts
                 WHERE login_id_hash = ?
                 """,
@@ -1460,10 +1579,75 @@ class AuthService:
             raise ServiceError(401, "invalid_credentials", "账号或密码错误")
 
         self.limiter.clear_failures(lock_bucket)
+        account_id = str(row["id"])
+        pub_key = str(row["user_vault_pub_key"] or "").strip()
+        priv_enc = str(row["user_vault_priv_enc"] or "").strip()
+        legacy_snap_json = str(row["vehicle_snapshot_json"] or "").strip()
+        existing_snap_enc = str(row["vehicle_snapshot_enc"] or "").strip()
+        existing_rc_logs_enc = str(row["remote_control_logs_enc"] or "").strip()
+
+        if pub_key and priv_enc:
+            vault_priv_raw = unwrap_user_vault_private_key(
+                priv_enc,
+                req.password,
+                account_id=account_id,
+            )
+            new_snap_enc, new_rc_logs_enc, migrated = self._migrate_legacy_vault_columns(
+                account_id,
+                pub_key,
+                legacy_snap_json=legacy_snap_json,
+                existing_snap_enc=existing_snap_enc,
+                existing_rc_logs_enc=existing_rc_logs_enc,
+            )
+            if migrated:
+                now_iso = self._now_dt().isoformat()
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                        SET vehicle_snapshot_enc = ?,
+                            vehicle_snapshot_json = '',
+                            remote_control_logs_enc = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (new_snap_enc, new_rc_logs_enc, now_iso, account_id),
+                    )
+        else:
+            vault_priv_raw, pub_key = generate_user_vault_keypair()
+            priv_enc = wrap_user_vault_private_key(
+                vault_priv_raw,
+                req.password,
+                account_id=account_id,
+            )
+            new_snap_enc, new_rc_logs_enc, _ = self._migrate_legacy_vault_columns(
+                account_id,
+                pub_key,
+                legacy_snap_json=legacy_snap_json,
+                existing_snap_enc=existing_snap_enc,
+                existing_rc_logs_enc=existing_rc_logs_enc,
+            )
+            now_iso = self._now_dt().isoformat()
+            with self.db.transaction() as conn:
+                conn.execute(
+                    """
+                    UPDATE accounts
+                    SET user_vault_pub_key = ?,
+                        user_vault_priv_enc = ?,
+                        vehicle_snapshot_enc = ?,
+                        vehicle_snapshot_json = '',
+                        remote_control_logs_enc = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (pub_key, priv_enc, new_snap_enc, new_rc_logs_enc, now_iso, account_id),
+                )
+
         return {
-            "account_id": str(row["id"]),
+            "account_id": account_id,
             "token_version": int(row["token_version"]),
             "display_label": str(row["display_label"]),
             "status": str(row["status"]),
             "legal_reconsent_required": str(row["legal_accepted_version"] or "") != LEGAL_VERSION,
+            "vault_priv_raw": vault_priv_raw,
         }

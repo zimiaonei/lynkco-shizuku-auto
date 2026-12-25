@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
-"""领克车辆档案、账户扩展与 GRIC 实时车联模块全离线单元测试。"""
+"""领克车辆档案、账户扩展、GRIC 全量只读车联与远程车控引擎全离线单元测试。"""
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import hmac
 import json
+from pathlib import Path
 import sys
 import time
 import unittest
@@ -21,12 +23,16 @@ def _make_fake_jwt(exp: int) -> str:
     return f"{hdr}.{pld}.sig_placeholder"
 
 
-def _mock_resp(payload: dict, status_code: int = 200) -> MagicMock:
+def _mock_resp(payload: dict | str, status_code: int = 200) -> MagicMock:
     r = MagicMock()
     r.status_code = status_code
     r.headers = {}
-    r.json.return_value = payload
-    r.text = json.dumps(payload, ensure_ascii=False)
+    if isinstance(payload, dict):
+        r.json.return_value = payload
+        r.text = json.dumps(payload, ensure_ascii=False)
+    else:
+        r.json.side_effect = ValueError("not json")
+        r.text = str(payload)
     r.raise_for_status.return_value = None
     return r
 
@@ -45,6 +51,17 @@ class TestVehicleModule(unittest.TestCase):
     def tearDown(self) -> None:
         common.clear_registered_secrets()
 
+    def test_no_top_level_pil_import_for_termux_compatibility(self) -> None:
+        src_path = Path(vehicle.__file__).resolve()
+        tree = ast.parse(src_path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertFalse(alias.name == "PIL" or alias.name.startswith("PIL."))
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                self.assertFalse(mod == "PIL" or mod.startswith("PIL."))
+
     def test_aes128_cbc_pure_python_matches_cryptography_or_known_vector(self) -> None:
         vin = "L6T79999X9P000001"
         pure_ct = vehicle._aes128_cbc_encrypt_pure_python(
@@ -53,16 +70,13 @@ class TestVehicleModule(unittest.TestCase):
             vehicle.DEFAULT_VEH_AES_IV.encode("utf-8"),
         )
         pure_b64 = base64.b64encode(pure_ct).decode("ascii")
-        # 无论是否安装 cryptography，encrypt_vehicle_identifier 都必须与纯 Python 结果逐字节一致
         actual_b64 = vehicle.encrypt_vehicle_identifier(vin)
         self.assertEqual(actual_b64, pure_b64)
-        self.assertEqual(len(pure_ct), 32)  # 17 字节 PKCS7 填充至 32 字节
-        # 强制屏蔽 cryptography 验证兜底路径
+        self.assertEqual(len(pure_ct), 32)
         with patch.dict(sys.modules, {"cryptography": None, "cryptography.hazmat": None}):
             fallback_b64 = vehicle.encrypt_vehicle_identifier(vin)
         self.assertEqual(fallback_b64, pure_b64)
 
-        # NIST FIPS-197 Appendix B 向量校验（128-bit ECB 单块）
         rk = vehicle._aes128_expand_key(bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c"))
         ct_block = vehicle._aes128_encrypt_block(bytes.fromhex("3243f6a8885a308d313198a2e0370734"), rk)
         self.assertEqual(ct_block.hex(), "3925841d02dc09fbdc118597196a0b32")
@@ -104,7 +118,7 @@ class TestVehicleModule(unittest.TestCase):
         ).decode("ascii")
         self.assertEqual(sig, expected_sig)
 
-    def test_parse_gric_vehicle_status_strips_gps_coordinates(self) -> None:
+    def test_parse_gric_vehicle_status_default_keeps_gps_and_expanded_fields_and_strip_gps_mode(self) -> None:
         raw_status = {
             "code": "0",
             "data": {
@@ -112,8 +126,14 @@ class TestVehicleModule(unittest.TestCase):
                     "updateTime": 1798113600000,
                     "basicVehicleStatus": {
                         "distanceToEmpty": 412,
+                        "distanceToEmptyOnBattery100Soc": 245,
+                        "distanceToEmptyOnBattery20Soc": 48,
                         "fuelLevelPct": 58,
                         "engineStatus": 0,
+                    },
+                    "bigdataVehicleStatus": {
+                        "soh": 98.5,
+                        "batteryTempOfSmart": 21.5,
                     },
                     "additionalVehicleStatus": {
                         "electricVehicleStatus": {
@@ -121,6 +141,9 @@ class TestVehicleModule(unittest.TestCase):
                             "distanceToEmptyOnBatteryOnly": 165,
                             "distanceToEmptyTotal": 577,
                             "chargerState": 0,
+                            "chargeMode": "AC_SLOW",
+                            "chargeLidStatus": "closed",
+                            "discharging": False,
                         },
                         "drivingSafetyStatus": {
                             "centralLockingStatus": 1,
@@ -128,52 +151,142 @@ class TestVehicleModule(unittest.TestCase):
                             "doorOpenStatusPassenger": 1,
                             "doorOpenStatusDriverRear": 0,
                             "doorOpenStatusPassengerRear": 0,
+                            "doorLockStatusDriver": 1,
+                            "doorLockStatusPassenger": 0,
+                            "doorLockStatusDriverRear": 1,
+                            "doorLockStatusPassengerRear": 1,
+                            "doorPosDriver": 0,
+                            "doorPosPassenger": 45,
+                            "doorPosDriverRear": 0,
+                            "doorPosPassengerRear": 0,
+                            "slideDoorLeft": "0",
+                            "slideDoorRight": "0",
                             "trunkOpenStatus": 0,
+                            "trunkLockStatus": 1,
                             "engineHoodOpenStatus": 0,
                         },
                         "climateStatus": {
                             "interiorTemp": 22.5,
                             "exteriorTemp": 11.0,
                             "airBlowerActive": False,
+                            "pm25": 14,
+                            "airQualityIndex": 32,
+                            "preClimateActive": True,
+                            "defrostActive": False,
+                            "seatHeatActive": True,
+                            "seatHeatLevel": "2",
+                            "seatVentilationActive": False,
+                            "seatVentilateLevel": "0",
+                            "steeringWheelHeatActive": True,
+                            "sunroofOpenStatus": 0,
+                            "sunroofPos": "0",
+                            "sunshade": "closed",
+                            "fragranceLevel": "2",
                             "winStatusDriver": 0,
                             "winStatusPassenger": 0,
                             "winStatusDriverRear": 0,
                             "winStatusPassengerRear": 0,
-                            "sunroofOpenStatus": 0,
+                            "winPosDriver": "0",
+                            "winPosPassenger": "10",
+                            "winPosDriverRear": "0",
+                            "winPosPassengerRear": "0",
                         },
                         "maintenanceStatus": {
                             "odometer": 18234.5,
                             "distanceToService": 6500,
                             "daysToService": 180,
+                            "engineOilLevelStatus": "normal",
+                            "engineOilPressureStatus": "ok",
+                            "engineOilTemperature": 86.4,
+                            "brakeFluidLevelStatus": "ok",
+                            "washerFluidLevelStatus": "low",
+                            "coolant_level": "normal",
+                            "coolant_temperature": 78.2,
+                            "serviceWarningStatus": "0",
+                            "highBeam": False,
+                            "lowBeam": True,
                             "tyreStatusDriver": 2.4,
                             "tyreStatusPassenger": 2.4,
                             "tyreStatusDriverRear": 2.5,
                             "tyreStatusPassengerRear": 2.5,
+                            "tyreTempDriver": 23.0,
+                            "tyrePreWarningDriver": "0",
+                            "tyreTempWarningDriver": "1",
                         },
                     },
                     "position": {
-                        "latitude": 30.2741,
-                        "longitude": 120.1551,
+                        "latitude": 30.274123,
+                        "longitude": 120.155189,
+                        "altitude": 18.6,
+                        "direction": 142.5,
                         "timestamp": 1798113590000,
                     },
                 }
             },
         }
+        # 默认不剥离 GPS
         parsed = vehicle.parse_gric_vehicle_status(raw_status)
         self.assertEqual(parsed["energy"]["soc_pct"], 82.0)
-        self.assertEqual(parsed["energy"]["total_range_km"], 577.0)
-        self.assertEqual(parsed["energy"]["odometer_km"], 18234.5)
-        self.assertEqual(parsed["security"]["central_locked"], True)
-        self.assertEqual(parsed["security"]["doors_open_count"], 1)
-        self.assertEqual(parsed["tires"]["fl"]["pressure_bar"], 2.4)
-        self.assertTrue(parsed["position"]["located"])
-        serialized = json.dumps(parsed, ensure_ascii=False)
-        self.assertNotIn("30.2741", serialized)
-        self.assertNotIn("120.1551", serialized)
-        self.assertNotIn("latitude", serialized)
-        self.assertNotIn("longitude", serialized)
+        self.assertEqual(parsed["energy"]["soh_pct"], 98.5)
+        self.assertEqual(parsed["energy"]["battery_temp_smart_c"], 21.5)
+        self.assertEqual(parsed["energy"]["charge_mode"], "AC_SLOW")
+        self.assertEqual(parsed["energy"]["charge_lid_status"], "closed")
+        self.assertIs(parsed["energy"]["discharging"], False)
+        self.assertEqual(parsed["energy"]["ev_range_100_km"], 245.0)
+        self.assertEqual(parsed["energy"]["ev_range_20_km"], 48.0)
 
-    def test_fetch_snapshot_direct_strips_pii_and_skips_unconfigured_gric(self) -> None:
+        self.assertEqual(parsed["security"]["central_locked"], True)
+        self.assertEqual(parsed["security"]["trunk_locked"], True)
+        self.assertEqual(parsed["security"]["doors_open_count"], 1)
+        self.assertEqual(parsed["security"]["door_locks"]["passenger"], "0")
+        self.assertEqual(parsed["security"]["door_positions"]["passenger"], "45")
+        self.assertEqual(parsed["security"]["slide_door_left"], "0")
+        self.assertEqual(parsed["security"]["slide_door_right"], "0")
+
+        self.assertEqual(parsed["climate"]["pm25"], 14.0)
+        self.assertEqual(parsed["climate"]["aqi"], 32.0)
+        self.assertIs(parsed["climate"]["pre_climate_active"], True)
+        self.assertIs(parsed["climate"]["defrost_active"], False)
+        self.assertIs(parsed["climate"]["seat_heat_active"], True)
+        self.assertEqual(parsed["climate"]["seat_heat_level"], "2")
+        self.assertIs(parsed["climate"]["seat_vent_active"], False)
+        self.assertEqual(parsed["climate"]["seat_vent_level"], "0")
+        self.assertIs(parsed["climate"]["steering_heat_active"], True)
+        self.assertEqual(parsed["climate"]["sunroof_pos"], "0")
+        self.assertEqual(parsed["climate"]["sunshade"], "closed")
+        self.assertEqual(parsed["climate"]["fragrance_level"], "2")
+        self.assertEqual(parsed["climate"]["window_positions"]["passenger"], "10")
+
+        self.assertEqual(parsed["maintenance"]["oil_level_status"], "normal")
+        self.assertEqual(parsed["maintenance"]["oil_pressure_status"], "ok")
+        self.assertEqual(parsed["maintenance"]["oil_temp_c"], 86.4)
+        self.assertEqual(parsed["maintenance"]["brake_fluid_status"], "ok")
+        self.assertEqual(parsed["maintenance"]["washer_fluid_status"], "low")
+        self.assertEqual(parsed["maintenance"]["coolant_level"], "normal")
+        self.assertEqual(parsed["maintenance"]["coolant_temp_c"], 78.2)
+        self.assertEqual(parsed["maintenance"]["service_warning"], "0")
+        self.assertIs(parsed["maintenance"]["high_beam"], False)
+        self.assertIs(parsed["maintenance"]["low_beam"], True)
+
+        self.assertEqual(parsed["tires"]["fl"]["pressure_bar"], 2.4)
+        self.assertEqual(parsed["tires"]["fl"]["temp_warning"], "1")
+        self.assertIsNone(parsed["tires"]["fr"]["temp_warning"])
+
+        self.assertTrue(parsed["position"]["located"])
+        self.assertEqual(parsed["position"]["latitude"], 30.274123)
+        self.assertEqual(parsed["position"]["longitude"], 120.155189)
+        self.assertEqual(parsed["position"]["altitude"], 18.6)
+        self.assertEqual(parsed["position"]["direction"], 142.5)
+        self.assertTrue(parsed["position"]["updated_at"])
+
+        # 显式 strip_gps=True 剥离坐标
+        stripped = vehicle.parse_gric_vehicle_status(raw_status, strip_gps=True)
+        self.assertTrue(stripped["position"]["located"])
+        serialized = json.dumps(stripped, ensure_ascii=False)
+        for forbidden in ("30.274123", "120.155189", "18.6", "142.5", "latitude", "longitude", "altitude", "direction"):
+            self.assertNotIn(forbidden, serialized)
+
+    def test_fetch_snapshot_unmasked_personal_default_vs_masked_mode(self) -> None:
         raw_vin = "L6T78888X9P123456"
         session = MagicMock()
 
@@ -187,7 +300,7 @@ class TestVehicleModule(unittest.TestCase):
                         "channelName": "APP",
                         "mobile": "13800138000",
                         "idCode": "330101199001011234",
-                        "email": "secret@example.com",
+                        "email": "owner@example.com",
                         "loginIp": "198.51.100.7",
                     },
                 })
@@ -198,7 +311,7 @@ class TestVehicleModule(unittest.TestCase):
                         "accountLevelVo": {"name": "V3", "num": 3, "expiredAt": "2027-01-01", "growth": "520"},
                         "vehicleIdentify": "认证车主",
                         "communityIdentify": ["达人"],
-                        "realName": "张三敏感姓名",
+                        "realName": "张三车主",
                         "email": "real@example.com",
                         "hasMedals": [{"medalName": "领克之友", "levelName": "Lv1", "expiredDate": "", "wearFlag": 1}],
                     },
@@ -208,25 +321,29 @@ class TestVehicleModule(unittest.TestCase):
             if url.endswith("/app/setUp/all/count"):
                 return _mock_resp({
                     "code": "success",
-                    "data": {"pointBalance": "3450", "growth": 520, "couponCount": "7", "medalCount": 2, "focusCount": 5, "fansCount": 3, "collectionCount": "1", "publishCount": "0"},
+                    "data": {"pointBalance": "3450", "growth": 520, "couponCount": "7", "medalCount": 2},
                 })
             if url.endswith("/app/setUp/check/car/owner"):
                 return _mock_resp({"code": "success", "data": True})
             if url.endswith("/app/car/afterSale/vehicleFile"):
                 return _mock_resp({
                     "code": "success",
-                    "data": [{"vin": raw_vin, "vehicleType": "08EMP", "vehicleTypeName": "领克08 EM-P", "yearEditionName": "2025款"}],
+                    "data": [{"vin": raw_vin, "plateNo": "浙A66888", "vehicleType": "08EMP", "vehicleTypeName": "领克08 EM-P"}],
                 })
             if url.endswith("/app/car/vehicleFile"):
                 return _mock_resp({
                     "code": "success",
-                    "data": [{"vin": raw_vin, "colorName": "暮光紫", "colorCode": "P12", "itemName": "120长续航Pro", "firstCategoryName": "新能源", "secondCategoryName": "SUV", "thirdCategoryName": "08"}],
+                    "data": [{"vin": raw_vin, "colorName": "暮光紫", "colorCode": "P12", "itemName": "120长续航Pro"}],
                 })
             if url.endswith("/app/car/sim/cert/record"):
                 return _mock_resp({
                     "code": "success",
                     "data": [{
                         "vin": raw_vin,
+                        "iccid": "89860000111122223333",
+                        "imsi": "460001111222233",
+                        "msisdn": "1440000111122",
+                        "tboxId": "TBOX_PERSONAL_01",
                         "authStatus": "1",
                         "authResult": "已实名",
                         "authDate": "2026-06-01",
@@ -235,35 +352,92 @@ class TestVehicleModule(unittest.TestCase):
                         "agentInfo": {"name": "经办真名", "idNo": "330101199001018888"},
                     }],
                 })
+            if url.endswith("/app/car/sim/cert/record/detail"):
+                return _mock_resp({"code": "success", "data": {"vin": raw_vin, "status": "ok"}})
+            if url.endswith("/app/mall/v2/message/paging"):
+                return _mock_resp({"code": "success", "data": {"list": [{"title": "商城通知"}]}})
+            if url.endswith("/app/mall/message/unread/count"):
+                return _mock_resp({"code": "success", "data": 4})
+            if url.endswith("/app/member/service/birthday/reminder"):
+                return _mock_resp({"code": "success", "data": {"remind": False}})
+            if url.endswith("/app/order/dealer/list/v1"):
+                return _mock_resp({"code": "success", "data": {"total": 1, "list": [{"dealerName": "领克中心"}]}})
             raise AssertionError(f"Unexpected request: {method} {url}")
 
         session.request.side_effect = _req
-        res = vehicle.fetch_vehicle_and_profile_snapshot(
+
+        # 1) 默认 mask_personal_data=False：保留完整个人数据且不把 VIN/ICCID/TBOX 登记为密文
+        res_full = vehicle.fetch_vehicle_and_profile_snapshot(
             token=self.token,
             device_id=self.device_id,
             secrets=self.secrets,
             session=session,
         )
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["gric"]["status"], "not_configured")
-        self.assertEqual(len(res["vehicles"]), 1)
-        self.assertEqual(res["vehicles"][0]["vin_masked"], vehicle.mask_vin(raw_vin))
-        self.assertEqual(res["vehicles"][0]["color_name"], "暮光紫")
-        self.assertEqual(res["profile"]["counts"]["coupon_count"], 7)
-        self.assertEqual(res["profile"]["expiring_energy"]["point"], 120)
-        dumped = json.dumps(res, ensure_ascii=False)
-        for pii in (raw_vin, "13800138000", "330101199001011234", "secret@example.com", "198.51.100.7", "张三敏感姓名", "车主真名", "330101199001019999", "经办真名"):
-            self.assertNotIn(pii, dumped)
+        self.assertTrue(res_full["ok"])
+        self.assertEqual(res_full["gric"]["status"], "not_configured")
+        v0 = res_full["vehicles"][0]
+        self.assertEqual(v0["vin"], raw_vin)
+        self.assertEqual(v0["vin_masked"], vehicle.mask_vin(raw_vin))
+        self.assertEqual(v0["plate_no"], "浙A66888")
+        self.assertEqual(v0["plate_masked"], vehicle.mask_plate("浙A66888"))
+        self.assertEqual(v0["iccid"], "89860000111122223333")
+        self.assertEqual(v0["imsi"], "460001111222233")
+        self.assertEqual(v0["msisdn"], "1440000111122")
+        self.assertEqual(v0["tbox_id"], "TBOX_PERSONAL_01")
+        self.assertEqual(v0["sim_cert"]["owner_info"]["name"], "车主真名")
+        self.assertEqual(v0["sim_cert"]["agent_info"]["name"], "经办真名")
+        self.assertEqual(res_full["profile"]["mobile"], "13800138000")
+        self.assertEqual(res_full["profile"]["email"], "owner@example.com")
+        self.assertEqual(res_full["profile"]["real_name"], "张三车主")
+        self.assertEqual(res_full["profile"]["id_code"], "330101199001011234")
+        self.assertEqual(res_full["profile"]["login_ip"], "198.51.100.7")
+        self.assertEqual(res_full["extended_direct"]["mall_unread_count"], 4)
+        self.assertEqual(res_full["extended_direct"]["order_dealers"]["total"], 1)
+        # VIN 不应被加入日志脱敏表，而 token 必须仍在脱敏表中
+        self.assertIn(raw_vin, common.redact_text(f"VIN={raw_vin}"))
+        self.assertNotIn("TEST_VEHICLE_RAW_TOKEN_987654", common.redact_text(f"tok={self.token}"))
 
-    def test_fetch_snapshot_gric_exchange_and_cached_jwt_reuse(self) -> None:
+        # 2) 显式 mask_personal_data=True：严格脱敏且剥离所有 PII
+        common.clear_registered_secrets()
+        res_masked = vehicle.fetch_vehicle_and_profile_snapshot(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            session=session,
+            mask_personal_data=True,
+        )
+        self.assertTrue(res_masked["ok"])
+        dumped = json.dumps(res_masked, ensure_ascii=False)
+        for pii in (
+            raw_vin,
+            "浙A66888",
+            "89860000111122223333",
+            "460001111222233",
+            "1440000111122",
+            "TBOX_PERSONAL_01",
+            "13800138000",
+            "330101199001011234",
+            "owner@example.com",
+            "198.51.100.7",
+            "张三车主",
+            "车主真名",
+            "330101199001019999",
+            "经办真名",
+        ):
+            self.assertNotIn(pii, dumped)
+        # 脱敏模式下 VIN 应登记到全局脱敏表
+        self.assertNotIn(raw_vin, common.redact_text(f"VIN={raw_vin}"))
+
+    def test_fetch_snapshot_gric_full_extended_fallbacks_and_partial_degradation(self) -> None:
         raw_vin = "L6T78888X9P654321"
         future_exp = int(time.time()) + 86400 * 5
         fresh_jwt = _make_fake_jwt(future_exp)
-        calls: list[str] = []
+        calls: list[tuple[str, str]] = []
         session = MagicMock()
 
         def _req(method, url, **kwargs):
-            calls.append(f"{method} {url}")
+            calls.append((method, url))
+            # Core direct
             if url.endswith("/auth/user/info"):
                 return _mock_resp({"code": "success", "data": {"displayName": "U"}})
             if url.endswith("/app/member/service/memberInFo"):
@@ -280,40 +454,223 @@ class TestVehicleModule(unittest.TestCase):
                 return _mock_resp({"code": "success", "data": []})
             if url.endswith("/app/car/sim/cert/record"):
                 return _mock_resp({"code": "success", "data": []})
+            # Extended direct (simulate 405 GET->POST fallback on dealer list, failure on birthday)
+            if url.endswith("/app/car/sim/cert/record/detail"):
+                return _mock_resp({"code": "success", "data": {"detail": "ok"}})
+            if url.endswith("/app/mall/v2/message/paging"):
+                return _mock_resp({"code": "success", "data": {"list": []}})
+            if url.endswith("/app/mall/message/unread/count"):
+                return _mock_resp({"code": "success", "data": 2})
+            if url.endswith("/app/member/service/birthday/reminder"):
+                return _mock_resp({"code": "500", "message": "not supported"})
+            if url.endswith("/app/order/dealer/list/v1"):
+                if method == "GET":
+                    return _mock_resp("Method Not Allowed", status_code=405)
+                return _mock_resp({"code": "success", "data": {"total": 3}})
+            # GRIC auth + core
             if url.endswith("/auth/oauth2/access-code"):
                 return _mock_resp({"code": "success", "data": {"accessCode": "AC_ONCE_123"}})
             if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
-                return _mock_resp({"code": "0", "data": [{"vin": raw_vin, "plateNo": "浙A88888", "seriesCode": "DCY11-A2", "modelName": "领克08", "defaultCarFlag": True}]})
+                return _mock_resp({
+                    "code": "0",
+                    "data": [{
+                        "vin": raw_vin,
+                        "plateNo": "浙A88888",
+                        "seriesCode": "DCY11-A2",
+                        "modelName": "领克08",
+                        "tspHost": "https://gric-g-api.geely.com",
+                        "tspPlatform": 3,
+                        "defaultCarFlag": True,
+                    }],
+                })
             if "/ms-vehicle-account/api/v1.0/vehicle-detail" in url:
-                return _mock_resp({"code": "0", "data": {"modelName": "领克08", "plateNo": "浙A88888"}})
+                return _mock_resp({
+                    "code": "0",
+                    "data": {
+                        "modelName": "领克08",
+                        "plateNo": "浙A88888",
+                        "iccid": "89869999000011112222",
+                        "imsi": "460009999888777",
+                        "msisdn": "1440099998888",
+                        "tboxId": "TBOX_G_99",
+                    },
+                })
             if url.endswith("/ms-vehicle-status/api/v2.0/vehicle/status/latest"):
-                return _mock_resp({"code": "0", "data": {"vehicleStatus": {"basicVehicleStatus": {"distanceToEmpty": 300}, "additionalVehicleStatus": {"electricVehicleStatus": {"chargeLevel": 76}}, "position": {"latitude": 31.23, "longitude": 121.47}}}})
+                return _mock_resp({
+                    "code": "0",
+                    "data": {
+                        "vehicleStatus": {
+                            "basicVehicleStatus": {"distanceToEmpty": 300},
+                            "additionalVehicleStatus": {"electricVehicleStatus": {"chargeLevel": 76}},
+                            "position": {"latitude": 31.230416, "longitude": 121.473701},
+                        }
+                    },
+                })
+            # messageCount v2.0 non-ok -> v1.0 fallback
+            if url.endswith("/ms-app-message-center/api/v2.0/car/message/messageCount"):
+                return _mock_resp({"code": "404", "msg": "v2 unavailable"})
             if url.endswith("/ms-app-message-center/api/v1.0/car/message/messageCount"):
-                return _mock_resp({"code": "0", "data": {"unreadCount": 2}})
+                return _mock_resp({"code": "0", "data": {"unreadCount": 5}})
+            # Extended GRIC endpoints (test 405 flip, fallbacks, and partial failures)
+            if url.endswith("/ms-vehicle-status/api/v1.0/vehicle/status/powerMode"):
+                if method == "GET":
+                    return _mock_resp("Method Not Allowed", status_code=405)
+                return _mock_resp({"code": "0", "data": {"powerMode": "READY"}})
+            if url.endswith("/ms-vehicle-status/api/v2.0/vehicle/status/widget"):
+                return _mock_resp({"code": "0", "data": {"soc": 76}})
+            if url.endswith("/ms-vehicle-capability-set/api/app/v1/vehicle/capability/available"):
+                return _mock_resp({"code": "0", "data": ["RDL_2", "RCE_2"]})
+            if url.endswith("/ms-app-bff/api/1.0/permissions"):
+                return _mock_resp({"code": "0", "data": {"remoteControl": True}})
+            if url.endswith("/ms-vehicle-trail/api/v1.0/journalLog/onOff"):
+                return _mock_resp({"code": "0", "data": {"onOff": True}})
+            if url.endswith("/ms-charge-manage/api/v1.0/charge/getLatestSoc"):
+                return _mock_resp({"code": "0", "data": {"targetSoc": 90}})
+            if url.endswith("/ms-charge-manage/api/v1.0/charge/getLatestDischargeSoc"):
+                return _mock_resp({"code": "0", "data": {"dischargeSoc": 30}})
+            if "/ms-charge-manage/api/v1.0/charge/getChargingPlanNew" in url:
+                return _mock_resp({"code": "0", "data": {"bizType": 1, "active": True}})
+            if url.endswith("/ms-charge-manage/api/v1.0/charge/getOnceChargingPlan"):
+                return _mock_resp({"code": "0", "data": {"once": []}})
+            if url.endswith("/ms-charge-manage/api/v2.0/charge/getBookingCharge"):
+                return _mock_resp({"code": "0", "data": {"priorityToSoc": 80}})
+            # travel plan v2 -> v1 fallback
+            if url.endswith("/ms-charge-manage/api/v2.0/charge/getTravelPlan"):
+                return _mock_resp({"code": "404", "msg": "not found"})
+            if url.endswith("/ms-charge-manage/api/v1.0/charge/getLatestTravelPlanNew"):
+                return _mock_resp({"code": "0", "data": {"btId": "BT1"}})
+            if url.endswith("/ms-charge-manage/api/v1.0/charge/getBookingVtm"):
+                return _mock_resp({"code": "0", "data": {"enabled": False}})
+            # flow query fallback
+            if url.endswith("/ms-mno-service/api/v1.0/vehicle-mno/flow/query"):
+                return _mock_resp({"code": "500", "msg": "unsupported"})
+            if url.endswith("/ms-mno-service/api/v1.0/ban/ma/flow/query"):
+                return _mock_resp({"code": "0", "data": {"remainMb": 2048}})
+            # OTA
+            if url.endswith("/ms-ota-server/api/v1.0/ota/version/query"):
+                return _mock_resp({"code": "0", "data": {"currentVersion": "OS 1.6.0"}})
+            if url.endswith("/ms-ota-server/api/v1.0/ota/check/app"):
+                return _mock_resp({"code": "0", "data": {"hasNew": False}})
+            if url.endswith("/ms-ota-server/api/v1.0/ota/setting/query"):
+                return _mock_resp({"code": "0", "data": {"autoDownload": True}})
+            # car message list v2 -> v1 fallback
+            if "/ms-app-message-center/api/v2.0/car/message/list" in url:
+                return _mock_resp({"code": "500", "msg": "v2 error"})
+            if "/ms-app-message-center/api/v1.0/car/message/list/indexMessage" in url:
+                return _mock_resp({"code": "0", "data": [{"title": "车机提醒"}]})
+            # Sentinel (simulate partial failure: photos unsupported 401/079001, files ok)
+            if "/ms-vehicle-guard/api/v1.0/sentinel/queryPhotoList" in url:
+                return _mock_resp({"code": "079001", "msg": "unauthorized interface"}, status_code=401)
+            if "/ms-vehicle-guard/api/v1.0/sentinel/getFileList" in url:
+                return _mock_resp({"code": "0", "data": []})
+            # Fences
+            if "/ms-vehicle-defence/api/v1.0/fence/page" in url:
+                return _mock_resp({"code": "0", "data": {"list": [{"centerName": "家"}]}})
+            # Cabin (simulate fridge unsupported non-0)
+            if url.endswith("/ms-app-bff/api/v1.0/climate/getScheduleList"):
+                return _mock_resp({"code": "0", "data": []})
+            if url.endswith("/ms-app-bff/api/v1.0/remoteControl/getSmartTemp"):
+                return _mock_resp({"code": "0", "data": {"temp": 22}})
+            if url.endswith("/ms-remote-control/api/v1.0/remoteControl/temperature/get/pattern"):
+                return _mock_resp({"code": "0", "data": {"pattern": "comfort"}})
+            if url.endswith("/ms-app-bff/api/v1.0/remoteControl/queryVehicleFragrance"):
+                return _mock_resp({"code": "0", "data": {"vehFragranceStatus": 1}})
+            if url.endswith("/ms-app-bff/api/v1.0/remoteControl/queryFridgeData"):
+                return _mock_resp({"code": "9001", "msg": "no fridge hardware"})
+            if url.endswith("/ms-app-bff/api/v1.0/remoteControl/queryFreezerData"):
+                return _mock_resp({"code": "9001", "msg": "no freezer hardware"})
+            if url.endswith("/ms-remote-control/api/v1.0/remoteControl/getOxygenSupply"):
+                return _mock_resp({"code": "0", "data": {"oxBookingActive": False}})
+            if url.endswith("/ms-remote-control/api/v1.0/remoteControl/queryAiClimate"):
+                return _mock_resp({"code": "0", "data": {"enabled": True}})
+            # Digital keys & shares
+            if url.endswith("/ms-tsp-dkbs-geely/api/v2.0/app/digital-key-center/key-list"):
+                return _mock_resp({"code": "0", "data": [{"keyId": "DK1"}]})
+            if url.endswith("/ms-tsp-dkbs-geely/api/v2.0/app/digital-key-center/get-ccc-key-list"):
+                return _mock_resp({"code": "0", "data": {"shareDigitalKeyList": []}})
+            if url.endswith("/ms-tsp-dkbs-geely/api/v1.0/app/digital-key-center/get-remaining-slot-quantity"):
+                return _mock_resp({"code": "0", "data": {"remaining": 4}})
+            if url.endswith("/ms-tsp-bks-geely/api/v1.5/digital-key-center/key-list"):
+                return _mock_resp({"code": "0", "data": [{"bksId": "B1"}]})
+            if url.endswith("/ms-tsp-user-vehicle/api/v1.0/vehicle-shares/owner/share-count"):
+                return _mock_resp({"code": "0", "data": 1})
+            if url.endswith("/ms-tsp-user-vehicle/api/v1.0/vehicle-shares/owner/share-list"):
+                return _mock_resp({"code": "0", "data": {"list": [{"shareId": "S1"}]}})
+            if url.endswith("/ms-tsp-user-vehicle/api/v1.0/vehicle-shares/owner/share-histories"):
+                return _mock_resp({"code": "0", "data": {"list": []}})
+            # Rankings
+            if url.endswith("/ms-vehicle-trail/api/v1.0/rank/getMileage"):
+                return _mock_resp({"code": "0", "data": {"rank": 12}})
+            if url.endswith("/ms-vehicle-trail/api/v1.0/rank/getFuelConsumption"):
+                return _mock_resp({"code": "0", "data": {"rank": 8}})
+            if url.endswith("/ms-vehicle-trail/api/v1.0/rank/getElectricityConsumption"):
+                return _mock_resp({"code": "0", "data": {"rank": 5}})
             raise AssertionError(f"Unexpected: {method} {url}")
 
         session.request.side_effect = _req
         session.post.side_effect = lambda url, **kwargs: _mock_resp({"code": "0", "data": {"accessToken": fresh_jwt}})
 
-        res1 = vehicle.fetch_vehicle_and_profile_snapshot(
+        res = vehicle.fetch_vehicle_and_profile_snapshot(
             token=self.token,
             device_id=self.device_id,
             secrets=self.secrets,
             gric_secret=self.gric_secret,
             session=session,
+            include_extended=True,
         )
-        self.assertTrue(res1["ok"])
-        self.assertTrue(res1["gric_jwt_updated"])
-        self.assertEqual(res1["new_gric_jwt"], fresh_jwt)
-        self.assertEqual(res1["gric"]["status"], "ok")
-        self.assertEqual(res1["gric"]["unread_car_messages"], 2)
-        self.assertEqual(res1["gric"]["vehicle_status"]["energy"]["soc_pct"], 76.0)
-        self.assertNotIn("31.23", json.dumps(res1))
-        self.assertNotIn("浙A88888", json.dumps(res1, ensure_ascii=False))
-        self.assertNotIn(raw_vin, json.dumps(res1))
-        self.assertEqual(session.post.call_count, 1)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["gric_jwt_updated"])
+        self.assertEqual(res["new_gric_jwt"], fresh_jwt)
+        self.assertEqual(res["gric"]["status"], "ok")
+        self.assertEqual(res["gric"]["unread_car_messages"], 5)
+        # Unmasked GRIC detail + GPS preserved
+        vd = res["gric"]["vehicle_detail"]
+        self.assertEqual(vd["vin"], raw_vin)
+        self.assertEqual(vd["plate_no"], "浙A88888")
+        self.assertEqual(vd["iccid"], "89869999000011112222")
+        self.assertEqual(vd["imsi"], "460009999888777")
+        self.assertEqual(vd["msisdn"], "1440099998888")
+        self.assertEqual(vd["tbox_id"], "TBOX_G_99")
+        self.assertEqual(res["gric"]["vehicle_status"]["position"]["latitude"], 31.230416)
+        self.assertEqual(res["gric"]["vehicle_status"]["position"]["longitude"], 121.473701)
 
-        # 第二次传入未过期缓存 JWT：不应再调用 access-code 或 get/token
+        # Extended GRIC structure verified
+        ext = res["gric"]["extended"]
+        self.assertEqual(ext["power_mode"], {"powerMode": "READY"})
+        self.assertEqual(ext["widget_status"], {"soc": 76})
+        self.assertEqual(ext["capabilities"], ["RDL_2", "RCE_2"])
+        self.assertEqual(ext["permissions"], {"remoteControl": True})
+        self.assertEqual(ext["journal_log_status"], {"onOff": True})
+        self.assertEqual(ext["charging"]["latest_soc"], {"targetSoc": 90})
+        self.assertEqual(ext["charging"]["travel_plan"], {"btId": "BT1"})
+        self.assertEqual(ext["flow"], {"remainMb": 2048})
+        self.assertEqual(ext["ota"]["version"], {"currentVersion": "OS 1.6.0"})
+        self.assertEqual(ext["car_messages"], [{"title": "车机提醒"}])
+        self.assertIsNone(ext["sentinel"]["photos"])
+        self.assertEqual(ext["sentinel"]["files"], [])
+        self.assertEqual(ext["fences"]["list"][0]["centerName"], "家")
+        self.assertEqual(ext["cabin"]["fragrance"], {"vehFragranceStatus": 1})
+        self.assertIsNone(ext["cabin"]["fridge"])
+        self.assertIsNone(ext["cabin"]["freezer"])
+        self.assertEqual(ext["digital_keys"]["dkbs_keys"], [{"keyId": "DK1"}])
+        self.assertEqual(ext["vehicle_shares"]["share_count"], 1)
+        self.assertEqual(ext["rankings"]["mileage"], {"rank": 12})
+
+        # Partial failures recorded without failing snapshot
+        self.assertFalse(res["endpoint_statuses"]["member_birthday_reminder"]["ok"])
+        self.assertFalse(res["endpoint_statuses"]["gric_sentinel_photos"]["ok"])
+        self.assertFalse(res["endpoint_statuses"]["gric_fridge_data"]["ok"])
+        self.assertTrue(res["endpoint_statuses"]["gric_power_mode"]["ok"])
+        self.assertTrue(res["endpoint_statuses"]["order_dealer_list"]["ok"])
+
+        # Secrets check: active_jwt & access_code & gric_secret MUST be redacted, VIN/ICCID must NOT
+        self.assertNotIn(fresh_jwt, common.redact_text(f"jwt={fresh_jwt}"))
+        self.assertNotIn("AC_ONCE_123", common.redact_text("code=AC_ONCE_123"))
+        self.assertNotIn(self.gric_secret, common.redact_text(f"sec={self.gric_secret}"))
+        self.assertIn(raw_vin, common.redact_text(f"vin={raw_vin}"))
+        self.assertIn("89869999000011112222", common.redact_text("iccid=89869999000011112222"))
+
+        # Cached JWT reuse with include_extended=False
         calls.clear()
         session.post.reset_mock()
         res2 = vehicle.fetch_vehicle_and_profile_snapshot(
@@ -323,12 +680,393 @@ class TestVehicleModule(unittest.TestCase):
             gric_secret=self.gric_secret,
             cached_gric_jwt=fresh_jwt,
             cached_gric_jwt_exp=future_exp,
+            include_extended=False,
             session=session,
         )
         self.assertTrue(res2["ok"])
         self.assertFalse(res2["gric_jwt_updated"])
+        self.assertEqual(res2["extended_direct"], {})
+        self.assertEqual(res2["gric"]["extended"], {})
         self.assertEqual(session.post.call_count, 0)
-        self.assertFalse(any("access-code" in c for c in calls))
+        self.assertFalse(any("access-code" in u for _, u in calls))
+
+    def test_on_demand_driving_trips_trackpoints_and_charging_records(self) -> None:
+        raw_vin = "L6T79999X9P111222"
+        future_exp = int(time.time()) + 86400 * 4
+        cached_jwt = _make_fake_jwt(future_exp)
+        session = MagicMock()
+
+        def _req(method, url, **kwargs):
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({
+                    "code": "0",
+                    "data": [{"vin": raw_vin, "seriesCode": "L743", "tspHost": "https://gric-g-api.geely.com", "tspPlatform": 3, "defaultCarFlag": True}],
+                })
+            if "/ms-vehicle-trail/api/v1.0/journalLog/trip/listForPage" in url:
+                if method == "POST":
+                    return _mock_resp("Method Not Allowed", status_code=405)
+                return _mock_resp({"code": "0", "data": {"total": 2, "list": [{"tripId": "TRIP_01", "distanceKm": 18.6}]}})
+            if "/ms-vehicle-trail/api/v1.0/journalLog/trackpoint/list" in url:
+                return _mock_resp({
+                    "code": "0",
+                    "data": [
+                        {"lat": 31.2301, "lng": 121.4701, "speed": 42},
+                        {"lat": 31.2355, "lng": 121.4799, "speed": 60},
+                    ],
+                })
+            if "/ms-charge-manage/api/v1.0/charge/record/query" in url:
+                return _mock_resp({
+                    "code": "0",
+                    "data": {"total": 1, "records": [{"recordId": "CHG_01", "energyKwh": 24.5}]},
+                })
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        session.request.side_effect = _req
+
+        trips_res = vehicle.fetch_gric_driving_trips(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            page_num=2,
+            page_size=10,
+            session=session,
+        )
+        self.assertTrue(trips_res["ok"])
+        self.assertEqual(trips_res["vin"], raw_vin)
+        self.assertEqual(trips_res["total"], 2)
+        self.assertEqual(trips_res["trips"][0]["tripId"], "TRIP_01")
+        self.assertFalse(trips_res["gric_jwt_updated"])
+
+        tp_res = vehicle.fetch_gric_trip_trackpoints(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            trip_id="TRIP_01",
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            session=session,
+        )
+        self.assertTrue(tp_res["ok"])
+        self.assertEqual(len(tp_res["trackpoints"]), 2)
+        self.assertEqual(tp_res["trackpoints"][0]["lat"], 31.2301)
+
+        with self.assertRaises(ValueError):
+            vehicle.fetch_gric_trip_trackpoints(
+                token=self.token,
+                gric_secret=self.gric_secret,
+                trip_id="   ",
+                session=session,
+            )
+
+        chg_res = vehicle.fetch_gric_charging_records(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            session=session,
+        )
+        self.assertTrue(chg_res["ok"])
+        self.assertEqual(chg_res["total"], 1)
+        self.assertEqual(chg_res["records"][0]["energyKwh"], 24.5)
+
+    def test_remote_control_catalog_and_all_14_actions_platform_2_vs_3(self) -> None:
+        actions = vehicle.list_remote_control_actions()
+        expected_names = {
+            "lock_doors",
+            "unlock_doors",
+            "find_car_horn_flash",
+            "find_car_flash",
+            "close_windows",
+            "vent_windows",
+            "unlock_trunk",
+            "lock_trunk",
+            "climate_start",
+            "climate_stop",
+            "seat_heat",
+            "steering_heat",
+            "charge_start",
+            "charge_stop",
+        }
+        self.assertEqual(len(actions), 14)
+        self.assertEqual({a["action"] for a in actions}, expected_names)
+        for item in actions:
+            for key in ("action", "label", "category", "risk_level", "confirm_warning", "params_schema"):
+                self.assertIn(key, item)
+            self.assertIn(item["category"], ("lock", "find", "window", "climate", "charge"))
+            self.assertIn(item["risk_level"], ("low", "medium", "high"))
+            self.assertTrue(item["confirm_warning"])
+        # Deep copy check
+        actions[0]["label"] = "MUTATED"
+        self.assertNotEqual(vehicle.REMOTE_CONTROL_ACTIONS[actions[0]["action"]]["label"], "MUTATED")
+
+        expected_service_ids = {
+            "lock_doors": ("RDL", "RDL_2", vehicle.EP_GRIC_REMOTE_CONTROL),
+            "unlock_doors": ("RDU", "RDU_2", vehicle.EP_GRIC_REMOTE_CONTROL),
+            "find_car_horn_flash": ("RHL", "RHL", vehicle.EP_GRIC_REMOTE_CONTROL),
+            "find_car_flash": ("RHL", "RHL", vehicle.EP_GRIC_REMOTE_CONTROL),
+            "close_windows": ("RWS", "RWS_2", vehicle.EP_GRIC_REMOTE_CONTROL),
+            "vent_windows": ("RWS", "RWS_2", vehicle.EP_GRIC_REMOTE_CONTROL),
+            "unlock_trunk": ("RTU", "RTU", vehicle.EP_GRIC_REMOTE_CONTROL),
+            "lock_trunk": ("RTL", "RTL", vehicle.EP_GRIC_REMOTE_CONTROL),
+            "climate_start": ("RCE", "RCE_2", vehicle.EP_GRIC_REMOTE_CONTROL),
+            "climate_stop": ("RCE", "RCE_2", vehicle.EP_GRIC_REMOTE_CONTROL),
+            "seat_heat": ("RSH", "RSH", vehicle.EP_GRIC_REMOTE_CONTROL),
+            "steering_heat": ("RCC", "RCC_STEERING", vehicle.EP_GRIC_REMOTE_CONTROL),
+            "charge_start": ("RCS", "RCS", vehicle.EP_GRIC_CHARGE_CONTROL),
+            "charge_stop": ("RCS", "RCS", vehicle.EP_GRIC_CHARGE_CONTROL),
+        }
+
+        raw_vin = "L6T79999X9P777888"
+        future_exp = int(time.time()) + 86400 * 3
+        cached_jwt = _make_fake_jwt(future_exp)
+
+        for tsp_platform in ("2", "3"):
+            for action_name, (sid_v2, sid_v3, expected_ep) in expected_service_ids.items():
+                expected_sid = sid_v3 if tsp_platform == "3" else sid_v2
+                sent_requests: list[tuple[str, str, dict]] = []
+                session = MagicMock()
+
+                def _req(method, url, **kwargs):
+                    if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                        return _mock_resp({
+                            "code": "0",
+                            "data": [{"vin": raw_vin, "seriesCode": "L743", "tspPlatform": tsp_platform, "defaultCarFlag": True}],
+                        })
+                    if url.endswith(expected_ep):
+                        raw_body = kwargs.get("data") or b"{}"
+                        parsed_body = json.loads(raw_body.decode("utf-8"))
+                        sent_requests.append((method, url, parsed_body))
+                        return _mock_resp({"code": "0", "data": {"sessionId": f"SID_{action_name}_{tsp_platform}"}})
+                    raise AssertionError(f"Unexpected: {method} {url}")
+
+                session.request.side_effect = _req
+                res = vehicle.execute_gric_remote_control(
+                    token=self.token,
+                    device_id=self.device_id,
+                    secrets=self.secrets,
+                    gric_secret=self.gric_secret,
+                    action=action_name,
+                    cached_gric_jwt=cached_jwt,
+                    cached_gric_jwt_exp=future_exp,
+                    poll_result=False,
+                    session=session,
+                )
+                self.assertTrue(res["ok"], msg=f"action={action_name} platform={tsp_platform} res={res}")
+                self.assertEqual(res["service_id"], expected_sid)
+                self.assertEqual(res["command_status"], "submitted")
+                self.assertEqual(res["vin"], raw_vin)
+                self.assertEqual(len(sent_requests), 1)
+                req_method, req_url, req_body = sent_requests[0]
+                self.assertEqual(req_method, "POST")
+                self.assertTrue(req_url.endswith(expected_ep))
+                self.assertEqual(req_body["serviceId"], expected_sid)
+                self.assertIn("operationScheduling", req_body)
+                self.assertIn("serviceParameters", req_body["setting"])
+
+                # 特定参数值校验
+                param_map = {p["key"]: p["value"] for p in req_body["setting"]["serviceParameters"]}
+                if action_name == "find_car_horn_flash":
+                    self.assertEqual(param_map["rhl"], "horn-light-flash")
+                elif action_name == "find_car_flash":
+                    self.assertEqual(param_map["rhl"], "light-flash")
+                elif action_name == "vent_windows":
+                    self.assertEqual(param_map["target"], "window_ventilation")
+                elif action_name == "climate_start":
+                    self.assertEqual(param_map["rce.temp"], "22.0")
+                    self.assertEqual(req_body["operationScheduling"]["duration"], 15)
+                elif action_name == "charge_start":
+                    self.assertEqual(param_map["rcs.immediately"], "1")
+                elif action_name == "charge_stop":
+                    self.assertEqual(param_map["rcs.terminate"], "1")
+
+    def test_remote_control_param_validation_and_pin_code_redaction(self) -> None:
+        session = MagicMock()
+        session.request.side_effect = AssertionError("invalid params must not touch network")
+
+        # 未知动作与越界参数均直接抛出 ValueError
+        invalid_cases = [
+            ("self_destruct", None),
+            ("climate_start", {"temperature": 15.9}),
+            ("climate_start", {"temperature": 30.1}),
+            ("climate_start", {"temperature": True}),
+            ("climate_start", {"duration_min": 4}),
+            ("climate_start", {"duration_min": 31}),
+            ("climate_start", {"duration_min": 15.5}),
+            ("seat_heat", {"seat": "rear_left"}),
+            ("seat_heat", {"level": -1}),
+            ("seat_heat", {"level": 4}),
+            ("seat_heat", {"level": True}),
+            ("steering_heat", {"enable": "yes"}),
+            ("lock_doors", "not_a_dict"),
+        ]
+        for action_name, bad_params in invalid_cases:
+            with self.assertRaises(ValueError, msg=f"action={action_name} params={bad_params!r}"):
+                vehicle.execute_gric_remote_control(
+                    token=self.token,
+                    gric_secret=self.gric_secret,
+                    action=action_name,
+                    params=bad_params,
+                    session=session,
+                )
+
+        # pin_code 脱敏与不回传验证（包含短 PIN 与长 PIN）
+        raw_vin = "L6T79999X9P333444"
+        future_exp = int(time.time()) + 86400
+        cached_jwt = _make_fake_jwt(future_exp)
+        captured_body: dict = {}
+
+        def _req(method, url, **kwargs):
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({"code": "0", "data": [{"vin": raw_vin, "seriesCode": "L743", "defaultCarFlag": True}]})
+            if url.endswith(vehicle.EP_GRIC_REMOTE_CONTROL):
+                captured_body.update(json.loads((kwargs.get("data") or b"{}").decode("utf-8")))
+                # 故意在错误消息中回显 pin_code，验证脱敏护栏
+                return _mock_resp({"code": "403", "msg": "invalid pinCode 849201 rejected"})
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        session.request.side_effect = _req
+        res = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="unlock_doors",
+            pin_code="849201",
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            session=session,
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(captured_body.get("pinCode"), "849201")
+        self.assertNotIn("849201", json.dumps(res, ensure_ascii=False))
+        self.assertNotIn("849201", common.redact_text("leak 849201 here"))
+
+    def test_remote_control_async_polling_all_states(self) -> None:
+        raw_vin = "L6T79999X9P555666"
+        future_exp = int(time.time()) + 86400
+        cached_jwt = _make_fake_jwt(future_exp)
+
+        scenarios = [
+            (
+                "processing_then_success",
+                [
+                    {"code": "0", "data": {"serviceStatus": "serviceProcessingStarted"}},
+                    {"code": "0", "data": {"serviceStatus": "serviceProcessingFinished", "serviceResult": "CMD_SUCCESS"}},
+                ],
+                True,
+                "success",
+                2,
+                1,
+            ),
+            (
+                "still_processing",
+                [
+                    {"code": "0", "data": {"serviceStatus": "serviceProcessingStarted"}},
+                    {"code": "0", "data": {"serviceStatus": "processing"}},
+                    {"code": "0", "data": {"serviceStatus": "pending"}},
+                ],
+                True,
+                "processing",
+                3,
+                2,
+            ),
+            (
+                "failed_result",
+                [
+                    {"code": "0", "data": {"serviceStatus": "serviceProcessingFinished", "serviceResult": "CMD_FAILED", "msg": "车门未关"}},
+                ],
+                False,
+                "failed",
+                1,
+                0,
+            ),
+            (
+                "timeout_result",
+                [
+                    {"code": "0", "data": {"serviceStatus": "CMD_TIMEOUT"}},
+                ],
+                False,
+                "timeout",
+                1,
+                0,
+            ),
+        ]
+
+        for name, poll_responses, expect_ok, expect_status, expect_hist_len, expect_sleeps in scenarios:
+            poll_iter = iter(poll_responses)
+            sleeps: list[float] = []
+            session = MagicMock()
+
+            def _req(method, url, **kwargs):
+                if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                    return _mock_resp({"code": "0", "data": [{"vin": raw_vin, "seriesCode": "L743", "defaultCarFlag": True}]})
+                if url.endswith(vehicle.EP_GRIC_REMOTE_CONTROL):
+                    return _mock_resp({"code": "0", "data": {"sessionId": f"SID_{name}"}})
+                if vehicle.EP_GRIC_REMOTE_CONTROL_QUERY in url:
+                    return _mock_resp(next(poll_iter))
+                raise AssertionError(f"Unexpected: {method} {url}")
+
+            session.request.side_effect = _req
+            res = vehicle.execute_gric_remote_control(
+                token=self.token,
+                device_id=self.device_id,
+                secrets=self.secrets,
+                gric_secret=self.gric_secret,
+                action="climate_start",
+                params={"temperature": 24.5, "duration_min": 20},
+                cached_gric_jwt=cached_jwt,
+                cached_gric_jwt_exp=future_exp,
+                poll_result=True,
+                poll_attempts=3,
+                poll_interval_sec=1.5,
+                sleep_fn=sleeps.append,
+                session=session,
+            )
+            self.assertEqual(res["ok"], expect_ok, msg=name)
+            self.assertEqual(res["command_status"], expect_status, msg=name)
+            self.assertEqual(len(res["poll_history"]), expect_hist_len, msg=name)
+            self.assertEqual(len(sleeps), expect_sleeps, msg=name)
+
+        # 单独 poll_gric_remote_control_result（验证 405 GET->POST 回退）
+        session_poll = MagicMock()
+
+        def _req_poll(method, url, **kwargs):
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({"code": "0", "data": [{"vin": raw_vin, "seriesCode": "L743", "defaultCarFlag": True}]})
+            if vehicle.EP_GRIC_REMOTE_CONTROL_QUERY in url:
+                if method == "GET":
+                    return _mock_resp("Method Not Allowed", status_code=405)
+                return _mock_resp({"code": "0", "data": {"serviceResult": "CMD_SUCCESS"}})
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        session_poll.request.side_effect = _req_poll
+        polled = vehicle.poll_gric_remote_control_result(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            session_id="SID_STANDALONE_1",
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            session=session_poll,
+        )
+        self.assertTrue(polled["ok"])
+        self.assertEqual(polled["command_status"], "success")
+        self.assertEqual(polled["session_id"], "SID_STANDALONE_1")
+
+        with self.assertRaises(ValueError):
+            vehicle.poll_gric_remote_control_result(
+                token=self.token,
+                gric_secret=self.gric_secret,
+                session_id="",
+                session=session_poll,
+            )
 
     def test_auth_invalid_aborts_immediately_and_cli_dry_run_zero_network(self) -> None:
         session = MagicMock()
@@ -377,7 +1115,7 @@ class TestVehicleModule(unittest.TestCase):
         ):
             self.assertEqual(vehicle._resolve_safe_tsp_host(bad), vehicle.GRIC_BASE_URL, msg=f"bad={bad!r}")
 
-    def test_parse_gric_v3_flat_schema_normalizes_tires_charging_and_strips_gps(self) -> None:
+    def test_parse_gric_v3_flat_schema_normalizes_tires_charging_and_gps_modes(self) -> None:
         v3_payload = {
             "code": "0",
             "msg": "success",
@@ -485,8 +1223,15 @@ class TestVehicleModule(unittest.TestCase):
         self.assertEqual(parsed["maintenance"]["days_to_service"], 25)
         self.assertEqual(parsed["maintenance"]["oil_health_pct"], 100.0)
         self.assertIs(parsed["position"]["located"], True)
+        self.assertEqual(parsed["position"]["latitude"], 31.234567)
+        self.assertEqual(parsed["position"]["longitude"], 121.456789)
+        self.assertEqual(parsed["position"]["altitude"], 18.2)
+        self.assertEqual(parsed["position"]["direction"], 309.0)
         self.assertTrue(parsed["updated_at"])
-        dumped = json.dumps(parsed, ensure_ascii=False)
+
+        # strip_gps=True 剥离坐标
+        stripped = vehicle.parse_gric_vehicle_status(v3_payload, strip_gps=True)
+        dumped = json.dumps(stripped, ensure_ascii=False)
         for forbidden in ("31.234567", "121.456789", "18.2", "309", "latitude", "longitude", "altitude", "direction"):
             self.assertNotIn(forbidden, dumped)
 
@@ -495,7 +1240,7 @@ class TestVehicleModule(unittest.TestCase):
         v3_sentinel["data"]["electricVehicleStatus"]["timeToFullyCharged"] = "2047"
         self.assertIsNone(vehicle.parse_gric_vehicle_status(v3_sentinel)["charging"]["time_to_full_min"])
 
-    def test_fetch_snapshot_routes_dynamic_tsp_host_strips_hw_pii_and_formats_sim_date(self) -> None:
+    def test_fetch_snapshot_routes_dynamic_tsp_host_formats_sim_date_and_supports_mask_mode(self) -> None:
         raw_vin = "L6T79999X9P555183"
         future_exp = int(time.time()) + 86400 * 5
         cached_jwt = _make_fake_jwt(future_exp)
@@ -562,8 +1307,8 @@ class TestVehicleModule(unittest.TestCase):
                         "additionalMaintenanceStatus": {"odometer": "17527.0", "tyreStatusDriver": "254.0"},
                     },
                 })
-            if url == "https://gric-g-api.geely.com/ms-app-message-center/api/v1.0/car/message/messageCount":
-                return _mock_resp({"code": "0", "data": {"alarmsTotal": 130}})
+            if url == "https://gric-g-api.geely.com/ms-app-message-center/api/v2.0/car/message/messageCount":
+                return _mock_resp({"code": "0", "data": {"unreadTotal": 130}})
             raise AssertionError(f"Unexpected route: {method} {url}")
 
         session.request.side_effect = _req
@@ -574,6 +1319,8 @@ class TestVehicleModule(unittest.TestCase):
             gric_secret=self.gric_secret,
             cached_gric_jwt=cached_jwt,
             cached_gric_jwt_exp=future_exp,
+            include_extended=False,
+            mask_personal_data=True,
             session=session,
         )
         self.assertTrue(res["ok"])
@@ -628,6 +1375,8 @@ class TestVehicleModule(unittest.TestCase):
                 return _mock_resp({"code": "8040", "msg": "不存在该vin码"})
             if url.endswith("/ms-vehicle-status/api/v2.0/vehicle/status/latest"):
                 return _mock_resp({"code": "1051B020", "msg": "刷新令牌无效"})
+            if url.endswith("/ms-app-message-center/api/v2.0/car/message/messageCount"):
+                return _mock_resp({"code": "079001", "msg": "unauthorized interface"})
             if url.endswith("/ms-app-message-center/api/v1.0/car/message/messageCount"):
                 return _mock_resp({"code": "079001", "msg": "unauthorized interface"})
             raise AssertionError(f"Unexpected: {method} {url}")
@@ -640,6 +1389,7 @@ class TestVehicleModule(unittest.TestCase):
             gric_secret=self.gric_secret,
             cached_gric_jwt=cached_jwt,
             cached_gric_jwt_exp=future_exp,
+            include_extended=False,
             session=session,
         )
         self.assertTrue(res["ok"])

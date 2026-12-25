@@ -21,15 +21,30 @@ import threading
 import time
 from typing import Any
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
 
 _HKDF_SALT = b"lynkco-server-hkdf-v1"
 _INFO_FIELD_ENC = b"field-encryption-v1"
 _INFO_BLIND_IDX = b"blind-index-v1"
 _INFO_SESSION_SIGN = b"session-signing-v1"
 _INFO_CSRF_TOKEN = b"csrf-token-v1"
+_INFO_SESSION_VAULT_COOKIE = b"session-vault-cookie-v1"
+
+USER_VAULT_KEY_PREFIX = "vk1"
+USER_VAULT_DATA_PREFIX = "uv1"
+_SESSION_VAULT_PREFIX = "sv1"
+_USER_VAULT_HKDF_INFO = b"cloudcheck-user-vault-v1"
+_X25519_KEY_BYTES = 32
 
 _CIPHERTEXT_PREFIX = "v1"
 _NONCE_BYTES = 12
@@ -106,6 +121,214 @@ def _build_aad(table: str, record_id: str, column: str) -> bytes:
     return f"{table}:{record_id}:{column}".encode("utf-8")
 
 
+def generate_user_vault_keypair() -> tuple[bytes, str]:
+    """生成用户端 X25519 密钥对，返回 `(32字节原始私钥, URL-safe Base64 公钥)`。"""
+    priv = X25519PrivateKey.generate()
+    priv_raw = priv.private_bytes(
+        encoding=Encoding.Raw,
+        format=PrivateFormat.Raw,
+        encryption_algorithm=NoEncryption(),
+    )
+    pub_raw = priv.public_key().public_bytes(
+        encoding=Encoding.Raw,
+        format=PublicFormat.Raw,
+    )
+    return priv_raw, _b64u_encode(pub_raw)
+
+
+def wrap_user_vault_private_key(
+    priv_raw: bytes,
+    password: str,
+    *,
+    account_id: str,
+) -> str:
+    """使用用户密码通过 scrypt 派生 KEK 并以 AES-256-GCM 封装用户 32 字节 X25519 私钥。"""
+    if not isinstance(priv_raw, (bytes, bytearray)) or len(priv_raw) != _X25519_KEY_BYTES:
+        raise ValueError("用户隐私库私钥必须为 32 字节")
+    if not isinstance(password, str) or not password:
+        raise ValueError("用户密码不能为空")
+    if not isinstance(account_id, str) or not account_id:
+        raise ValueError("account_id 不能为空")
+
+    salt = secrets.token_bytes(_SCRYPT_SALT_BYTES)
+    with _SCRYPT_SEMAPHORE:
+        kek = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt,
+            n=_SCRYPT_N,
+            r=_SCRYPT_R,
+            p=_SCRYPT_P,
+            maxmem=_SCRYPT_MAXMEM,
+            dklen=_SCRYPT_DK_BYTES,
+        )
+    nonce = secrets.token_bytes(_NONCE_BYTES)
+    aad = f"user-vault-key:v1:{account_id}".encode("utf-8")
+    ct_tag = AESGCM(kek).encrypt(nonce, bytes(priv_raw), aad)
+    return (
+        f"{USER_VAULT_KEY_PREFIX}:{_b64u_encode(salt)}"
+        f":{_b64u_encode(nonce)}:{_b64u_encode(ct_tag)}"
+    )
+
+
+def unwrap_user_vault_private_key(
+    wrapped: str,
+    password: str,
+    *,
+    account_id: str,
+) -> bytes:
+    """使用用户密码解包用户 32 字节 X25519 私钥，校验前缀、长度与账号 AAD。"""
+    if not isinstance(wrapped, str) or not wrapped:
+        raise ValueError("封装私钥不能为空")
+    if not isinstance(password, str) or not password:
+        raise ValueError("用户密码不能为空")
+    if not isinstance(account_id, str) or not account_id:
+        raise ValueError("account_id 不能为空")
+
+    parts = wrapped.split(":")
+    if len(parts) != 4 or parts[0] != USER_VAULT_KEY_PREFIX:
+        raise ValueError("用户隐私库私钥信封格式非法")
+
+    try:
+        salt = _b64u_decode(parts[1])
+        nonce = _b64u_decode(parts[2])
+        ct_tag = _b64u_decode(parts[3])
+    except (ValueError, binascii.Error) as exc:
+        raise ValueError("用户隐私库私钥编码非法") from exc
+
+    if (
+        len(salt) != _SCRYPT_SALT_BYTES
+        or len(nonce) != _NONCE_BYTES
+        or len(ct_tag) != _X25519_KEY_BYTES + _GCM_TAG_BYTES
+    ):
+        raise ValueError("用户隐私库私钥信封长度非法")
+
+    with _SCRYPT_SEMAPHORE:
+        kek = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt,
+            n=_SCRYPT_N,
+            r=_SCRYPT_R,
+            p=_SCRYPT_P,
+            maxmem=_SCRYPT_MAXMEM,
+            dklen=_SCRYPT_DK_BYTES,
+        )
+    aad = f"user-vault-key:v1:{account_id}".encode("utf-8")
+    try:
+        priv_raw = AESGCM(kek).decrypt(nonce, ct_tag, aad)
+    except InvalidTag as exc:
+        raise ValueError("无法解包用户隐私库私钥（密码错误、账号不匹配或密文被篡改）") from exc
+
+    if len(priv_raw) != _X25519_KEY_BYTES:
+        raise ValueError("解包后的用户隐私库私钥长度非法")
+    return priv_raw
+
+
+def seal_user_vault_data(
+    pub_b64: str,
+    plaintext: str,
+    *,
+    account_id: str,
+    column: str,
+) -> str:
+    """使用接收方 X25519 公钥离线混合加密敏感文本，空串原样返回空串。"""
+    if not isinstance(plaintext, str):
+        raise TypeError("seal_user_vault_data 仅支持 str 类型明文")
+    if plaintext == "":
+        return ""
+    if not isinstance(pub_b64, str) or not pub_b64:
+        raise ValueError("用户隐私库公钥不能为空")
+    if not isinstance(account_id, str) or not account_id:
+        raise ValueError("account_id 不能为空")
+    if not isinstance(column, str) or not column:
+        raise ValueError("column 不能为空")
+
+    try:
+        rec_pub_raw = _b64u_decode(pub_b64)
+    except (ValueError, binascii.Error) as exc:
+        raise ValueError("用户隐私库公钥编码非法") from exc
+    if len(rec_pub_raw) != _X25519_KEY_BYTES:
+        raise ValueError("用户隐私库公钥长度必须为 32 字节")
+
+    rec_pub = X25519PublicKey.from_public_bytes(rec_pub_raw)
+    eph_priv = X25519PrivateKey.generate()
+    eph_pub_raw = eph_priv.public_key().public_bytes(
+        encoding=Encoding.Raw,
+        format=PublicFormat.Raw,
+    )
+    shared_secret = eph_priv.exchange(rec_pub)
+    aes_key = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=eph_pub_raw + rec_pub_raw,
+        info=_USER_VAULT_HKDF_INFO,
+    ).derive(shared_secret)
+    nonce = secrets.token_bytes(_NONCE_BYTES)
+    aad = f"user-vault:v1:{account_id}:{column}".encode("utf-8")
+    ct_tag = AESGCM(aes_key).encrypt(nonce, plaintext.encode("utf-8"), aad)
+    return (
+        f"{USER_VAULT_DATA_PREFIX}:{_b64u_encode(eph_pub_raw)}"
+        f":{_b64u_encode(nonce)}:{_b64u_encode(ct_tag)}"
+    )
+
+
+def unseal_user_vault_data(
+    priv_raw: bytes,
+    sealed: str,
+    *,
+    account_id: str,
+    column: str,
+) -> str:
+    """使用用户 32 字节 X25519 私钥解密离线封存的敏感文本并校验 AAD，空串原样返回空串。"""
+    if not isinstance(sealed, str):
+        raise TypeError("unseal_user_vault_data 仅支持 str 类型密文")
+    if sealed == "":
+        return ""
+    if not isinstance(priv_raw, (bytes, bytearray)) or len(priv_raw) != _X25519_KEY_BYTES:
+        raise ValueError("用户隐私库私钥必须为 32 字节")
+    if not isinstance(account_id, str) or not account_id:
+        raise ValueError("account_id 不能为空")
+    if not isinstance(column, str) or not column:
+        raise ValueError("column 不能为空")
+
+    parts = sealed.split(":")
+    if len(parts) != 4 or parts[0] != USER_VAULT_DATA_PREFIX:
+        raise ValueError("用户隐私库密文信封格式非法")
+
+    try:
+        eph_pub_raw = _b64u_decode(parts[1])
+        nonce = _b64u_decode(parts[2])
+        ct_tag = _b64u_decode(parts[3])
+    except (ValueError, binascii.Error) as exc:
+        raise ValueError("用户隐私库密文编码非法") from exc
+
+    if (
+        len(eph_pub_raw) != _X25519_KEY_BYTES
+        or len(nonce) != _NONCE_BYTES
+        or len(ct_tag) < _GCM_TAG_BYTES
+    ):
+        raise ValueError("用户隐私库密文长度或 Nonce 长度非法")
+
+    try:
+        priv = X25519PrivateKey.from_private_bytes(bytes(priv_raw))
+        rec_pub_raw = priv.public_key().public_bytes(
+            encoding=Encoding.Raw,
+            format=PublicFormat.Raw,
+        )
+        eph_pub = X25519PublicKey.from_public_bytes(eph_pub_raw)
+        shared_secret = priv.exchange(eph_pub)
+        aes_key = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=eph_pub_raw + rec_pub_raw,
+            info=_USER_VAULT_HKDF_INFO,
+        ).derive(shared_secret)
+        aad = f"user-vault:v1:{account_id}:{column}".encode("utf-8")
+        plain_bytes = AESGCM(aes_key).decrypt(nonce, ct_tag, aad)
+        return plain_bytes.decode("utf-8")
+    except (InvalidTag, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("无法解密用户隐私库数据（密钥错误、AAD 不匹配或密文被篡改）") from exc
+
+
 class CryptoBox:
     """基于单一 32 字节主密钥的域分离加密与签名容器。"""
 
@@ -117,7 +340,9 @@ class CryptoBox:
         self._k_idx = _hkdf_derive(root, _INFO_BLIND_IDX)
         self._k_sess = _hkdf_derive(root, _INFO_SESSION_SIGN)
         self._k_csrf = _hkdf_derive(root, _INFO_CSRF_TOKEN)
+        self._k_vault_cookie = _hkdf_derive(root, _INFO_SESSION_VAULT_COOKIE)
         self._aesgcm = AESGCM(self._k_enc)
+        self._vault_cookie_aesgcm = AESGCM(self._k_vault_cookie)
 
     def encrypt_field(
         self,
@@ -327,3 +552,64 @@ class CryptoBox:
             return hmac.compare_digest(expected_sig, actual_sig)
         except (ValueError, binascii.Error):
             return False
+
+    def wrap_session_vault_key(
+        self,
+        priv_raw: bytes,
+        *,
+        account_id: str,
+        token_version: int,
+    ) -> str:
+        """封装用户 32 字节隐私库私钥以存入 HttpOnly 会话 Cookie，绑定 account_id 与 token_version。"""
+        if not isinstance(priv_raw, (bytes, bytearray)) or len(priv_raw) != _X25519_KEY_BYTES:
+            raise ValueError("用户隐私库私钥必须为 32 字节")
+        if not isinstance(account_id, str) or not account_id:
+            raise ValueError("account_id 不能为空")
+        if isinstance(token_version, bool) or not isinstance(token_version, int):
+            raise ValueError("token_version 必须为整数")
+
+        nonce = secrets.token_bytes(_NONCE_BYTES)
+        aad = f"session-vault:v1:{account_id}:{int(token_version)}".encode("utf-8")
+        ct_tag = self._vault_cookie_aesgcm.encrypt(nonce, bytes(priv_raw), aad)
+        return f"{_SESSION_VAULT_PREFIX}:{_b64u_encode(nonce)}:{_b64u_encode(ct_tag)}"
+
+    def unwrap_session_vault_key(
+        self,
+        cookie_val: str,
+        *,
+        account_id: str,
+        token_version: int,
+    ) -> bytes | None:
+        """从会话 Cookie 中解包用户 32 字节隐私库私钥，任何畸形/错配/篡改均安全返回 None。"""
+        if (
+            not isinstance(cookie_val, str)
+            or not cookie_val
+            or len(cookie_val) > _MAX_SESSION_TOKEN_LEN
+        ):
+            return None
+        if (
+            not isinstance(account_id, str)
+            or not account_id
+            or isinstance(token_version, bool)
+            or not isinstance(token_version, int)
+        ):
+            return None
+
+        parts = cookie_val.split(":")
+        if len(parts) != 3 or parts[0] != _SESSION_VAULT_PREFIX:
+            return None
+        try:
+            nonce = _b64u_decode(parts[1])
+            ct_tag = _b64u_decode(parts[2])
+            if (
+                len(nonce) != _NONCE_BYTES
+                or len(ct_tag) != _X25519_KEY_BYTES + _GCM_TAG_BYTES
+            ):
+                return None
+            aad = f"session-vault:v1:{account_id}:{int(token_version)}".encode("utf-8")
+            priv_raw = self._vault_cookie_aesgcm.decrypt(nonce, ct_tag, aad)
+            if len(priv_raw) != _X25519_KEY_BYTES:
+                return None
+            return priv_raw
+        except (ValueError, TypeError, binascii.Error, InvalidTag):
+            return None

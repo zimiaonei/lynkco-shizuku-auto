@@ -17,7 +17,15 @@ import sqlite3
 from typing import Any, Callable
 
 from server.config import SHANGHAI_TZ, ServerConfig, now_shanghai
-from server.crypto import CryptoBox
+from server.crypto import (
+    USER_VAULT_DATA_PREFIX,
+    CryptoBox,
+    generate_user_vault_keypair,
+    seal_user_vault_data,
+    unseal_user_vault_data,
+    unwrap_user_vault_private_key,
+    wrap_user_vault_private_key,
+)
 from server.db import Database
 from server.invite_crypto import (
     PLAN_LABELS,
@@ -25,7 +33,12 @@ from server.invite_crypto import (
     format_invite_code,
     normalize_invite_code,
 )
-from server.legal import LEGAL_VERSION
+from server.legal import (
+    LEGAL_VERSION,
+    REMOTE_CONTROL_DISCLAIMER_VERSION,
+    REMOTE_CONTROL_DISCLAIMER_WAIT_SEC,
+    get_remote_control_disclaimer_document,
+)
 from server.models import (
     AccountSettingsUpdateRequest,
     validate_bark_icon,
@@ -50,6 +63,7 @@ from src.lynkco.notify import (
     BARK_DEFAULT_TTL,
     send_notifications_for_account,
 )
+from src.lynkco.vehicle import list_remote_control_actions
 
 _NOTIFY_CHANNELS = ("bark", "feishu", "dingtalk", "wecom")
 _NOTIFY_SECRET_KEYS = ("barkKey", "feishuWebhook", "dingtalkWebhook", "wecomWebhook")
@@ -114,6 +128,18 @@ def _parse_vehicle_snapshot_json(raw: Any) -> dict[str, Any] | None:
     except (ValueError, TypeError):
         return None
     return parsed if isinstance(parsed, dict) else None
+
+
+def _parse_remote_control_logs_json(raw: Any) -> list[dict[str, Any]]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(str(raw))
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [item for item in parsed if isinstance(item, dict)][:30]
 
 
 class AccountService:
@@ -226,7 +252,99 @@ class AccountService:
             column=NOTIFY_CONFIG_COLUMN,
         )
 
-    def _build_summary(self, row: dict[str, Any]) -> dict[str, Any]:
+    def is_remote_control_admin_enabled(
+        self,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        """查询管理员是否已在系统设置中开启全站远程车控总开关（默认关闭）。"""
+        raw = self.db.get_setting("remote_control_enabled", "0", conn=conn)
+        return str(raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+    def _migrate_legacy_vault_columns(
+        self,
+        account_id: str,
+        pub_key: str,
+        *,
+        legacy_snap_json: str,
+        existing_snap_enc: str,
+        existing_rc_logs_enc: str,
+    ) -> tuple[str, str, bool]:
+        """将旧版明文或服务端加密（v1:）快照/控车日志迁移为 X25519 用户密钥密文（uv1:）。"""
+        uv_prefix = f"{USER_VAULT_DATA_PREFIX}:"
+        changed = False
+
+        new_snap_enc = existing_snap_enc
+        if existing_snap_enc.startswith(uv_prefix):
+            if legacy_snap_json:
+                changed = True
+        elif existing_snap_enc.startswith("v1:"):
+            try:
+                plain_snap = self.crypto.decrypt_field(
+                    existing_snap_enc,
+                    table="accounts",
+                    record_id=account_id,
+                    column="vehicle_snapshot_enc",
+                )
+            except Exception:
+                plain_snap = ""
+            new_snap_enc = (
+                seal_user_vault_data(
+                    pub_key,
+                    plain_snap,
+                    account_id=account_id,
+                    column="vehicle_snapshot_enc",
+                )
+                if plain_snap
+                else ""
+            )
+            changed = True
+        elif legacy_snap_json:
+            new_snap_enc = seal_user_vault_data(
+                pub_key,
+                legacy_snap_json,
+                account_id=account_id,
+                column="vehicle_snapshot_enc",
+            )
+            changed = True
+        else:
+            new_snap_enc = ""
+
+        new_rc_logs_enc = existing_rc_logs_enc
+        if existing_rc_logs_enc.startswith(uv_prefix):
+            pass
+        elif existing_rc_logs_enc.startswith("v1:"):
+            try:
+                plain_logs = self.crypto.decrypt_field(
+                    existing_rc_logs_enc,
+                    table="accounts",
+                    record_id=account_id,
+                    column="remote_control_logs_enc",
+                )
+            except Exception:
+                plain_logs = ""
+            new_rc_logs_enc = (
+                seal_user_vault_data(
+                    pub_key,
+                    plain_logs,
+                    account_id=account_id,
+                    column="remote_control_logs_enc",
+                )
+                if plain_logs
+                else ""
+            )
+            changed = True
+        else:
+            new_rc_logs_enc = ""
+
+        return new_snap_enc, new_rc_logs_enc, changed
+
+    def _build_summary(
+        self,
+        row: dict[str, Any],
+        *,
+        vault_priv_raw: bytes | None = None,
+    ) -> dict[str, Any]:
         account_id = str(row["id"])
         notify_cfg = self._decrypt_notify_config(account_id, str(row.get("notify_config_enc") or ""))
         notify_channels = {
@@ -260,8 +378,104 @@ class AccountService:
         lynkco_logged_out = status == "lynkco_logged_out"
         lynkco_connected = has_lynkco_creds and status not in ("lynkco_logged_out", "auth_invalid")
         coupon_state = _parse_coupon_state_json(row.get("aftersale_coupon_state_json"))
-        vehicle_snapshot = _parse_vehicle_snapshot_json(row.get("vehicle_snapshot_json"))
+
+        pub_key = str(row.get("user_vault_pub_key") or "").strip()
+        snap_enc = str(row.get("vehicle_snapshot_enc") or "").strip()
+        snap_legacy = str(row.get("vehicle_snapshot_json") or "").strip()
+        rc_logs_enc = str(row.get("remote_control_logs_enc") or "").strip()
+        uv_prefix = f"{USER_VAULT_DATA_PREFIX}:"
+        has_valid_priv = isinstance(vault_priv_raw, (bytes, bytearray)) and len(vault_priv_raw) == 32
+        unseal_failed = False
+
+        vehicle_snapshot: dict[str, Any] | None = None
+        if snap_enc.startswith(uv_prefix):
+            if has_valid_priv:
+                try:
+                    plain_snap = unseal_user_vault_data(
+                        bytes(vault_priv_raw),
+                        snap_enc,
+                        account_id=account_id,
+                        column="vehicle_snapshot_enc",
+                    )
+                    vehicle_snapshot = _parse_vehicle_snapshot_json(plain_snap)
+                except ValueError:
+                    vehicle_snapshot = None
+                    unseal_failed = True
+            else:
+                vehicle_snapshot = None
+        elif snap_enc.startswith("v1:"):
+            try:
+                plain_snap = self.crypto.decrypt_field(
+                    snap_enc,
+                    table="accounts",
+                    record_id=account_id,
+                    column="vehicle_snapshot_enc",
+                )
+                vehicle_snapshot = _parse_vehicle_snapshot_json(plain_snap)
+            except Exception:
+                vehicle_snapshot = None
+        elif snap_legacy:
+            vehicle_snapshot = _parse_vehicle_snapshot_json(snap_legacy)
+
+        remote_control_logs: list[dict[str, Any]] = []
+        if rc_logs_enc.startswith(uv_prefix):
+            if has_valid_priv:
+                try:
+                    plain_logs = unseal_user_vault_data(
+                        bytes(vault_priv_raw),
+                        rc_logs_enc,
+                        account_id=account_id,
+                        column="remote_control_logs_enc",
+                    )
+                    remote_control_logs = _parse_remote_control_logs_json(plain_logs)
+                except ValueError:
+                    remote_control_logs = []
+                    unseal_failed = True
+            else:
+                remote_control_logs = []
+        elif rc_logs_enc.startswith("v1:"):
+            try:
+                plain_logs = self.crypto.decrypt_field(
+                    rc_logs_enc,
+                    table="accounts",
+                    record_id=account_id,
+                    column="remote_control_logs_enc",
+                )
+                remote_control_logs = _parse_remote_control_logs_json(plain_logs)
+            except Exception:
+                remote_control_logs = []
+
+        vault_enabled = bool(pub_key)
+        vault_locked = bool(unseal_failed or not has_valid_priv)
+
         secrets_status = self.secrets_svc.get_status()
+        gric_configured = bool(secrets_status.get("has_gric_secret"))
+
+        admin_rc_enabled = self.is_remote_control_admin_enabled()
+        rc_accepted_ver = str(row.get("remote_control_disclaimer_version") or "").strip()
+        rc_disclaimer_accepted = rc_accepted_ver == REMOTE_CONTROL_DISCLAIMER_VERSION
+        rc_accepted_at = row.get("remote_control_disclaimer_accepted_at")
+        raw_rc_started = row.get("remote_control_disclaimer_started_at")
+        rc_started_at = int(raw_rc_started) if raw_rc_started is not None else None
+        now_ts_int = int(now_ts)
+        if rc_disclaimer_accepted:
+            rc_remaining_sec = 0
+        elif rc_started_at is not None and 0 <= (now_ts_int - rc_started_at) <= 7200:
+            rc_remaining_sec = max(
+                0,
+                REMOTE_CONTROL_DISCLAIMER_WAIT_SEC - (now_ts_int - rc_started_at),
+            )
+        else:
+            rc_remaining_sec = REMOTE_CONTROL_DISCLAIMER_WAIT_SEC
+        rc_user_enabled = bool(int(row.get("remote_control_enabled_by_user") or 0))
+        rc_ready = bool(
+            admin_rc_enabled
+            and rc_disclaimer_accepted
+            and rc_user_enabled
+            and lynkco_connected
+            and gric_configured
+        )
+
         raw_coupon_interval = row.get("aftersale_coupon_interval_hours")
         try:
             coupon_interval = int(raw_coupon_interval) if raw_coupon_interval is not None else 24
@@ -289,8 +503,23 @@ class AccountService:
             "last_coupon_check_summary": str(row.get("last_coupon_check_summary") or ""),
             "aftersale_coupon_total_claimed": coupon_state["total_claimed_count"],
             "aftersale_coupon_last_claimed": coupon_state["last_claimed_items"],
+            "vault_enabled": vault_enabled,
+            "vault_locked": vault_locked,
             "vehicle_snapshot": vehicle_snapshot,
-            "gric_configured": bool(secrets_status.get("has_gric_secret")),
+            "remote_control_logs": remote_control_logs,
+            "remote_control": {
+                "admin_enabled": admin_rc_enabled,
+                "disclaimer_version": REMOTE_CONTROL_DISCLAIMER_VERSION,
+                "disclaimer_wait_sec": REMOTE_CONTROL_DISCLAIMER_WAIT_SEC,
+                "disclaimer_accepted": rc_disclaimer_accepted,
+                "disclaimer_accepted_at": rc_accepted_at,
+                "disclaimer_started_at": rc_started_at,
+                "disclaimer_remaining_sec": rc_remaining_sec,
+                "user_enabled": rc_user_enabled,
+                "ready": rc_ready,
+                "actions": list_remote_control_actions(),
+            },
+            "gric_configured": gric_configured,
             "auto_refresh_vehicle": bool(row.get("auto_refresh_vehicle") or 0),
             "vehicle_refresh_interval_hours": int(
                 row["vehicle_refresh_interval_hours"]
@@ -325,12 +554,23 @@ class AccountService:
             "updated_at": str(row["updated_at"]),
         }
 
-    def get_account_summary(self, account_id: str) -> dict[str, Any]:
+    def get_account_summary(
+        self,
+        account_id: str,
+        *,
+        vault_priv_raw: bytes | None = None,
+    ) -> dict[str, Any]:
         """返回用户脱敏仪表盘摘要（绝不含任何 Token、密钥或 Webhook 明文）。"""
         row = self._require_account(account_id)
-        return self._build_summary(row)
+        return self._build_summary(row, vault_priv_raw=vault_priv_raw)
 
-    def accept_legal(self, account_id: str, legal_version: str) -> dict[str, Any]:
+    def accept_legal(
+        self,
+        account_id: str,
+        legal_version: str,
+        *,
+        vault_priv_raw: bytes | None = None,
+    ) -> dict[str, Any]:
         """老用户重新确认最新版合规与风险声明。"""
         if str(legal_version or "").strip() != LEGAL_VERSION:
             raise ServiceError(
@@ -353,12 +593,225 @@ class AccountService:
             if cur.rowcount == 0:
                 raise ServiceError(404, "account_not_found", "账号不存在或已销毁")
             row = self._require_account(account_id, conn=conn)
-        return self._build_summary(row)
+        return self._build_summary(row, vault_priv_raw=vault_priv_raw)
+
+    def unlock_vault(self, account_id: str, password: str) -> tuple[bytes, dict[str, Any]]:
+        """二次验密解锁或初始化当前账号的 X25519 隐私库，迁移旧版快照并返回 (priv_raw, summary)。"""
+        row = self._require_account(account_id)
+        self._verify_account_password(row, password)
+
+        pub_key = str(row.get("user_vault_pub_key") or "").strip()
+        priv_enc = str(row.get("user_vault_priv_enc") or "").strip()
+        legacy_snap_json = str(row.get("vehicle_snapshot_json") or "").strip()
+        existing_snap_enc = str(row.get("vehicle_snapshot_enc") or "").strip()
+        existing_rc_logs_enc = str(row.get("remote_control_logs_enc") or "").strip()
+        now_iso = self._now_iso()
+
+        if pub_key and priv_enc:
+            try:
+                priv_raw = unwrap_user_vault_private_key(
+                    priv_enc,
+                    password,
+                    account_id=account_id,
+                )
+            except ValueError as exc:
+                raise ServiceError(401, "invalid_password", "管理密码错误") from exc
+            new_snap_enc, new_rc_logs_enc, migrated = self._migrate_legacy_vault_columns(
+                account_id,
+                pub_key,
+                legacy_snap_json=legacy_snap_json,
+                existing_snap_enc=existing_snap_enc,
+                existing_rc_logs_enc=existing_rc_logs_enc,
+            )
+            if migrated:
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        """
+                        UPDATE accounts
+                        SET vehicle_snapshot_enc = ?,
+                            vehicle_snapshot_json = '',
+                            remote_control_logs_enc = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (new_snap_enc, new_rc_logs_enc, now_iso, account_id),
+                    )
+                    row = self._require_account(account_id, conn=conn)
+            else:
+                row = self._require_account(account_id)
+        else:
+            priv_raw, pub_key = generate_user_vault_keypair()
+            priv_enc = wrap_user_vault_private_key(
+                priv_raw,
+                password,
+                account_id=account_id,
+            )
+            new_snap_enc, new_rc_logs_enc, _ = self._migrate_legacy_vault_columns(
+                account_id,
+                pub_key,
+                legacy_snap_json=legacy_snap_json,
+                existing_snap_enc=existing_snap_enc,
+                existing_rc_logs_enc=existing_rc_logs_enc,
+            )
+            with self.db.transaction() as conn:
+                conn.execute(
+                    """
+                    UPDATE accounts
+                    SET user_vault_pub_key = ?,
+                        user_vault_priv_enc = ?,
+                        vehicle_snapshot_enc = ?,
+                        vehicle_snapshot_json = '',
+                        remote_control_logs_enc = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (pub_key, priv_enc, new_snap_enc, new_rc_logs_enc, now_iso, account_id),
+                )
+                row = self._require_account(account_id, conn=conn)
+
+        return priv_raw, self._build_summary(row, vault_priv_raw=priv_raw)
+
+    def start_remote_control_disclaimer(self, account_id: str) -> dict[str, Any]:
+        """开启或续接远程车控 50 秒强制免责条款阅读计时（服务端严格记录 started_at）。"""
+        if not self.is_remote_control_admin_enabled():
+            raise ServiceError(
+                403,
+                "remote_control_disabled_by_admin",
+                "管理员已在后台关闭全站远程车控功能，当前仅开放只读数据查询",
+            )
+        now_dt = now_shanghai(self.clock)
+        now_ts = int(now_dt.timestamp())
+        now_iso = now_dt.isoformat()
+        with self.db.transaction() as conn:
+            row = self._require_account(account_id, conn=conn)
+            already_accepted = (
+                str(row.get("remote_control_disclaimer_version") or "").strip()
+                == REMOTE_CONTROL_DISCLAIMER_VERSION
+            )
+            existing_started = row.get("remote_control_disclaimer_started_at")
+            if (
+                existing_started is not None
+                and 0 <= (now_ts - int(existing_started)) <= 1800
+            ):
+                started_at = int(existing_started)
+            else:
+                started_at = now_ts
+                conn.execute(
+                    """
+                    UPDATE accounts
+                    SET remote_control_disclaimer_started_at = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (started_at, now_iso, account_id),
+                )
+        elapsed = max(0, now_ts - started_at)
+        remaining_sec = (
+            0 if already_accepted else max(0, REMOTE_CONTROL_DISCLAIMER_WAIT_SEC - elapsed)
+        )
+        doc = get_remote_control_disclaimer_document()
+        return {
+            "version": doc["version"],
+            "wait_sec": doc["wait_sec"],
+            "started_at": started_at,
+            "remaining_sec": remaining_sec,
+            "already_accepted": already_accepted,
+            "sections": doc["sections"],
+        }
+
+    def accept_remote_control_disclaimer(
+        self,
+        account_id: str,
+        version: str,
+        accepted: bool,
+        *,
+        vault_priv_raw: bytes | None = None,
+    ) -> dict[str, Any]:
+        """服务端严格校验 50 秒阅读时长与声明版本号后，记录用户免责同意并开启个人车控开关。"""
+        if not self.is_remote_control_admin_enabled():
+            raise ServiceError(
+                403,
+                "remote_control_disabled_by_admin",
+                "管理员已在后台关闭全站远程车控功能，当前不可启用",
+            )
+        if not accepted:
+            raise ServiceError(
+                400,
+                "disclaimer_not_accepted",
+                "请先勾选同意全部远程车控风险与免责条款",
+            )
+        if str(version or "").strip() != REMOTE_CONTROL_DISCLAIMER_VERSION:
+            raise ServiceError(
+                400,
+                "disclaimer_version_mismatch",
+                f"远程车控免责声明版本不匹配，请刷新阅读最新版本（{REMOTE_CONTROL_DISCLAIMER_VERSION}）",
+            )
+
+        now_dt = now_shanghai(self.clock)
+        now_ts = int(now_dt.timestamp())
+        now_iso = now_dt.isoformat()
+        with self.db.transaction() as conn:
+            row = self._require_account(account_id, conn=conn)
+            raw_started = row.get("remote_control_disclaimer_started_at")
+            if raw_started is None:
+                raise ServiceError(
+                    400,
+                    "disclaimer_read_time_insufficient",
+                    f"请先打开远程车控免责条款并完整阅读至少 {REMOTE_CONTROL_DISCLAIMER_WAIT_SEC} 秒",
+                    detail={
+                        "remaining_sec": REMOTE_CONTROL_DISCLAIMER_WAIT_SEC,
+                        "wait_sec": REMOTE_CONTROL_DISCLAIMER_WAIT_SEC,
+                    },
+                )
+            started_at = int(raw_started)
+            elapsed = now_ts - started_at
+            if elapsed < 0 or elapsed > 7200:
+                raise ServiceError(
+                    400,
+                    "disclaimer_read_time_insufficient",
+                    "免责条款阅读计时已过期，请重新打开阅读并等待 50 秒",
+                    detail={
+                        "remaining_sec": REMOTE_CONTROL_DISCLAIMER_WAIT_SEC,
+                        "wait_sec": REMOTE_CONTROL_DISCLAIMER_WAIT_SEC,
+                    },
+                )
+            if elapsed < REMOTE_CONTROL_DISCLAIMER_WAIT_SEC:
+                remaining = REMOTE_CONTROL_DISCLAIMER_WAIT_SEC - elapsed
+                raise ServiceError(
+                    400,
+                    "disclaimer_read_time_insufficient",
+                    f"请仔细阅读全部风险条款，还需等待 {remaining} 秒后才可确认同意",
+                    detail={
+                        "remaining_sec": remaining,
+                        "wait_sec": REMOTE_CONTROL_DISCLAIMER_WAIT_SEC,
+                    },
+                )
+            conn.execute(
+                """
+                UPDATE accounts
+                SET remote_control_disclaimer_version = ?,
+                    remote_control_disclaimer_accepted_at = ?,
+                    remote_control_enabled_by_user = 1,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (REMOTE_CONTROL_DISCLAIMER_VERSION, now_iso, now_iso, account_id),
+            )
+            updated = self._require_account(account_id, conn=conn)
+
+        summary = self._build_summary(updated, vault_priv_raw=vault_priv_raw)
+        return {
+            "ok": True,
+            "remote_control": summary["remote_control"],
+            "account": summary,
+        }
 
     def update_settings(
         self,
         account_id: str,
         req: AccountSettingsUpdateRequest,
+        *,
+        vault_priv_raw: bytes | None = None,
     ) -> dict[str, Any]:
         """
         增量更新用户偏好与通知配置：
@@ -407,6 +860,21 @@ class AccountService:
             new_vehicle_interval = int(raw_veh_interval) if raw_veh_interval is not None else 6
             if req.vehicle_refresh_interval_hours is not None:
                 new_vehicle_interval = int(req.vehicle_refresh_interval_hours)
+
+            new_rc_user = int(row.get("remote_control_enabled_by_user") or 0)
+            if req.remote_control_enabled_by_user is True:
+                if (
+                    str(row.get("remote_control_disclaimer_version") or "").strip()
+                    != REMOTE_CONTROL_DISCLAIMER_VERSION
+                ):
+                    raise ServiceError(
+                        403,
+                        "remote_control_disclaimer_required",
+                        "请先完成 50 秒远程车控风险免责声明阅读与同意后，再开启本账号远程车控开关",
+                    )
+                new_rc_user = 1
+            elif req.remote_control_enabled_by_user is False:
+                new_rc_user = 0
 
             cur_window = str(row["schedule_window"])
             new_window = cur_window
@@ -500,6 +968,7 @@ class AccountService:
                     aftersale_coupon_interval_hours = ?,
                     auto_refresh_vehicle = ?,
                     vehicle_refresh_interval_hours = ?,
+                    remote_control_enabled_by_user = ?,
                     schedule_window = ?,
                     assigned_minute_of_day = ?,
                     notify_config_enc = ?,
@@ -515,6 +984,7 @@ class AccountService:
                     new_coupon_interval,
                     new_auto_vehicle,
                     new_vehicle_interval,
+                    new_rc_user,
                     new_window,
                     new_minute,
                     new_notify_enc,
@@ -524,10 +994,19 @@ class AccountService:
                 ),
             )
             updated_row = self._require_account(account_id, conn=conn)
-        return self._build_summary(updated_row)
+        return self._build_summary(updated_row, vault_priv_raw=vault_priv_raw)
 
-    def change_password(self, account_id: str, old_password: str, new_password: str) -> int:
-        """二次校验旧管理密码后更新密码哈希，递增 `token_version` 使全部旧 Cookie 失效。"""
+    def change_password_with_vault(
+        self,
+        account_id: str,
+        old_password: str,
+        new_password: str,
+    ) -> tuple[int, bytes]:
+        """
+        二次校验旧管理密码后重封装用户 X25519 隐私库私钥并更新密码哈希：
+        - 保留既有 X25519 密钥对（旧密文快照与控车记录 100% 持续可读）；
+        - 递增 `token_version` 使全部旧会话 Cookie 与旧 `lky_user_vault` Cookie 立即失效。
+        """
         try:
             validated_new = validate_password(new_password)
         except ValueError as exc:
@@ -539,17 +1018,87 @@ class AccountService:
         new_hash = self.crypto.hash_password(validated_new)
         now_iso = self._now_iso()
 
-        with self.db.transaction() as conn:
-            cur = conn.execute(
-                """
-                UPDATE accounts
-                SET password_hash = ?,
-                    token_version = token_version + 1,
-                    updated_at = ?
-                WHERE id = ? AND password_hash = ?
-                """,
-                (new_hash, now_iso, account_id, old_hash),
+        pub_key = str(row.get("user_vault_pub_key") or "").strip()
+        priv_enc = str(row.get("user_vault_priv_enc") or "").strip()
+        legacy_snap_json = str(row.get("vehicle_snapshot_json") or "").strip()
+        existing_snap_enc = str(row.get("vehicle_snapshot_enc") or "").strip()
+        existing_rc_logs_enc = str(row.get("remote_control_logs_enc") or "").strip()
+
+        if pub_key and priv_enc:
+            try:
+                priv_raw = unwrap_user_vault_private_key(
+                    priv_enc,
+                    old_password,
+                    account_id=account_id,
+                )
+            except ValueError as exc:
+                raise ServiceError(401, "invalid_password", "管理密码错误") from exc
+            new_priv_enc = wrap_user_vault_private_key(
+                priv_raw,
+                validated_new,
+                account_id=account_id,
             )
+            new_snap_enc, new_rc_logs_enc, migrated = self._migrate_legacy_vault_columns(
+                account_id,
+                pub_key,
+                legacy_snap_json=legacy_snap_json,
+                existing_snap_enc=existing_snap_enc,
+                existing_rc_logs_enc=existing_rc_logs_enc,
+            )
+        else:
+            priv_raw, pub_key = generate_user_vault_keypair()
+            new_priv_enc = wrap_user_vault_private_key(
+                priv_raw,
+                validated_new,
+                account_id=account_id,
+            )
+            new_snap_enc, new_rc_logs_enc, _ = self._migrate_legacy_vault_columns(
+                account_id,
+                pub_key,
+                legacy_snap_json=legacy_snap_json,
+                existing_snap_enc=existing_snap_enc,
+                existing_rc_logs_enc=existing_rc_logs_enc,
+            )
+            migrated = True
+
+        with self.db.transaction() as conn:
+            if migrated:
+                cur = conn.execute(
+                    """
+                    UPDATE accounts
+                    SET password_hash = ?,
+                        user_vault_pub_key = ?,
+                        user_vault_priv_enc = ?,
+                        vehicle_snapshot_enc = ?,
+                        vehicle_snapshot_json = '',
+                        remote_control_logs_enc = ?,
+                        token_version = token_version + 1,
+                        updated_at = ?
+                    WHERE id = ? AND password_hash = ?
+                    """,
+                    (
+                        new_hash,
+                        pub_key,
+                        new_priv_enc,
+                        new_snap_enc,
+                        new_rc_logs_enc,
+                        now_iso,
+                        account_id,
+                        old_hash,
+                    ),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE accounts
+                    SET password_hash = ?,
+                        user_vault_priv_enc = ?,
+                        token_version = token_version + 1,
+                        updated_at = ?
+                    WHERE id = ? AND password_hash = ?
+                    """,
+                    (new_hash, new_priv_enc, now_iso, account_id, old_hash),
+                )
             if cur.rowcount == 0:
                 exists = conn.execute("SELECT 1 FROM accounts WHERE id = ?", (account_id,)).fetchone()
                 if exists is None:
@@ -559,7 +1108,12 @@ class AccountService:
                 "SELECT token_version FROM accounts WHERE id = ?",
                 (account_id,),
             ).fetchone()
-            return int(tv_row["token_version"])
+            return int(tv_row["token_version"]), priv_raw
+
+    def change_password(self, account_id: str, old_password: str, new_password: str) -> int:
+        """二次校验旧管理密码后更新密码哈希并重封装隐私库私钥，返回递增后的 `token_version`。"""
+        new_tv, _ = self.change_password_with_vault(account_id, old_password, new_password)
+        return new_tv
 
     def rebind_migration_json(
         self,
@@ -567,6 +1121,7 @@ class AccountService:
         raw_json: str,
         *,
         session: Any = None,
+        vault_priv_raw: bytes | None = None,
     ) -> dict[str, Any]:
         """重新绑定迁移 JSON：强制校验与当前账号同一 `lynkco_user_id_hash`，更新凭据并恢复活跃状态。"""
         row = self._require_account(account_id)
@@ -637,12 +1192,17 @@ class AccountService:
                 ),
             )
             updated = self._require_account(account_id, conn=conn)
-        return self._build_summary(updated)
+        return self._build_summary(updated, vault_priv_raw=vault_priv_raw)
 
-    def logout_lynkco(self, account_id: str) -> dict[str, Any]:
+    def logout_lynkco(
+        self,
+        account_id: str,
+        *,
+        vault_priv_raw: bytes | None = None,
+    ) -> dict[str, Any]:
         """
-        手动登出领克 App 托管凭据（保留轻云签平台账号、密码、通知配置、计划与历史日志）：
-        - 擦除云端加密保存的 token / refreshToken / deviceId 与过期时间；
+        手动登出领克 App 托管凭据（保留轻云签平台账号、密码、通知配置、X25519 密钥对、计划与历史日志）：
+        - 擦除云端加密保存的 token / refreshToken / deviceId、车辆快照与控车记录密文；
         - 状态置为 `lynkco_logged_out`（管理员已禁用账号维持 `disabled_by_admin`），后台定时自动跳过，
           用户可放心在手机官方领克 App 登录而不被顶号，需恢复托管时再于平台重新登录领克 App。
         """
@@ -664,7 +1224,9 @@ class AccountService:
                     refresh_expire_at = NULL,
                     vehicle_jwt_enc = '',
                     vehicle_jwt_expire_at = NULL,
+                    vehicle_snapshot_enc = '',
                     vehicle_snapshot_json = '',
+                    remote_control_logs_enc = '',
                     last_vehicle_check_at = NULL,
                     last_vehicle_check_status = NULL,
                     status = ?,
@@ -678,7 +1240,7 @@ class AccountService:
                 (new_status, now_iso, account_id),
             )
             updated = self._require_account(account_id, conn=conn)
-        return self._build_summary(updated)
+        return self._build_summary(updated, vault_priv_raw=vault_priv_raw)
 
     def export_migration_json(self, account_id: str, password: str) -> dict[str, Any]:
         """二次验密后导出用户自有迁移 JSON，严格不含服务端 `system_secrets`。"""
@@ -783,7 +1345,13 @@ class AccountService:
             )
         return items
 
-    def redeem_renewal_code(self, account_id: str, raw_code: str) -> dict[str, Any]:
+    def redeem_renewal_code(
+        self,
+        account_id: str,
+        raw_code: str,
+        *,
+        vault_priv_raw: bytes | None = None,
+    ) -> dict[str, Any]:
         """已登录用户兑换 20 位加密注册码续费延期（在未到期时间上顺延天数，完整 Ed25519 公钥验签）。"""
         cleaned = normalize_invite_code(raw_code)
         if not cleaned:
@@ -864,7 +1432,7 @@ class AccountService:
             updated = self._require_account(account_id, conn=conn)
 
         return {
-            "account": self._build_summary(updated),
+            "account": self._build_summary(updated, vault_priv_raw=vault_priv_raw),
             "redeemed": {
                 "code": format_invite_code(cleaned),
                 "plan_type": new_plan,

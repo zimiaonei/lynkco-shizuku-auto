@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query, Request, Response
 
 from server.config import now_shanghai, today_shanghai_str
+from server.legal import REMOTE_CONTROL_DISCLAIMER_VERSION
 from server.models import (
     AccountSettingsUpdateRequest,
     ChangePasswordRequest,
@@ -17,19 +18,32 @@ from server.models import (
     PasswordConfirmRequest,
     RebindJsonRequest,
     RedeemCodeRequest,
+    RemoteControlDisclaimerAcceptRequest,
+    RemoteControlExecuteRequest,
+    RemoteControlPollRequest,
     SmsSendRequest,
+    VehicleChargingRecordsRequest,
+    VehicleTrackpointsRequest,
+    VehicleTripsRequest,
 )
 from server.routers import (
     clear_user_session_cookie,
     get_http_session,
+    get_user_vault_private_key,
     require_user_any_legal,
     require_user_latest_legal,
     resolve_client_ip,
     set_user_session_cookie,
+    set_user_vault_cookie,
 )
 from server.services.errors import ServiceError
+from src.lynkco.common import redact_text
+from src.lynkco.vehicle import REMOTE_CONTROL_ACTIONS, _validate_remote_control_params
 
 router = APIRouter(prefix="/api/account", tags=["account"])
+
+_REMOTE_CONTROL_COOLDOWN_SEC = 10
+_REMOTE_CONTROL_DAILY_LIMIT = 30
 
 
 def _build_cooldowns(app_state: Any, account_id: str, *, now_ts: float | None = None) -> dict[str, Any]:
@@ -39,6 +53,11 @@ def _build_cooldowns(app_state: Any, account_id: str, *, now_ts: float | None = 
     daily_limit = int(app_state.config.manual_daily_limit)
     daily_used = app_state.limiter.get_hit_count(
         f"manual_daily:run_now:{today_cst}:{account_id}",
+        window_sec=86400,
+        now_ts=ts,
+    )
+    rc_daily_used = app_state.limiter.get_hit_count(
+        f"manual_daily:remote_control:{today_cst}:{account_id}",
         window_sec=86400,
         now_ts=ts,
     )
@@ -79,11 +98,54 @@ def _build_cooldowns(app_state: Any, account_id: str, *, now_ts: float | None = 
             window_sec=cooldown_sec,
             now_ts=ts,
         ),
+        "vehicle_trips_retry_after": app_state.limiter.get_retry_after(
+            f"manual_cd:vehicle_trips:{account_id}",
+            limit=1,
+            window_sec=cooldown_sec,
+            now_ts=ts,
+        ),
+        "vehicle_trackpoints_retry_after": app_state.limiter.get_retry_after(
+            f"manual_cd:vehicle_trackpoints:{account_id}",
+            limit=1,
+            window_sec=cooldown_sec,
+            now_ts=ts,
+        ),
+        "vehicle_charging_retry_after": app_state.limiter.get_retry_after(
+            f"manual_cd:vehicle_charging:{account_id}",
+            limit=1,
+            window_sec=cooldown_sec,
+            now_ts=ts,
+        ),
+        "remote_control_retry_after": app_state.limiter.get_retry_after(
+            f"manual_cd:remote_control:{account_id}",
+            limit=1,
+            window_sec=_REMOTE_CONTROL_COOLDOWN_SEC,
+            now_ts=ts,
+        ),
+        "remote_control_cooldown_sec": _REMOTE_CONTROL_COOLDOWN_SEC,
+        "remote_control_daily_used": rc_daily_used,
+        "remote_control_daily_limit": _REMOTE_CONTROL_DAILY_LIMIT,
         "manual_cooldown_sec": cooldown_sec,
         "manual_daily_used": daily_used,
         "manual_daily_limit": daily_limit,
         "server_now_ts": int(ts),
     }
+
+
+def _ensure_active_lynkco_account(account: dict[str, Any], *, action_label: str) -> None:
+    acct_status = str(account.get("status") or "")
+    if acct_status == "lynkco_logged_out":
+        raise ServiceError(
+            409,
+            "lynkco_logged_out",
+            f"当前已手动登出领克 App，请先点击「登录领克 App」后再{action_label}",
+        )
+    if acct_status in ("auth_invalid", "disabled_by_admin"):
+        raise ServiceError(
+            409,
+            "account_not_active",
+            f"账号当前状态为 {acct_status}，无法{action_label}",
+        )
 
 
 def _enforce_manual_cooldown(
@@ -122,12 +184,32 @@ def get_me(
     request: Request,
     account: dict[str, Any] = Depends(require_user_any_legal),
 ) -> dict[str, Any]:
-    """返回当前用户脱敏仪表盘摘要（含实时冷却余量与套餐有效期）。"""
+    """返回当前用户脱敏仪表盘摘要（含用户密钥解封数据、实时冷却余量与套餐有效期）。"""
     st = request.app.state
     account_id = str(account["id"])
-    summary = st.account_svc.get_account_summary(account_id)
+    vault_priv_raw = get_user_vault_private_key(request, account)
+    summary = st.account_svc.get_account_summary(account_id, vault_priv_raw=vault_priv_raw)
     summary["cooldowns"] = _build_cooldowns(st, account_id)
     return summary
+
+
+@router.post("/vault/unlock")
+def unlock_vault(
+    req: PasswordConfirmRequest,
+    request: Request,
+    response: Response,
+    account: dict[str, Any] = Depends(require_user_any_legal),
+) -> dict[str, Any]:
+    """旧会话验密解锁或初始化用户端 X25519 隐私库，签发 lky_user_vault Cookie 并返回完整摘要。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    priv_raw, summary = st.account_svc.unlock_vault(account_id, req.password)
+    set_user_vault_cookie(response, st, account_id, int(account["token_version"]), priv_raw)
+    summary["cooldowns"] = _build_cooldowns(st, account_id)
+    out = dict(summary)
+    out["ok"] = True
+    out["account"] = summary
+    return out
 
 
 @router.post("/legal/accept")
@@ -139,7 +221,12 @@ def accept_legal(
     """老用户重新确认最新版合规与风险声明以解锁仪表盘操作。"""
     if not req.accepted:
         raise ServiceError(400, "legal_not_accepted", "请先勾选同意全部合规与风险声明")
-    return request.app.state.account_svc.accept_legal(str(account["id"]), req.legal_version)
+    vault_priv_raw = get_user_vault_private_key(request, account)
+    return request.app.state.account_svc.accept_legal(
+        str(account["id"]),
+        req.legal_version,
+        vault_priv_raw=vault_priv_raw,
+    )
 
 
 @router.put("/settings")
@@ -149,7 +236,12 @@ def update_settings(
     account: dict[str, Any] = Depends(require_user_latest_legal),
 ) -> dict[str, Any]:
     """增量更新偏好设置与通知渠道（留空保留原密文，仅 clear_* 擦除）。"""
-    return request.app.state.account_svc.update_settings(str(account["id"]), req)
+    vault_priv_raw = get_user_vault_private_key(request, account)
+    return request.app.state.account_svc.update_settings(
+        str(account["id"]),
+        req,
+        vault_priv_raw=vault_priv_raw,
+    )
 
 
 @router.put("/password")
@@ -159,11 +251,16 @@ def update_password(
     response: Response,
     account: dict[str, Any] = Depends(require_user_latest_legal),
 ) -> dict[str, Any]:
-    """修改站内管理密码并用新 token_version 换发会话 Cookie，旧 Cookie 立即作废。"""
+    """修改站内管理密码、重封装用户隐私库私钥并用新 token_version 换发会话与隐私库 Cookie。"""
     st = request.app.state
     account_id = str(account["id"])
-    new_tv = st.account_svc.change_password(account_id, req.old_password, req.new_password)
+    new_tv, priv_raw = st.account_svc.change_password_with_vault(
+        account_id,
+        req.old_password,
+        req.new_password,
+    )
     set_user_session_cookie(response, st, account_id, new_tv)
+    set_user_vault_cookie(response, st, account_id, new_tv, priv_raw)
     return {"ok": True, "token_version": new_tv}
 
 
@@ -176,11 +273,13 @@ async def rebind_json(
     """已登录用户粘贴最新迁移 JSON 恢复/更新自身凭据。"""
     st = request.app.state
     http_sess = get_http_session(request)
+    vault_priv_raw = get_user_vault_private_key(request, account)
     return await asyncio.to_thread(
         st.account_svc.rebind_migration_json,
         str(account["id"]),
         req.raw_json,
         session=http_sess,
+        vault_priv_raw=vault_priv_raw,
     )
 
 
@@ -189,10 +288,11 @@ def lynkco_logout(
     request: Request,
     account: dict[str, Any] = Depends(require_user_any_legal),
 ) -> dict[str, Any]:
-    """手动登出领克 App 托管凭据（保留平台账号、通知配置与历史日志，后台自动暂停）。"""
+    """手动登出领克 App 托管凭据（保留平台账号、通知配置、隐私库密钥与历史日志，后台自动暂停）。"""
     st = request.app.state
     account_id = str(account["id"])
-    summary = st.account_svc.logout_lynkco(account_id)
+    vault_priv_raw = get_user_vault_private_key(request, account)
+    summary = st.account_svc.logout_lynkco(account_id, vault_priv_raw=vault_priv_raw)
     summary["cooldowns"] = _build_cooldowns(st, account_id)
     return {"ok": True, "account": summary}
 
@@ -220,7 +320,8 @@ async def lynkco_check(
             detail={"retry_after": retry_after, "server_now_ts": int(now_ts)},
         )
     probe = await st.executor.probe_lynkco_session(account_id)
-    summary = st.account_svc.get_account_summary(account_id)
+    vault_priv_raw = get_user_vault_private_key(request, account)
+    summary = st.account_svc.get_account_summary(account_id, vault_priv_raw=vault_priv_raw)
     summary["cooldowns"] = _build_cooldowns(st, account_id)
     return {"lynkco_check": probe, "account": summary}
 
@@ -281,7 +382,8 @@ async def lynkco_sms_complete(
         client_ip,
         session=http_sess,
     )
-    summary = st.account_svc.get_account_summary(account_id)
+    vault_priv_raw = get_user_vault_private_key(request, account)
+    summary = st.account_svc.get_account_summary(account_id, vault_priv_raw=vault_priv_raw)
     summary["cooldowns"] = _build_cooldowns(st, account_id)
     return {"ok": True, "account": summary}
 
@@ -296,11 +398,13 @@ async def lynkco_rebind_json(
     st = request.app.state
     account_id = str(account["id"])
     http_sess = get_http_session(request)
+    vault_priv_raw = get_user_vault_private_key(request, account)
     summary = await asyncio.to_thread(
         st.account_svc.rebind_migration_json,
         account_id,
         req.raw_json,
         session=http_sess,
+        vault_priv_raw=vault_priv_raw,
     )
     summary["cooldowns"] = _build_cooldowns(st, account_id)
     return {"ok": True, "account": summary}
@@ -539,22 +643,10 @@ async def fetch_vehicle_snapshot(
     request: Request,
     account: dict[str, Any] = Depends(require_user_latest_legal),
 ) -> dict[str, Any]:
-    """只读抓取领克车辆档案、账户扩展参数与可选 GRIC 实时车况（严禁远程写控、不发推送、不写 run_logs）。"""
+    """只读抓取领克车辆档案、账户扩展参数与可选 GRIC 完整实时车况（用户 X25519 公钥封存，管理员不可见）。"""
     st = request.app.state
     account_id = str(account["id"])
-    acct_status = str(account.get("status") or "")
-    if acct_status == "lynkco_logged_out":
-        raise ServiceError(
-            409,
-            "lynkco_logged_out",
-            "当前已手动登出领克 App，请先点击「登录领克 App」后再抓取车辆参数",
-        )
-    if acct_status in ("auth_invalid", "disabled_by_admin"):
-        raise ServiceError(
-            409,
-            "account_not_active",
-            f"账号当前状态为 {acct_status}，无法抓取车辆参数",
-        )
+    _ensure_active_lynkco_account(account, action_label="抓取车辆参数")
     _enforce_manual_cooldown(
         st,
         action="vehicle_check",
@@ -570,6 +662,294 @@ async def fetch_vehicle_snapshot(
         "server_now_ts": cds["server_now_ts"],
     }
     return res
+
+
+@router.post("/vehicle/trips")
+async def fetch_vehicle_trips(
+    req: VehicleTripsRequest,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """只读分页查询 GRIC 行车日志与驾驶排行（完整未脱敏，仅本人可见）。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    _ensure_active_lynkco_account(account, action_label="查询行车日志")
+    _enforce_manual_cooldown(
+        st,
+        action="vehicle_trips",
+        account_id=account_id,
+        message="行车日志查询冷却中",
+    )
+    res = await st.executor.run_vehicle_trips(
+        account_id,
+        page_num=req.page_num,
+        page_size=req.page_size,
+    )
+    cds = _build_cooldowns(st, account_id)
+    res["cooldown"] = {
+        "action": "vehicle_trips",
+        "cooldown_sec": cds["manual_cooldown_sec"],
+        "retry_after_sec": cds["vehicle_trips_retry_after"],
+        "server_now_ts": cds["server_now_ts"],
+    }
+    return res
+
+
+@router.post("/vehicle/trips/trackpoints")
+async def fetch_vehicle_trip_trackpoints(
+    req: VehicleTrackpointsRequest,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """只读查询指定行程的完整 GPS 轨迹点。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    _ensure_active_lynkco_account(account, action_label="查询行程轨迹")
+    _enforce_manual_cooldown(
+        st,
+        action="vehicle_trackpoints",
+        account_id=account_id,
+        message="行程轨迹查询冷却中",
+    )
+    res = await st.executor.run_vehicle_trip_trackpoints(
+        account_id,
+        trip_id=req.trip_id,
+    )
+    cds = _build_cooldowns(st, account_id)
+    res["cooldown"] = {
+        "action": "vehicle_trackpoints",
+        "cooldown_sec": cds["manual_cooldown_sec"],
+        "retry_after_sec": cds["vehicle_trackpoints_retry_after"],
+        "server_now_ts": cds["server_now_ts"],
+    }
+    return res
+
+
+@router.post("/vehicle/charging-records")
+async def fetch_vehicle_charging_records(
+    req: VehicleChargingRecordsRequest,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """只读分页查询历史充电记录。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    _ensure_active_lynkco_account(account, action_label="查询历史充电记录")
+    _enforce_manual_cooldown(
+        st,
+        action="vehicle_charging",
+        account_id=account_id,
+        message="充电记录查询冷却中",
+    )
+    res = await st.executor.run_vehicle_charging_records(
+        account_id,
+        page_num=req.page_num,
+        page_size=req.page_size,
+    )
+    cds = _build_cooldowns(st, account_id)
+    res["cooldown"] = {
+        "action": "vehicle_charging",
+        "cooldown_sec": cds["manual_cooldown_sec"],
+        "retry_after_sec": cds["vehicle_charging_retry_after"],
+        "server_now_ts": cds["server_now_ts"],
+    }
+    return res
+
+
+@router.post("/vehicle/control/disclaimer/start")
+def start_remote_control_disclaimer(
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """开始远程车控 50 秒风险免责声明服务端强制计时，返回条款全文与剩余秒数。"""
+    return request.app.state.account_svc.start_remote_control_disclaimer(str(account["id"]))
+
+
+@router.post("/vehicle/control/disclaimer/accept")
+def accept_remote_control_disclaimer(
+    req: RemoteControlDisclaimerAcceptRequest,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """提交远程车控免责声明同意（服务端强制校验 >= 50 秒阅读时长）。"""
+    st = request.app.state
+    account_id = str(account["id"])
+    vault_priv_raw = get_user_vault_private_key(request, account)
+    res = st.account_svc.accept_remote_control_disclaimer(
+        account_id,
+        req.version,
+        req.accepted,
+        vault_priv_raw=vault_priv_raw,
+    )
+    res["account"]["cooldowns"] = _build_cooldowns(st, account_id)
+    return res
+
+
+@router.post("/vehicle/control/execute")
+async def execute_remote_control(
+    req: RemoteControlExecuteRequest,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """
+    执行远程车控指令：
+    严格按序校验：管理员总开关 -> 用户 50s 免责同意 -> 用户个人开关 -> 二次风险确认 ->
+    活跃领克账号 & gricSecret -> 指令白名单 -> 10s 冷却 + 30 次/日限流。
+    """
+    st = request.app.state
+    account_id = str(account["id"])
+
+    if not st.account_svc.is_remote_control_admin_enabled():
+        raise ServiceError(
+            403,
+            "remote_control_disabled_by_admin",
+            "管理员已在后台关闭全站远程车控功能，当前不可执行控车指令",
+        )
+    if (
+        str(account.get("remote_control_disclaimer_version") or "").strip()
+        != REMOTE_CONTROL_DISCLAIMER_VERSION
+    ):
+        raise ServiceError(
+            403,
+            "remote_control_disclaimer_required",
+            "请先完成 50 秒远程车控风险免责声明阅读与同意",
+        )
+    if int(account.get("remote_control_enabled_by_user") or 0) != 1:
+        raise ServiceError(
+            403,
+            "remote_control_disabled_by_user",
+            "本账号远程车控开关处于关闭状态，请先开启后再操作",
+        )
+    if not req.confirm_ack:
+        raise ServiceError(
+            400,
+            "remote_control_confirm_required",
+            "执行远程车控指令前必须完成二次风险确认（confirm_ack=true）",
+        )
+
+    _ensure_active_lynkco_account(account, action_label="执行远程车控指令")
+
+    if not st.secrets_svc.get_status().get("has_gric_secret"):
+        raise ServiceError(
+            503,
+            "gric_not_configured",
+            "服务端尚未配置 gricSecret，无法调用 GRIC 远程车控接口",
+        )
+    if req.action not in REMOTE_CONTROL_ACTIONS:
+        raise ServiceError(
+            400,
+            "unknown_remote_control_action",
+            f"不支持的远程车控指令：{req.action}",
+        )
+    try:
+        _validate_remote_control_params(req.action, req.params)
+    except ValueError as exc:
+        raise ServiceError(400, "invalid_request_params", redact_text(str(exc))) from None
+
+    vault_priv_raw = get_user_vault_private_key(request, account)
+    if str(account.get("user_vault_pub_key") or "").strip() and vault_priv_raw is None:
+        raise ServiceError(
+            403,
+            "vault_locked",
+            "个人数据端到端加密已锁定，请先输入站内密码解锁隐私库后再执行远程车控",
+        )
+
+    now_ts = float(now_shanghai(st.clock).timestamp())
+    allowed_cd, cd_retry = st.limiter.check_and_hit(
+        f"manual_cd:remote_control:{account_id}",
+        limit=1,
+        window_sec=_REMOTE_CONTROL_COOLDOWN_SEC,
+        now_ts=now_ts,
+    )
+    if not allowed_cd:
+        raise ServiceError(
+            429,
+            "remote_control_rate_limited",
+            f"远程车控指令发送过于频繁，请在 {cd_retry} 秒后再试",
+            detail={
+                "retry_after": cd_retry,
+                "action": "remote_control",
+                "cooldown_sec": _REMOTE_CONTROL_COOLDOWN_SEC,
+                "server_now_ts": int(now_ts),
+            },
+        )
+
+    today_cst = today_shanghai_str(st.clock)
+    allowed_daily, daily_retry = st.limiter.check_and_hit(
+        f"manual_daily:remote_control:{today_cst}:{account_id}",
+        limit=_REMOTE_CONTROL_DAILY_LIMIT,
+        window_sec=86400,
+        now_ts=now_ts,
+    )
+    if not allowed_daily:
+        raise ServiceError(
+            429,
+            "remote_control_rate_limited",
+            f"今日远程车控次数已达上限（{_REMOTE_CONTROL_DAILY_LIMIT} 次/天），请明日再试",
+            detail={
+                "retry_after": daily_retry,
+                "action": "remote_control_daily",
+                "daily_limit": _REMOTE_CONTROL_DAILY_LIMIT,
+                "server_now_ts": int(now_ts),
+            },
+        )
+
+    res = await st.executor.run_vehicle_remote_control(
+        account_id,
+        action=req.action,
+        params=req.params,
+        pin_code=req.pin_code,
+        vault_priv_raw=vault_priv_raw,
+    )
+    cds = _build_cooldowns(st, account_id)
+    res["cooldown"] = {
+        "action": "remote_control",
+        "cooldown_sec": _REMOTE_CONTROL_COOLDOWN_SEC,
+        "retry_after_sec": cds["remote_control_retry_after"],
+        "daily_used": cds["remote_control_daily_used"],
+        "daily_limit": _REMOTE_CONTROL_DAILY_LIMIT,
+        "server_now_ts": cds["server_now_ts"],
+    }
+    return res
+
+
+@router.post("/vehicle/control/poll")
+async def poll_remote_control(
+    req: RemoteControlPollRequest,
+    request: Request,
+    account: dict[str, Any] = Depends(require_user_latest_legal),
+) -> dict[str, Any]:
+    """轮询指定远程车控指令的异步执行结果。"""
+    st = request.app.state
+    account_id = str(account["id"])
+
+    if not st.account_svc.is_remote_control_admin_enabled():
+        raise ServiceError(
+            403,
+            "remote_control_disabled_by_admin",
+            "管理员已在后台关闭全站远程车控功能",
+        )
+    if (
+        str(account.get("remote_control_disclaimer_version") or "").strip()
+        != REMOTE_CONTROL_DISCLAIMER_VERSION
+    ):
+        raise ServiceError(
+            403,
+            "remote_control_disclaimer_required",
+            "请先完成 50 秒远程车控风险免责声明阅读与同意",
+        )
+    _ensure_active_lynkco_account(account, action_label="查询远程车控状态")
+    if not st.secrets_svc.get_status().get("has_gric_secret"):
+        raise ServiceError(
+            503,
+            "gric_not_configured",
+            "服务端尚未配置 gricSecret，无法查询 GRIC 车控状态",
+        )
+
+    return await st.executor.poll_vehicle_remote_control(
+        account_id,
+        session_id=req.session_id,
+    )
 
 
 @router.post("/redeem-code")
@@ -595,7 +975,12 @@ def redeem_code(
             f"兑换操作过于频繁，请在 {retry_after} 秒后再试",
             detail={"retry_after": retry_after, "server_now_ts": int(now_ts)},
         )
-    res = st.account_svc.redeem_renewal_code(account_id, req.code)
+    vault_priv_raw = get_user_vault_private_key(request, account)
+    res = st.account_svc.redeem_renewal_code(
+        account_id,
+        req.code,
+        vault_priv_raw=vault_priv_raw,
+    )
     res["account"]["cooldowns"] = _build_cooldowns(st, account_id)
     return res
 

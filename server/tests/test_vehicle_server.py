@@ -17,11 +17,21 @@ import zipfile
 from fastapi.testclient import TestClient
 
 from server.config import SHANGHAI_TZ, ServerConfig, load_server_config
-from server.crypto import CryptoBox
+from server.crypto import (
+    USER_VAULT_DATA_PREFIX,
+    CryptoBox,
+    generate_user_vault_keypair,
+    wrap_user_vault_private_key,
+)
 from server.db import Database
 from server.legal import LEGAL_VERSION
 from server.main import create_app
-from server.routers import ADMIN_COOKIE_NAME, CSRF_COOKIE_NAME, USER_COOKIE_NAME
+from server.routers import (
+    ADMIN_COOKIE_NAME,
+    CSRF_COOKIE_NAME,
+    USER_COOKIE_NAME,
+    USER_VAULT_COOKIE_NAME,
+)
 from server.services.admin_alert import AdminAlertService
 from server.services.app_secrets import AppSecretsService
 from server.services.errors import encrypt_account_credentials
@@ -74,7 +84,7 @@ def _make_config(tmp_path: Path, **overrides: str) -> ServerConfig:
     return load_server_config(env)
 
 
-def _seed_account(db: Database, crypto: CryptoBox, clock: _FakeClock, account_id: str = "veh-acc-1") -> None:
+def _seed_account(db: Database, crypto: CryptoBox, clock: _FakeClock, account_id: str = "veh-acc-1") -> bytes:
     now_iso = clock().isoformat()
     exp_ms = int((clock().timestamp() + 3600) * 1000)
     rexp_ms = int((clock().timestamp() + 86400 * 20) * 1000)
@@ -85,6 +95,8 @@ def _seed_account(db: Database, crypto: CryptoBox, clock: _FakeClock, account_id
         refresh_token="bearerVEH_TEST_REFRESH_TOKEN_222",
         device_id="VEH_DEV_ID_01",
     )
+    priv_raw, pub_key = generate_user_vault_keypair()
+    priv_enc = wrap_user_vault_private_key(priv_raw, "Passw0rd123!", account_id=account_id)
     with db.transaction() as conn:
         conn.execute(
             """
@@ -93,10 +105,11 @@ def _seed_account(db: Database, crypto: CryptoBox, clock: _FakeClock, account_id
                 display_label, password_hash, token_version,
                 token_enc, refresh_token_enc, device_id_enc,
                 token_expire_at, refresh_expire_at, notify_config_enc,
+                user_vault_pub_key, user_vault_priv_enc,
                 do_share, energy_delay_sec, schedule_window, assigned_minute_of_day,
                 status, auth_invalid_reason, auth_invalid_notified,
                 legal_accepted_version, legal_accepted_at, created_at, updated_at
-            ) VALUES (?, 'mobile', ?, ?, 1, '138****0001', ?, 1, ?, ?, ?, ?, ?, '', 1, 5, 'early_morning', 420, 'active', '', 0, ?, ?, ?, ?)
+            ) VALUES (?, 'mobile', ?, ?, 1, '138****0001', ?, 1, ?, ?, ?, ?, ?, '', ?, ?, 1, 5, 'early_morning', 420, 'active', '', 0, ?, ?, ?, ?)
             """,
             (
                 account_id,
@@ -108,20 +121,36 @@ def _seed_account(db: Database, crypto: CryptoBox, clock: _FakeClock, account_id
                 dev_enc,
                 exp_ms,
                 rexp_ms,
+                pub_key,
+                priv_enc,
                 LEGAL_VERSION,
                 now_iso,
                 now_iso,
                 now_iso,
             ),
         )
+    return priv_raw
 
 
-def _user_cookies(crypto: CryptoBox, clock: _FakeClock, account_id: str = "veh-acc-1") -> tuple[dict[str, str], dict[str, str]]:
+def _user_cookies(
+    crypto: CryptoBox,
+    clock: _FakeClock,
+    account_id: str = "veh-acc-1",
+    *,
+    vault_priv_raw: bytes | None = None,
+) -> tuple[dict[str, str], dict[str, str]]:
     sess_tok = crypto.sign_session(
         {"role": "user", "sub": account_id, "tv": 1, "exp": int(clock().timestamp()) + 3600}
     )
     csrf_tok = crypto.issue_csrf_token()
-    return {USER_COOKIE_NAME: sess_tok, CSRF_COOKIE_NAME: csrf_tok}, {"X-CSRF-Token": csrf_tok}
+    cookies = {USER_COOKIE_NAME: sess_tok, CSRF_COOKIE_NAME: csrf_tok}
+    if vault_priv_raw is not None:
+        cookies[USER_VAULT_COOKIE_NAME] = crypto.wrap_session_vault_key(
+            vault_priv_raw,
+            account_id=account_id,
+            token_version=1,
+        )
+    return cookies, {"X-CSRF-Token": csrf_tok}
 
 
 def _admin_cookies(crypto: CryptoBox, clock: _FakeClock) -> tuple[dict[str, str], dict[str, str]]:
@@ -243,7 +272,7 @@ class TestVehicleServerIntegration(unittest.TestCase):
             self.assertEqual(self.secrets_svc.get_secrets()["gricSecret"], "env_gric_secret_1234567890abcdef")
 
     def test_vehicle_snapshot_api_gric_cache_cooldown_csrf_and_logout_cleanup(self) -> None:
-        _seed_account(self.db, self.crypto, self.clock)
+        priv_raw = _seed_account(self.db, self.crypto, self.clock)
         gric_val = "11112222333344445555666677778888"
         self.secrets_svc.save_manual({"gricSecret": gric_val})
         raw_vin = "L6T79999X9P999999"
@@ -277,12 +306,16 @@ class TestVehicleServerIntegration(unittest.TestCase):
                 return _mock_resp({"code": "0", "data": {"modelName": "领克08"}})
             if url.endswith("/ms-vehicle-status/api/v2.0/vehicle/status/latest"):
                 return _mock_resp({"code": "0", "data": {"vehicleStatus": {"additionalVehicleStatus": {"electricVehicleStatus": {"chargeLevel": 90}}, "position": {"latitude": 31.2, "longitude": 121.4}}}})
-            if url.endswith("/ms-app-message-center/api/v1.0/car/message/messageCount"):
+            if "messageCount" in url:
                 return _mock_resp({"code": "0", "data": {"unreadCount": 1}})
-            raise AssertionError(f"Unexpected HTTP call: {method} {url}")
+            return _mock_resp({"code": "0", "data": {}})
 
         http_sess.request.side_effect = _req
-        http_sess.post.side_effect = lambda url, **kwargs: _mock_resp({"code": "0", "data": {"accessToken": fake_jwt}})
+        http_sess.post.side_effect = lambda url, **kwargs: (
+            _mock_resp({"code": "0", "data": {"accessToken": fake_jwt}})
+            if "/user/auth/get/token" in url
+            else _req("POST", url, **kwargs)
+        )
 
         app = create_app(
             self.cfg,
@@ -291,32 +324,43 @@ class TestVehicleServerIntegration(unittest.TestCase):
             start_scheduler=False,
         )
         client = TestClient(app, base_url="https://testserver")
-        cookies, csrf_hdr = _user_cookies(self.crypto, self.clock)
+        cookies, csrf_hdr = _user_cookies(self.crypto, self.clock, vault_priv_raw=priv_raw)
 
         # 缺 CSRF 拒绝
         r_no_csrf = client.post("/api/account/vehicle/snapshot", cookies=cookies)
         self.assertEqual(r_no_csrf.status_code, 403)
 
-        # 首次抓取：换票 + 落密文 JWT + 返回脱敏快照（不含 JWT/VIN/GPS/手机号）
+        # 首次抓取：换票 + 落密文 JWT + 落用户 X25519 密文快照（车主本人可见完整参数，绝不泄露 JWT/密钥）
         r1 = client.post("/api/account/vehicle/snapshot", cookies=cookies, headers=csrf_hdr)
         self.assertEqual(r1.status_code, 200, r1.text)
         body1 = r1.json()
         self.assertEqual(body1["snapshot"]["gric"]["status"], "ok")
         self.assertEqual(body1["snapshot"]["gric"]["vehicle_status"]["energy"]["soc_pct"], 90.0)
+        self.assertEqual(body1["snapshot"]["vehicles"][0]["vin"], raw_vin)
+        self.assertEqual(body1["snapshot"]["gric"]["vehicle_status"]["position"]["latitude"], 31.2)
         dumped = json.dumps(body1, ensure_ascii=False)
-        for leak in (fake_jwt, raw_vin, "13800001111", "31.2", "121.4", "沪A12345", "AC_SECRET_001", gric_val):
+        for leak in (fake_jwt, "AC_SECRET_001", gric_val):
             self.assertNotIn(leak, dumped)
-        self.assertEqual(http_sess.post.call_count, 1)
+        gric_token_calls = [c for c in http_sess.post.call_args_list if "/user/auth/get/token" in str(c.args[0])]
+        self.assertEqual(len(gric_token_calls), 1)
 
-        # GET /api/account/me 返回缓存快照与 gric_configured 且零敏感泄露
+        # 数据库中 vehicle_snapshot_json 必须为空，vehicle_snapshot_enc 为 uv1: 密文
+        with self.db.connect() as c:
+            db_row = c.execute("SELECT vehicle_snapshot_json, vehicle_snapshot_enc FROM accounts WHERE id='veh-acc-1'").fetchone()
+            self.assertEqual(db_row["vehicle_snapshot_json"], "")
+            self.assertTrue(db_row["vehicle_snapshot_enc"].startswith(f"{USER_VAULT_DATA_PREFIX}:"))
+
+        # GET /api/account/me 携带 lky_user_vault Cookie 返回解密快照且零凭据泄露
         r_me = client.get("/api/account/me", cookies=cookies)
         self.assertEqual(r_me.status_code, 200, r_me.text)
         me_body = r_me.json()
         self.assertTrue(me_body["gric_configured"])
+        self.assertFalse(me_body["vault_locked"])
         self.assertIsInstance(me_body["vehicle_snapshot"], dict)
         self.assertEqual(me_body["vehicle_snapshot"]["gric"]["status"], "ok")
+        self.assertEqual(me_body["vehicle_snapshot"]["vehicles"][0]["vin"], raw_vin)
         me_dumped = json.dumps(me_body, ensure_ascii=False)
-        for leak in (fake_jwt, raw_vin, "13800001111", "31.2", "121.4", "沪A12345", "AC_SECRET_001", gric_val):
+        for leak in (fake_jwt, "AC_SECRET_001", gric_val):
             self.assertNotIn(leak, me_dumped)
 
         # 冷却期内二次调用返回 429
@@ -327,16 +371,22 @@ class TestVehicleServerIntegration(unittest.TestCase):
         self.clock.advance(65)
         r2 = client.post("/api/account/vehicle/snapshot", cookies=cookies, headers=csrf_hdr)
         self.assertEqual(r2.status_code, 200, r2.text)
-        self.assertEqual(http_sess.post.call_count, 1)
+        gric_token_calls2 = [c for c in http_sess.post.call_args_list if "/user/auth/get/token" in str(c.args[0])]
+        self.assertEqual(len(gric_token_calls2), 1)
 
-        # 确认手动登出领克后同时清空 vehicle_jwt_enc / vehicle_snapshot_json
+        # 确认手动登出领克后清空 vehicle_jwt_enc / vehicle_snapshot_enc / vehicle_snapshot_json / remote_control_logs_enc 但保留密钥对
         r_out = client.post("/api/account/lynkco/logout", cookies=cookies, headers=csrf_hdr)
         self.assertEqual(r_out.status_code, 200)
         with self.db.connect() as c:
-            row = c.execute("SELECT vehicle_jwt_enc, vehicle_jwt_expire_at, vehicle_snapshot_json FROM accounts WHERE id='veh-acc-1'").fetchone()
+            row = c.execute(
+                "SELECT vehicle_jwt_enc, vehicle_jwt_expire_at, vehicle_snapshot_enc, vehicle_snapshot_json, remote_control_logs_enc, user_vault_pub_key FROM accounts WHERE id='veh-acc-1'"
+            ).fetchone()
             self.assertEqual(row["vehicle_jwt_enc"], "")
             self.assertIsNone(row["vehicle_jwt_expire_at"])
+            self.assertEqual(row["vehicle_snapshot_enc"], "")
             self.assertEqual(row["vehicle_snapshot_json"], "")
+            self.assertEqual(row["remote_control_logs_enc"], "")
+            self.assertTrue(bool(row["user_vault_pub_key"]))
 
     def test_static_html_js_csp_clean(self) -> None:
         idx_html = Path("server/static/index.html").read_text(encoding="utf-8")

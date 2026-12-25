@@ -9,7 +9,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import parse_qs, unquote, urlparse
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -584,6 +584,7 @@ class AccountSettingsUpdateRequest(BaseModel):
     aftersale_coupon_interval_hours: int | None = None
     auto_refresh_vehicle: bool | None = None
     vehicle_refresh_interval_hours: int | None = None
+    remote_control_enabled_by_user: bool | None = None
     schedule_window: str | None = None
     custom_hhmm: str | None = None
     paused: bool | None = None
@@ -802,6 +803,7 @@ class AdminSettingsUpdateRequest(BaseModel):
     scheduler_paused: bool | None = None
     announcement: str | None = None
     require_invite_code: bool | None = None
+    remote_control_enabled: bool | None = None
 
     @field_validator("announcement")
     @classmethod
@@ -991,3 +993,68 @@ class AdminGricExtractUnsealRequest(BaseModel):
     @classmethod
     def _v_sealed(cls, v: str) -> str:
         return _strip_required_str(v, field_name="sealed_envelope", max_length=4096)
+
+
+class AdminRemoteControlToggleRequest(BaseModel):
+    enabled: bool
+
+
+class VehicleTripsRequest(BaseModel):
+    page_num: int = Field(default=1, ge=1, le=100)
+    page_size: int = Field(default=20, ge=1, le=50)
+
+
+class VehicleTrackpointsRequest(BaseModel):
+    trip_id: str
+
+    @field_validator("trip_id")
+    @classmethod
+    def _v_trip_id(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="trip_id", max_length=128)
+
+
+class VehicleChargingRecordsRequest(BaseModel):
+    page_num: int = Field(default=1, ge=1, le=100)
+    page_size: int = Field(default=20, ge=1, le=50)
+
+
+class RemoteControlDisclaimerAcceptRequest(BaseModel):
+    version: str
+    accepted: bool = True
+
+    @field_validator("version")
+    @classmethod
+    def _v_version(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="version", max_length=64)
+
+
+class RemoteControlExecuteRequest(BaseModel):
+    action: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    confirm_ack: bool = False
+    pin_code: str = ""
+
+    @field_validator("action")
+    @classmethod
+    def _v_action(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="action", max_length=64)
+
+    @field_validator("pin_code")
+    @classmethod
+    def _v_pin_code(cls, v: str) -> str:
+        if not isinstance(v, str):
+            raise ValueError("pin_code 必须为字符串")
+        _ensure_no_control_chars(v, field_name="pin_code")
+        cleaned = v.strip()
+        if len(cleaned) > 32:
+            raise ValueError("pin_code 长度不能超过 32")
+        return cleaned
+
+
+class RemoteControlPollRequest(BaseModel):
+    session_id: str
+
+    @field_validator("session_id")
+    @classmethod
+    def _v_session_id(cls, v: str) -> str:
+        return _strip_required_str(v, field_name="session_id", max_length=128)

@@ -517,26 +517,210 @@
         </div>
       </section>
 
-      <!-- 车辆档案、账户扩展与可选 GRIC 实时车联参数（严格只读） -->
+      <!-- 车辆档案、账户扩展与 GRIC 实时车联参数（完整无脱敏 · 用户密钥端到端加密） -->
       <section class="card" style="margin-block-start: 0.95rem;" aria-label="车辆档案与车联参数">
         <div class="card-head" style="margin-block-end: 0.55rem;">
           <div class="btn-row">
             <h3 style="margin: 0;">车辆档案与车联参数</h3>
+            <span id="vehicle-e2ee-pill" class="pill pill-brand">用户密钥端到端加密 · 管理员不可见</span>
             <span id="vehicle-gric-pill" class="pill">GRIC 未配置</span>
             <span id="vehicle-auto-pill" class="pill">定时关闭</span>
           </div>
           <span id="vehicle-updated-at" class="hint mono tnum">尚未采集</span>
         </div>
         <p id="vehicle-summary-line" class="muted" style="margin: 0 0 0.75rem; font-size: 0.86rem;">
-          使用现有登录态直连读取车辆档案、SIM 实名、会员等级、卡券总数与即将过期 Co客积分（严格剥离隐私字段，不含远程控车与原始 GPS）；在管理后台配置 gricSecret 后可解锁实时电量/油量、续航、里程、胎压与门窗锁态。
+          面向车主本人的完整无脱敏只读视图（含完整 VIN、车牌、实名档案、GPS 定位与轨迹、胎压温控、充电/车机/安防/座舱/数字钥匙），并受用户密码派生的 X25519 端到端加密保险库保护（管理员即使访问数据库与主密钥也无法解密）。
         </p>
-        <div class="action-deck">
+
+        <!-- 端到端加密锁定提示与密码解锁表单 -->
+        <div id="vault-locked-card" class="vault-locked-card" hidden>
+          <div class="vault-locked-copy">
+            <strong>个人数据端到端加密已锁定</strong>
+            <p class="muted" style="margin: 0.2rem 0 0; font-size: 0.85rem;">
+              个人数据端到端加密已锁定（旧会话不含解密密钥），请输入站内密码解锁后查看完整只读数据与控车记录。
+            </p>
+          </div>
+          <form id="vault-unlock-form" class="vault-unlock-form" method="POST" action="/api/account/vault/unlock">
+            <label for="vault-unlock-password" class="visually-hidden">站内密码</label>
+            <input
+              type="password"
+              id="vault-unlock-password"
+              name="password"
+              required
+              autocomplete="current-password"
+              placeholder="输入站内密码解锁个人数据">
+            <button type="submit" id="btn-vault-unlock" class="btn-primary btn-sm">解锁个人数据</button>
+          </form>
+          <div id="vault-unlock-error" class="alert alert-danger" style="margin-block-start: 0.55rem;" hidden></div>
+        </div>
+
+        <div class="action-deck" style="margin-block-end: 0.85rem;">
           <button type="button" id="btn-vehicle-refresh" class="btn-cooldown">
-            <span class="btn-label">只读抓取车辆与账户参数</span>
+            <span class="btn-label">抓取完整车辆与账户参数</span>
             <span id="cd-badge-vehicle-check" class="cd-badge" hidden>00:00</span>
           </button>
         </div>
-        <div id="vehicle-content-wrap" class="vehicle-content-wrap" hidden></div>
+
+        <!-- 车辆模块子标签页 -->
+        <div class="vehicle-subtabs" role="tablist" aria-label="车辆功能分区">
+          <button type="button" class="vehicle-subtab" role="tab" id="tab-veh-live" aria-selected="true" aria-controls="panel-veh-live">实况与定位</button>
+          <button type="button" class="vehicle-subtab" role="tab" id="tab-veh-trips" aria-selected="false" aria-controls="panel-veh-trips">行车日志与轨迹</button>
+          <button type="button" class="vehicle-subtab" role="tab" id="tab-veh-charge" aria-selected="false" aria-controls="panel-veh-charge">充电与能耗</button>
+          <button type="button" class="vehicle-subtab" role="tab" id="tab-veh-guard" aria-selected="false" aria-controls="panel-veh-guard">车机与安防</button>
+          <button type="button" class="vehicle-subtab" role="tab" id="tab-veh-cabin" aria-selected="false" aria-controls="panel-veh-cabin">座舱与钥匙</button>
+          <button type="button" class="vehicle-subtab" role="tab" id="tab-veh-control" aria-selected="false" aria-controls="panel-veh-control">远程车控</button>
+        </div>
+
+        <!-- 子面板 1：实况与定位 -->
+        <div id="panel-veh-live" role="tabpanel" aria-labelledby="tab-veh-live">
+          <div id="vehicle-content-wrap" class="vehicle-content-wrap" hidden></div>
+          <p id="vehicle-live-empty" class="hint" style="margin: 0.75rem 0 0;">尚未采集车辆快照，点击上方「抓取完整车辆与账户参数」即可读取最新完整档案与 GRIC 实时车况。</p>
+        </div>
+
+        <!-- 子面板 2：行车日志与轨迹 -->
+        <div id="panel-veh-trips" role="tabpanel" aria-labelledby="tab-veh-trips" hidden>
+          <div class="veh-panel-inner">
+            <div class="card-head" style="margin-block-end: 0.65rem;">
+              <div class="btn-row">
+                <button type="button" id="btn-load-trips" class="btn-primary btn-sm">拉取行车日志</button>
+                <span id="trips-page-info" class="hint mono tnum">第 1 页</span>
+              </div>
+              <div class="btn-row">
+                <button type="button" id="btn-trips-prev" class="btn-sm btn-ghost" disabled>上一页</button>
+                <button type="button" id="btn-trips-next" class="btn-sm btn-ghost" disabled>下一页</button>
+              </div>
+            </div>
+            <p id="trips-status-hint" class="hint" style="margin: 0 0 0.65rem;">点击「拉取行车日志」按页查询车辆历史行程、起终点坐标与能耗排行。</p>
+            <div id="trips-rankings-wrap" class="ranking-grid" hidden></div>
+            <div id="trip-trackpoints-panel" class="trackpoints-panel" hidden>
+              <div class="card-head" style="margin-block-end: 0.45rem;">
+                <h4 id="trackpoints-title" style="margin: 0; font-size: 0.94rem;">GPS 行车轨迹预览</h4>
+                <button type="button" id="btn-trackpoints-close" class="btn-sm btn-ghost">关闭轨迹</button>
+              </div>
+              <p id="trackpoints-summary" class="hint" style="margin: 0 0 0.55rem;"></p>
+              <div id="trackpoints-svg-wrap" class="trackpoints-svg-wrap"></div>
+              <div id="trackpoints-links" class="map-links" style="margin-block-start: 0.55rem;"></div>
+            </div>
+            <div id="trips-list-wrap" class="trip-list"></div>
+          </div>
+        </div>
+
+        <!-- 子面板 3：充电与能耗 -->
+        <div id="panel-veh-charge" role="tabpanel" aria-labelledby="tab-veh-charge" hidden>
+          <div class="veh-panel-inner">
+            <div id="vehicle-charge-ext-wrap" class="vehicle-content-wrap" style="margin-block-start: 0;"></div>
+            <hr class="veh-divider">
+            <div class="card-head" style="margin-block-end: 0.65rem;">
+              <div class="btn-row">
+                <button type="button" id="btn-load-charging-records" class="btn-primary btn-sm">查询历史充电记录</button>
+                <span id="charge-page-info" class="hint mono tnum">第 1 页</span>
+              </div>
+              <div class="btn-row">
+                <button type="button" id="btn-charge-prev" class="btn-sm btn-ghost" disabled>上一页</button>
+                <button type="button" id="btn-charge-next" class="btn-sm btn-ghost" disabled>下一页</button>
+              </div>
+            </div>
+            <p id="charge-status-hint" class="hint" style="margin: 0 0 0.65rem;">点击「查询历史充电记录」拉取过往充电账单与电量明细。</p>
+            <div id="charge-records-wrap" class="ext-list"></div>
+          </div>
+        </div>
+
+        <!-- 子面板 4：车机与安防 -->
+        <div id="panel-veh-guard" role="tabpanel" aria-labelledby="tab-veh-guard" hidden>
+          <div class="veh-panel-inner">
+            <div id="vehicle-guard-ext-wrap" class="vehicle-content-wrap" style="margin-block-start: 0;"></div>
+          </div>
+        </div>
+
+        <!-- 子面板 5：座舱与钥匙 -->
+        <div id="panel-veh-cabin" role="tabpanel" aria-labelledby="tab-veh-cabin" hidden>
+          <div class="veh-panel-inner">
+            <div id="vehicle-cabin-ext-wrap" class="vehicle-content-wrap" style="margin-block-start: 0;"></div>
+          </div>
+        </div>
+
+        <!-- 子面板 6：远程车控 -->
+        <div id="panel-veh-control" role="tabpanel" aria-labelledby="tab-veh-control" hidden>
+          <div class="veh-panel-inner">
+            <!-- State 1: 管理员关闭全站车控 -->
+            <div id="rc-state-admin-off" class="rc-state-card alert alert-warning" hidden>
+              <span class="alert-title">全站远程车控已关闭</span>
+              <span>管理员已在后台关闭全站远程车控功能，当前不可使用（仅开放只读数据查询）。</span>
+            </div>
+
+            <!-- State 2: 管理员已开启，但用户未完成 50 秒风险免责确认 -->
+            <div id="rc-state-need-disclaimer" class="rc-state-card rc-warning-card" hidden>
+              <div class="card-head" style="margin-block-end: 0.4rem;">
+                <h4 style="margin: 0; font-size: 0.98rem;">启用远程车控前请完成 50 秒风险免责确认</h4>
+                <span class="pill pill-warning">首次激活必读</span>
+              </div>
+              <p class="muted" style="margin: 0 0 0.85rem; font-size: 0.87rem;">
+                远程控车属于真实物理操作（涉及车锁、车窗、后备箱、空调、充电启停等）。为确保安全，首次启用前须完整阅读全部 5 项风险与免责条款并等待服务端强制计满 50 秒倒计时。
+              </p>
+              <button type="button" id="btn-rc-start-disclaimer" class="btn-primary btn-sm">阅读 50 秒风险免责条款并启用车控</button>
+            </div>
+
+            <!-- State 3: 管理员已开启且已完成免责确认 -->
+            <div id="rc-state-ready" hidden>
+              <div class="rc-toggle-bar">
+                <div class="btn-row">
+                  <label class="check-row" style="margin: 0;">
+                    <input type="checkbox" id="rc-user-enabled-toggle">
+                    <strong style="font-size: 0.92rem;">本账号车控开关</strong>
+                  </label>
+                  <span id="rc-user-status-pill" class="pill">--</span>
+                </div>
+                <span id="rc-accepted-meta" class="hint tnum"></span>
+              </div>
+
+              <div id="rc-controls-disabled-hint" class="alert" style="margin-block-start: 0.7rem;" hidden>
+                <span>您已手动关闭本账号远程车控开关，如需发送车控指令请先开启上方开关。</span>
+              </div>
+
+              <div id="rc-controls-area" style="margin-block-start: 0.8rem;" hidden>
+                <details class="panel-details" style="margin-block-end: 0.8rem;">
+                  <summary><span>安全 PIN 码（仅当车辆要求时输入，绝不落库）</span></summary>
+                  <div class="field" style="margin-block-end: 0;">
+                    <label for="rc-pin-code">车辆安全 PIN 码（可选）</label>
+                    <input
+                      type="password"
+                      id="rc-pin-code"
+                      autocomplete="off"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck="false"
+                      placeholder="仅在车辆要求 PIN 校验时临时输入，提交后即丢弃">
+                    <span class="hint">PIN 码仅随本次请求内存透传至车联网网关，绝不写入数据库、日志或本地存储。</span>
+                  </div>
+                </details>
+
+                <div id="rc-actions-grid" class="rc-category-grid"></div>
+
+                <!-- 实时指令执行回执与轮询状态区 -->
+                <div id="rc-feedback-box" class="rc-feedback-box" hidden>
+                  <div class="card-head" style="margin-block-end: 0.4rem;">
+                    <div class="btn-row">
+                      <strong style="font-size: 0.9rem;">最近指令回执</strong>
+                      <span id="rc-fb-status-pill" class="pill">--</span>
+                    </div>
+                    <button type="button" id="btn-rc-poll" class="btn-sm btn-ghost" hidden>刷新指令状态</button>
+                  </div>
+                  <p id="rc-fb-message" style="margin: 0 0 0.35rem; font-size: 0.88rem;"></p>
+                  <p id="rc-fb-meta" class="hint mono" style="margin: 0; font-size: 0.78rem;"></p>
+                </div>
+              </div>
+            </div>
+
+            <!-- 个人端到端加密控车记录 -->
+            <div id="rc-logs-section" style="margin-block-start: 1rem;">
+              <div class="card-head" style="margin-block-end: 0.5rem;">
+                <h4 style="margin: 0; font-size: 0.92rem;">个人加密控车记录</h4>
+                <span class="hint">端到端加密存储 · 仅本人解密可见</span>
+              </div>
+              <div id="rc-logs-list" class="rc-log-list"></div>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- 只读检查 / 立即签到 详细参数与步骤日志诊断终端 -->
@@ -1085,6 +1269,48 @@
       <div class="btn-row" style="justify-content: flex-end;">
         <button type="button" id="btn-lynkco-logout-cancel" autofocus>取消</button>
         <button type="button" id="btn-lynkco-logout-confirm" class="btn-danger">确认登出领克 App</button>
+      </div>
+    </div>
+  </dialog>
+  <!-- 远程车控 50 秒强制风险免责条款弹窗 -->
+  <dialog id="rc-disclaimer-dialog" closedby="none" aria-labelledby="rc-disclaimer-title">
+    <div class="dialog-body">
+      <div class="dialog-header">
+        <h1 id="rc-disclaimer-title" style="font-size: 1.2rem; margin: 0;">远程车控风险提示与免责条款</h1>
+        <span id="rc-disclaimer-countdown" class="pill pill-warning rc-countdown-pill tnum" aria-live="polite">请仔细阅读全部风险条款（剩余 50 秒）</span>
+      </div>
+      <p class="muted" style="margin: 0 0 0.75rem; font-size: 0.85rem;">
+        协议版本：<code id="rc-disclaimer-version" class="mono">--</code> · 倒计时由服务端实时校验，提前提交无效。
+      </p>
+      <div id="rc-disclaimer-sections" class="rc-disclaimer-sections"></div>
+      <label class="check-row" style="margin-block: 0.9rem;">
+        <input type="checkbox" id="rc-disclaimer-checkbox">
+        <span>我已完整阅读并充分理解上述全部风险与免责条款，自愿承担使用远程车控的一切后果</span>
+      </label>
+      <div id="rc-disclaimer-error" class="alert alert-danger" style="margin-block-end: 0.75rem;" hidden></div>
+      <div class="btn-row" style="justify-content: flex-end;">
+        <button type="button" id="btn-rc-disclaimer-cancel" class="btn-ghost">取消</button>
+        <button type="button" id="btn-rc-disclaimer-confirm" class="btn-primary" disabled>确认同意并启用车控</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 远程车控指令二次确认弹窗 -->
+  <dialog id="rc-confirm-dialog" aria-labelledby="rc-confirm-title">
+    <div class="dialog-body">
+      <div class="dialog-header">
+        <h1 id="rc-confirm-title" style="font-size: 1.18rem; margin: 0;">确认发送远程车控指令</h1>
+        <span id="rc-confirm-risk-badge" class="pill">--</span>
+      </div>
+      <p style="margin: 0 0 0.65rem; font-size: 0.95rem;">
+        即将执行：<strong id="rc-confirm-action-label">--</strong>
+      </p>
+      <div id="rc-confirm-warning" class="alert alert-warning" style="margin-block-end: 0.75rem;"></div>
+      <div id="rc-confirm-params" class="param-cell" style="margin-block-end: 0.75rem;" hidden></div>
+      <div id="rc-confirm-error" class="alert alert-danger" style="margin-block-end: 0.75rem;" hidden></div>
+      <div class="btn-row" style="justify-content: flex-end;">
+        <button type="button" id="btn-rc-confirm-cancel" autofocus>取消</button>
+        <button type="button" id="btn-rc-confirm-submit" class="btn-danger">确认发送指令</button>
       </div>
     </div>
   </dialog>

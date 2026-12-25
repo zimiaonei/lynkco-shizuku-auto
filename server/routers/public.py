@@ -8,7 +8,11 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from server.legal import get_legal_document
+from server.legal import (
+    REMOTE_CONTROL_DISCLAIMER_VERSION,
+    REMOTE_CONTROL_DISCLAIMER_WAIT_SEC,
+    get_legal_document,
+)
 from server.version import APP_VERSION
 
 router = APIRouter(prefix="/api", tags=["public"])
@@ -27,6 +31,9 @@ def get_public_info(request: Request) -> dict[str, Any]:
         max_accounts = st.auth_svc.get_max_accounts(conn=conn)
         scheduler_paused = _is_truthy(st.db.get_setting("scheduler_paused", "0", conn=conn))
         announcement = st.db.get_setting("announcement", "", conn=conn)
+        remote_control_enabled = _is_truthy(
+            st.db.get_setting("remote_control_enabled", "0", conn=conn)
+        )
 
     secrets_status = st.secrets_svc.get_status()
     return {
@@ -42,6 +49,9 @@ def get_public_info(request: Request) -> dict[str, Any]:
         "allow_custom_time": st.config.run_mode == "self_hosted",
         "manual_cooldown_sec": st.config.manual_cooldown_sec,
         "manual_daily_limit": st.config.manual_daily_limit,
+        "remote_control_enabled": remote_control_enabled,
+        "remote_control_disclaimer_version": REMOTE_CONTROL_DISCLAIMER_VERSION,
+        "remote_control_disclaimer_wait_sec": REMOTE_CONTROL_DISCLAIMER_WAIT_SEC,
     }
 
 

@@ -12,6 +12,7 @@ from server.legal import LEGAL_VERSION
 from server.services.errors import ServiceError
 
 USER_COOKIE_NAME = "lky_user_session"
+USER_VAULT_COOKIE_NAME = "lky_user_vault"
 ADMIN_COOKIE_NAME = "lky_admin_session"
 CSRF_COOKIE_NAME = "lky_csrf"
 
@@ -119,9 +120,54 @@ def set_user_session_cookie(
     )
 
 
+def set_user_vault_cookie(
+    response: Response,
+    app_state: Any,
+    account_id: str,
+    token_version: int,
+    priv_raw: bytes,
+) -> None:
+    """签发用户隐私库私钥 HttpOnly 会话 Cookie（7 天，与用户登录会话同生命周期）。"""
+    wrapped = app_state.crypto.wrap_session_vault_key(
+        priv_raw,
+        account_id=account_id,
+        token_version=int(token_version),
+    )
+    response.set_cookie(
+        key=USER_VAULT_COOKIE_NAME,
+        value=wrapped,
+        max_age=USER_COOKIE_TTL_SEC,
+        httponly=True,
+        samesite="lax",
+        secure=bool(app_state.config.cookie_secure),
+        path="/",
+    )
+
+
+def clear_user_vault_cookie(response: Response, app_state: Any) -> None:
+    """清除用户隐私库私钥 Cookie。"""
+    _clear_auth_cookie(response, name=USER_VAULT_COOKIE_NAME, app_state=app_state)
+
+
 def clear_user_session_cookie(response: Response, app_state: Any) -> None:
-    """清除用户端会话 Cookie。"""
+    """清除用户端会话 Cookie 并同步清除用户隐私库私钥 Cookie。"""
     _clear_auth_cookie(response, name=USER_COOKIE_NAME, app_state=app_state)
+    clear_user_vault_cookie(response, app_state)
+
+
+def get_user_vault_private_key(
+    request: Request,
+    account: dict[str, Any],
+) -> bytes | None:
+    """从当前请求 Cookie 解包并校验当前用户的 32 字节隐私库私钥，缺失或失效返回 None。"""
+    cookie_val = request.cookies.get(USER_VAULT_COOKIE_NAME) or ""
+    if not cookie_val:
+        return None
+    return request.app.state.crypto.unwrap_session_vault_key(
+        cookie_val,
+        account_id=str(account["id"]),
+        token_version=int(account["token_version"]),
+    )
 
 
 def set_admin_session_cookie(

@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
   "target": "server",
-  "version": "1.1.13",
-  "tag": "server-v1.1.13",
-  "publishedAtIso": "2026-12-25T14:39:26Z",
-  "releaseNotes": "fix(v1.1.13): normalize GRIC milli-arcsecond GPS trackpoints and fix ZAF S0 / RCE conditioner seat & steering heat",
-  "artifactFile": "cloudcheck-server-server-v1.1.13.tar.gz",
-  "sha256": "056fcd3117e0fed2b7cccc04e6ea7a69f5b5cea397187c0847c5f85a494cc7da",
-  "bytes": 361668,
+  "version": "1.1.14",
+  "tag": "server-v1.1.14",
+  "publishedAtIso": "2026-12-25T16:36:59Z",
+  "releaseNotes": "feat(v1.1.14): add full climate/comfort controls and travel plan with cloud scheduled fallback",
+  "artifactFile": "cloudcheck-server-server-v1.1.14.tar.gz",
+  "sha256": "7a4db893b69bedf504af756533b83285481f41f6a00c2b5c6b692d618b9e267c",
+  "bytes": 377527,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.13/cloudcheck-server-server-v1.1.13.tar.gz"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.14/cloudcheck-server-server-v1.1.14.tar.gz"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.13/cloudcheck-server-server-v1.1.13.tar.gz"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.14/cloudcheck-server-server-v1.1.14.tar.gz"
     }
   ],
   "minPython": "3.12",
-  "packageFile": "cloudcheck-server-server-v1.1.13.tar.gz",
+  "packageFile": "cloudcheck-server-server-v1.1.14.tar.gz",
   "requirementsSha256": "89ef41593087776d7994548dc6f8bba8f275b9f1b2abe813a5dc82b42b2d1f52"
 }

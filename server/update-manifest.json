@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
   "target": "server",
-  "version": "1.1.5",
-  "tag": "server-v1.1.5",
-  "publishedAtIso": "2026-12-24T15:09:05Z",
-  "releaseNotes": "feat(v1.1.5): support dynamic GRIC tspHost/v3 telemetry, auto-polling extractor, and GHCR Docker publish",
-  "artifactFile": "cloudcheck-server-server-v1.1.5.tar.gz",
-  "sha256": "081aeae3c0240656d1a5064359d801fdc9d35c50ae145882cdf7216beeb59a05",
-  "bytes": 290888,
+  "version": "1.1.6",
+  "tag": "server-v1.1.6",
+  "publishedAtIso": "2026-12-25T12:10:02Z",
+  "releaseNotes": "feat(v1.1.6): add full unmasked GRIC telemetry, per-user X25519 vault, and admin-gated remote control",
+  "artifactFile": "cloudcheck-server-server-v1.1.6.tar.gz",
+  "sha256": "a7ac826f732077db84a9c69ac84d3b38f764e3196a2dd64bb8942ead8f51305f",
+  "bytes": 342274,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.5/cloudcheck-server-server-v1.1.5.tar.gz"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.6/cloudcheck-server-server-v1.1.6.tar.gz"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.5/cloudcheck-server-server-v1.1.5.tar.gz"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.6/cloudcheck-server-server-v1.1.6.tar.gz"
     }
   ],
   "minPython": "3.12",
-  "packageFile": "cloudcheck-server-server-v1.1.5.tar.gz",
+  "packageFile": "cloudcheck-server-server-v1.1.6.tar.gz",
   "requirementsSha256": "89ef41593087776d7994548dc6f8bba8f275b9f1b2abe813a5dc82b42b2d1f52"
 }

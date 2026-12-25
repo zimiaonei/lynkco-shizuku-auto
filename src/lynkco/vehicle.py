@@ -131,6 +131,7 @@ EP_MALL_MESSAGE_PAGING = "/app/mall/v2/message/paging"
 EP_MALL_MESSAGE_UNREAD_COUNT = "/app/mall/message/unread/count"
 EP_MEMBER_BIRTHDAY_REMINDER = "/app/member/service/birthday/reminder"
 EP_ORDER_DEALER_LIST = "/app/order/dealer/list/v1"
+EP_HCHARGER_MY_RECORDS = "/app/hcharger/getMyChargeRecordByPage"
 
 # ---- GRIC 核心与实时状态路径 ----
 EP_GRIC_GET_TOKEN = "/ms-midground-user/api/v1.0/user/auth/get/token"
@@ -697,6 +698,17 @@ def is_api_ok(payload: Any) -> bool:
     return False
 
 
+def _is_method_not_supported(status_code: int, payload: Any) -> bool:
+    """识别网关 HTTP 405 或 GRIC 包装为 HTTP 200/500 JSON 的方法不匹配响应。"""
+    if status_code == 405:
+        return True
+    if not isinstance(payload, Mapping) or is_api_ok(payload):
+        return False
+    code, msg = _extract_code_and_msg(payload)
+    combined = f"{code} {msg}".lower()
+    return "method not supported" in combined or "method not allowed" in combined
+
+
 def is_vehicle_auth_error(payload: Any, *, http_status: int | None = None) -> bool:
     """识别领克/GRIC 鉴权失效或顶下线响应。"""
     if http_status == 401:
@@ -924,7 +936,7 @@ class LynkCoProfileVehicleClient:
             json_body=(json_body if method == "POST" else None),
             allow_405_non_json=True,
         )
-        if status_code == 405:
+        if _is_method_not_supported(status_code, payload):
             alt_method = "POST" if method == "GET" else "GET"
             _, payload = self._request_signed_raw(
                 alt_method,
@@ -934,6 +946,17 @@ class LynkCoProfileVehicleClient:
                 json_body=((json_body if json_body is not None else (params or {})) if alt_method == "POST" else None),
             )
         return payload
+
+    def get_hcharger_records(self, *, page_num: int = 1, page_size: int = 20) -> dict[str, Any]:
+        pn, ps = max(1, int(page_num)), max(1, int(page_size))
+        paging = {"pageNum": pn, "pageSize": ps, "current": pn, "size": ps}
+        return self._read_signed_flexible(
+            BASE_URL,
+            EP_HCHARGER_MY_RECORDS,
+            preferred_method="POST",
+            params=paging,
+            json_body=paging,
+        )
 
     def get_user_info(self) -> dict[str, Any]:
         return self._get_signed(NATIVE_BASE_URL, EP_USER_INFO)
@@ -1206,7 +1229,7 @@ class GricTelematicsClient:
             body=body,
             allow_405_non_json=True,
         )
-        if status_code == 405:
+        if _is_method_not_supported(status_code, payload):
             if method == "GET":
                 _, payload = self._request_raw(
                     "POST",
@@ -1279,16 +1302,21 @@ class GricTelematicsClient:
 
     # ---- Section A.4 行车日志与驾驶排行 ----
     def get_journal_log_on_off(self) -> dict[str, Any]:
-        return self.request_read_flexible(EP_GRIC_JOURNAL_LOG_ON_OFF)
+        return self.request_read_flexible(
+            EP_GRIC_JOURNAL_LOG_ON_OFF,
+            preferred_method="POST",
+            body="{}",
+            fallback_query="",
+        )
 
     def get_driving_trips(self, *, page_num: int = 1, page_size: int = 20) -> dict[str, Any]:
         pn, ps = max(1, int(page_num)), max(1, int(page_size))
-        body = json.dumps({"pageNum": pn, "pageSize": ps}, separators=(",", ":"))
+        body = json.dumps({"current": pn, "size": ps}, separators=(",", ":"))
         return self.request_read_flexible(
             EP_GRIC_TRIP_LIST,
             preferred_method="POST",
             body=body,
-            fallback_query=f"pageNum={pn}&pageSize={ps}",
+            fallback_query=f"current={pn}&size={ps}",
         )
 
     def get_trip_trackpoints(self, trip_id: str) -> dict[str, Any]:
@@ -1312,14 +1340,32 @@ class GricTelematicsClient:
         return self.request_read_flexible(EP_GRIC_RANK_ELECTRICITY)
 
     # ---- Section A.5 充放电管理 ----
-    def get_charging_records(self, *, page_num: int = 1, page_size: int = 20) -> dict[str, Any]:
+    def get_charging_records(
+        self,
+        *,
+        page_num: int = 1,
+        page_size: int = 20,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
         pn, ps = max(1, int(page_num)), max(1, int(page_size))
-        body = json.dumps({"pageNum": pn, "pageSize": ps}, separators=(",", ":"))
+        end_ms = int((now_ts if now_ts is not None else time.time()) * 1000)
+        start_ms = end_ms - 180 * 86400 * 1000
+        body = json.dumps(
+            {
+                "startTimeStart": start_ms,
+                "startTimeEnd": end_ms,
+                "current": pn,
+                "size": ps,
+                "pageNum": pn,
+                "pageSize": ps,
+            },
+            separators=(",", ":"),
+        )
         return self.request_read_flexible(
             EP_GRIC_CHARGE_RECORD_QUERY,
             preferred_method="POST",
             body=body,
-            fallback_query=f"pageNum={pn}&pageSize={ps}",
+            fallback_query=f"current={pn}&size={ps}&pageNum={pn}&pageSize={ps}",
         )
 
     def get_latest_soc(self) -> dict[str, Any]:
@@ -1394,18 +1440,18 @@ class GricTelematicsClient:
         pn, ps = max(1, int(page_num)), max(1, int(page_size))
         return self.request_read_flexible(
             EP_GRIC_SENTINEL_PHOTOS,
-            preferred_method="GET",
-            query=f"pageNum={pn}&pageSize={ps}",
-            fallback_body=json.dumps({"pageNum": pn, "pageSize": ps}, separators=(",", ":")),
+            preferred_method="POST",
+            body=json.dumps({"current": pn, "size": ps, "pageNum": pn, "pageSize": ps}, separators=(",", ":")),
+            fallback_query=f"current={pn}&size={ps}",
         )
 
     def get_sentinel_files(self, *, page_num: int = 1, page_size: int = 20) -> dict[str, Any]:
         pn, ps = max(1, int(page_num)), max(1, int(page_size))
         return self.request_read_flexible(
             EP_GRIC_SENTINEL_FILES,
-            preferred_method="GET",
-            query=f"pageNum={pn}&pageSize={ps}",
-            fallback_body=json.dumps({"pageNum": pn, "pageSize": ps}, separators=(",", ":")),
+            preferred_method="POST",
+            body=json.dumps({"current": pn, "size": ps, "pageNum": pn, "pageSize": ps}, separators=(",", ":")),
+            fallback_query=f"current={pn}&size={ps}",
         )
 
     # ---- Section A.10 电子围栏 ----
@@ -1413,9 +1459,9 @@ class GricTelematicsClient:
         pn, ps = max(1, int(page_num)), max(1, int(page_size))
         return self.request_read_flexible(
             EP_GRIC_FENCE_PAGE,
-            preferred_method="GET",
-            query=f"pageNum={pn}&pageSize={ps}",
-            fallback_body=json.dumps({"pageNum": pn, "pageSize": ps}, separators=(",", ":")),
+            preferred_method="POST",
+            body=json.dumps({"current": pn, "size": ps, "pageNum": pn, "pageSize": ps}, separators=(",", ":")),
+            fallback_query=f"current={pn}&size={ps}",
         )
 
     # ---- Section A.11 座舱舒适与空调计划 ----
@@ -1445,10 +1491,20 @@ class GricTelematicsClient:
 
     # ---- Section A.12 数字钥匙与车辆共享 ----
     def get_dkbs_key_list(self) -> dict[str, Any]:
-        return self.request_read_flexible(EP_GRIC_DKBS_KEY_LIST)
+        return self.request_read_flexible(
+            EP_GRIC_DKBS_KEY_LIST,
+            preferred_method="POST",
+            body=json.dumps({"deviceId": _normalize_gric_device_id(self.device_id)}, separators=(",", ":")),
+            fallback_query="",
+        )
 
     def get_dkbs_ccc_key_list(self) -> dict[str, Any]:
-        return self.request_read_flexible(EP_GRIC_DKBS_CCC_KEY_LIST)
+        return self.request_read_flexible(
+            EP_GRIC_DKBS_CCC_KEY_LIST,
+            preferred_method="POST",
+            body=json.dumps({"deviceId": _normalize_gric_device_id(self.device_id)}, separators=(",", ":")),
+            fallback_query="",
+        )
 
     def get_dkbs_remaining_slots(self) -> dict[str, Any]:
         return self.request_read_flexible(EP_GRIC_DKBS_REMAINING_SLOTS)
@@ -1457,26 +1513,29 @@ class GricTelematicsClient:
         return self.request_read_flexible(EP_GRIC_BKS_KEY_LIST)
 
     def get_vehicle_share_count(self) -> dict[str, Any]:
-        return self.request_read_flexible(EP_GRIC_SHARE_COUNT)
+        return self.request_read_flexible(
+            EP_GRIC_SHARE_COUNT,
+            preferred_method="POST",
+            body="{}",
+            fallback_query="",
+        )
 
     def get_vehicle_share_list(self, *, page_num: int = 1, page_size: int = 20) -> dict[str, Any]:
         pn, ps = max(1, int(page_num)), max(1, int(page_size))
-        body = json.dumps({"pageNum": pn, "pageSize": ps}, separators=(",", ":"))
         return self.request_read_flexible(
             EP_GRIC_SHARE_LIST,
-            preferred_method="POST",
-            body=body,
-            fallback_query=f"pageNum={pn}&pageSize={ps}",
+            preferred_method="GET",
+            query=f"current={pn}&size={ps}",
+            fallback_body=json.dumps({"current": pn, "size": ps}, separators=(",", ":")),
         )
 
     def get_vehicle_share_histories(self, *, page_num: int = 1, page_size: int = 20) -> dict[str, Any]:
         pn, ps = max(1, int(page_num)), max(1, int(page_size))
-        body = json.dumps({"pageNum": pn, "pageSize": ps}, separators=(",", ":"))
         return self.request_read_flexible(
             EP_GRIC_SHARE_HISTORIES,
-            preferred_method="POST",
-            body=body,
-            fallback_query=f"pageNum={pn}&pageSize={ps}",
+            preferred_method="GET",
+            query=f"current={pn}&size={ps}",
+            fallback_body=json.dumps({"current": pn, "size": ps}, separators=(",", ":")),
         )
 
     # ---- Section B 远程车控与异步结果轮询 ----
@@ -3061,12 +3120,54 @@ def fetch_gric_charging_records(
                 "new_gric_jwt": new_jwt,
                 "new_gric_jwt_exp": new_exp,
             }
-        resp = veh_client.get_charging_records(page_num=pn, page_size=ps)
+        resp = veh_client.get_charging_records(page_num=pn, page_size=ps, now_ts=ref_ts)
         if not is_api_ok(resp):
             ec, em = _extract_code_and_msg(resp)
+            gric_err = f"{ec}: {em}" if ec and em else (em or ec or "充电记录查询失败")
+            fb_note = ""
+            own_fb_session = session is None
+            fb_sess = session if session is not None else requests.Session()
+            if own_fb_session:
+                fb_sess.trust_env = False
+            try:
+                native_client = LynkCoProfileVehicleClient(
+                    token,
+                    session=fb_sess,
+                    device_id=device_id or None,
+                    secrets=secrets,
+                )
+                fb_resp = native_client.get_hcharger_records(page_num=pn, page_size=ps)
+                if is_api_ok(fb_resp):
+                    fb_raw = fb_resp.get("data")
+                    fb_records, fb_total = _extract_paged_items(
+                        fb_raw, "chargeRecords", "chargingRecords", "list", "records"
+                    )
+                    return {
+                        "ok": True,
+                        "source": "lynkco_hcharger",
+                        "message": "充电记录查询成功（领克充电路由）",
+                        "vin": car_vin,
+                        "page_num": pn,
+                        "page_size": ps,
+                        "total": fb_total,
+                        "records": fb_records,
+                        "raw_data": fb_raw,
+                        "checked_at": checked_at,
+                        "gric_jwt_updated": jwt_updated,
+                        "new_gric_jwt": new_jwt,
+                        "new_gric_jwt_exp": new_exp,
+                    }
+                fb_ec, fb_em = _extract_code_and_msg(fb_resp)
+                fb_note = fb_em or fb_ec or "非成功响应"
+            except Exception as fb_exc:
+                fb_note = str(fb_exc)
+            finally:
+                if own_fb_session:
+                    fb_sess.close()
+            combined_msg = f"{gric_err}（原生充电路由回退失败：{fb_note}）" if fb_note else gric_err
             return {
                 "ok": False,
-                "message": redact_text(f"{ec}: {em}" if ec and em else (em or ec or "充电记录查询失败"))[:180],
+                "message": redact_text(combined_msg)[:180],
                 "vin": car_vin,
                 "page_num": pn,
                 "page_size": ps,

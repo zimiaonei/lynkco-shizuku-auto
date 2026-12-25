@@ -1323,10 +1323,14 @@
     }
     wrap.append(gricCard);
 
-    // 4. 渲染扩展子标签页（充电与能耗 / 车机与安防 / 座舱与钥匙）
-    renderChargingExtendedPanel(chargeExtWrap, gricExt.charging);
-    renderGuardExtendedPanel(guardExtWrap, gricExt);
-    renderCabinExtendedPanel(cabinExtWrap, gricExt, extDirect);
+    // 4. 渲染扩展子标签页（行车排行 / 充电与能耗 / 车机与安防 / 座舱与钥匙）
+    const epStatuses = snapshot.endpoint_statuses && typeof snapshot.endpoint_statuses === "object"
+      ? snapshot.endpoint_statuses
+      : {};
+    renderRankingsCard(document.getElementById("trips-rankings-wrap"), gricExt.rankings, epStatuses);
+    renderChargingExtendedPanel(chargeExtWrap, gricExt.charging, epStatuses);
+    renderGuardExtendedPanel(guardExtWrap, gricExt, epStatuses);
+    renderCabinExtendedPanel(cabinExtWrap, gricExt, extDirect, epStatuses);
   }
 
   /* ---------- Safe Map Links, Extended Panels & SVG Trajectory Helpers ---------- */
@@ -1377,52 +1381,249 @@
     container.append(p);
   }
 
-  function createExtJsonCard(title, data, summaryPairs = []) {
+  function isEmptyFridgeSkeleton(val) {
+    if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+    if (!("fridgeModel" in val)) return false;
+    const allowedTop = new Set(["activeStatus", "bookingActive", "fridgeModel"]);
+    if (Object.keys(val).some((k) => !allowedTop.has(k))) return false;
+    const isBlank = (x) => x === null || x === undefined || x === "";
+    if (!isBlank(val.activeStatus) || !isBlank(val.bookingActive)) return false;
+    const fm = val.fridgeModel;
+    if (!fm || typeof fm !== "object" || Array.isArray(fm)) return isBlank(fm);
+    const settings = Array.isArray(fm.setting) ? fm.setting : [];
+    const allowedSettingKeys = new Set([
+      "duration", "mode", "nowTimerId", "operation", "pae",
+      "scheduledTime", "stCycle", "temp", "timerDataList",
+    ]);
+    for (const st of settings) {
+      if (!st || typeof st !== "object" || Array.isArray(st)) return false;
+      if (Object.keys(st).some((sk) => !allowedSettingKeys.has(sk))) return false;
+      if (!isBlank(st.duration) || !isBlank(st.mode) || !isBlank(st.temp) || !isBlank(st.operation)) {
+        return false;
+      }
+      if (!isBlank(st.nowTimerId) || !isBlank(st.scheduledTime) || !isBlank(st.stCycle)) {
+        return false;
+      }
+      if (Array.isArray(st.timerDataList) && st.timerDataList.length > 0) return false;
+    }
+    return true;
+  }
+
+  function hasMeaningfulValue(val) {
+    if (val === null || val === undefined || val === "") return false;
+    if (typeof val === "string") return val.trim() !== "";
+    if (typeof val === "boolean" || typeof val === "number") return true;
+    if (Array.isArray(val)) return val.some((item) => hasMeaningfulValue(item));
+    if (typeof val === "object") {
+      if (isEmptyFridgeSkeleton(val)) return false;
+      return Object.values(val).some((v) => hasMeaningfulValue(v));
+    }
+    return false;
+  }
+
+  function fmtBoolZh(v, t = "是", f = "否") {
+    return v === true ? t : v === false ? f : "";
+  }
+
+  function formatSocTargetPct(raw) {
+    if (raw === null || raw === undefined || raw === "") return "";
+    const candidate = typeof raw === "object"
+      ? (raw.soc ?? raw.targetSoc ?? raw.dischargeSoc ?? "")
+      : raw;
+    if (candidate === null || candidate === undefined || String(candidate).trim() === "") return "";
+    const num = Number(candidate);
+    if (!Number.isFinite(num)) return String(candidate).trim();
+    const pct = num > 100 && num <= 1000 ? num / 10 : num;
+    return Number.isInteger(pct) ? `${pct}%` : `${Number(pct.toFixed(1))}%`;
+  }
+
+  function formatWeekdayZh(dayRaw) {
+    const map = { "1": "周一", "2": "周二", "3": "周三", "4": "周四", "5": "周五", "6": "周六", "7": "周日" };
+    return map[String(dayRaw ?? "").trim()] || `周${dayRaw}`;
+  }
+
+  function formatCompactDateTime(raw) {
+    const s = String(raw ?? "").trim();
+    if (!s) return "";
+    if (/^\d{14}$/.test(s)) {
+      return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)} ${s.slice(8, 10)}:${s.slice(10, 12)}:${s.slice(12, 14)}`;
+    }
+    return formatIsoShort(s);
+  }
+
+  function summarizeEndpointErrors(epStatuses, keys) {
+    if (!epStatuses || typeof epStatuses !== "object" || !Array.isArray(keys) || keys.length === 0) {
+      return "";
+    }
+    const entries = keys.map((k) => epStatuses[k]).filter((e) => e && typeof e === "object");
+    if (entries.length === 0 || entries.some((e) => e.ok === true)) return "";
+    const reasons = [];
+    const seen = new Set();
+    for (const e of entries) {
+      const rawErr = String(e.error || "").trim();
+      let label = "";
+      if (/404\s*not\s*found/i.test(rawErr)) {
+        label = "当前车型网关未开放该接口（404）";
+      } else if (/method not supported|method not allowed/i.test(rawErr)) {
+        label = "接口请求方式不兼容";
+      } else if (rawErr) {
+        label = rawErr.slice(0, 80);
+      } else {
+        label = "接口未返回有效数据";
+      }
+      if (!seen.has(label)) {
+        seen.add(label);
+        reasons.push(label);
+      }
+    }
+    return reasons.length > 0 ? `暂无数据：${reasons.join("；")}。` : "";
+  }
+
+  function makeExtScrollList(items, renderItemFn) {
+    const list = document.createElement("div");
+    list.className = "ext-scroll-list";
+    for (const item of items) {
+      const node = renderItemFn(item);
+      if (node) list.append(node);
+    }
+    return list.children.length > 0 ? list : null;
+  }
+
+  function makeExtListItem(titleText, metaText, bodyText, pills = []) {
+    const row = document.createElement("div");
+    row.className = "ext-item";
+    const head = document.createElement("div");
+    head.className = "ext-item-head";
+    const title = document.createElement("strong");
+    title.textContent = titleText || "记录";
+    head.append(title);
+    if (Array.isArray(pills) && pills.length > 0) {
+      const pillGroup = document.createElement("div");
+      pillGroup.className = "btn-row";
+      pillGroup.style.gap = "0.3rem";
+      for (const p of pills) {
+        if (!p || !p.text) continue;
+        const badge = document.createElement("span");
+        badge.className = `pill ${p.cls || ""}`.trim();
+        badge.textContent = p.text;
+        pillGroup.append(badge);
+      }
+      if (pillGroup.children.length > 0) head.append(pillGroup);
+    }
+    row.append(head);
+    if (metaText) {
+      const meta = document.createElement("div");
+      meta.className = "hint tnum";
+      meta.textContent = metaText;
+      row.append(meta);
+    }
+    if (bodyText) {
+      const body = document.createElement("p");
+      body.className = "ext-item-body";
+      body.textContent = bodyText;
+      row.append(body);
+    }
+    return row;
+  }
+
+  function extractExtArray(val, ...keys) {
+    if (Array.isArray(val)) return val;
+    if (!val || typeof val !== "object") return [];
+    for (const k of [...keys, "list", "records", "rows", "items", "data"]) {
+      if (Array.isArray(val[k])) return val[k];
+    }
+    return [];
+  }
+
+  function createExtJsonCard(title, data, summaryPairs = [], extraOpts = {}) {
+    const opts = extraOpts && typeof extraOpts === "object" ? extraOpts : {};
+    const bodyNodes = Array.isArray(opts.bodyNodes) ? opts.bodyNodes.filter(Boolean) : [];
+    const emptyNote = opts.emptyNote || "";
+    const jsonSummaryLabel = opts.jsonSummaryLabel || "查看原始字段 JSON";
+
     const card = document.createElement("article");
     card.className = "vehicle-item-card";
     const h = document.createElement("h4");
     h.textContent = title;
     card.append(h);
 
-    if (data === null || data === undefined || (typeof data === "object" && Object.keys(data).length === 0)) {
+    const validPairs = (Array.isArray(summaryPairs) ? summaryPairs : []).filter(
+      (pair) => Array.isArray(pair) && pair[1] !== undefined && pair[1] !== null && String(pair[1]).trim() !== ""
+    );
+    const dataHasContent = hasMeaningfulValue(data);
+
+    if (validPairs.length === 0 && bodyNodes.length === 0 && !dataHasContent) {
       const p = document.createElement("p");
       p.className = "hint";
       p.style.margin = "0";
-      p.textContent = "暂无数据（车型可能不支持或接口未返回）。";
+      p.textContent = emptyNote || "暂无数据（车型可能不支持或接口未返回）。";
       card.append(p);
       return card;
     }
 
-    if (Array.isArray(summaryPairs) && summaryPairs.length > 0) {
+    if (validPairs.length > 0) {
       const dl = document.createElement("dl");
       dl.className = "vehicle-kv-grid";
-      for (const [k, v] of summaryPairs) {
-        if (v === undefined || v === null || v === "") continue;
+      for (const [k, v, extraCls] of validPairs) {
         const item = document.createElement("div");
         item.className = "vehicle-kv-item";
         const dt = document.createElement("dt");
         dt.textContent = k;
         const dd = document.createElement("dd");
-        dd.textContent = typeof v === "object" ? JSON.stringify(v).slice(0, 120) : String(v);
+        if (extraCls) dd.className = extraCls;
+        dd.textContent = typeof v === "object" ? JSON.stringify(v).slice(0, 160) : String(v);
         item.append(dt, dd);
         dl.append(item);
       }
-      if (dl.children.length > 0) card.append(dl);
+      card.append(dl);
     }
 
-    const det = document.createElement("details");
-    det.className = "ext-json-details";
-    const sum = document.createElement("summary");
-    sum.textContent = "查看完整字段 JSON";
-    const pre = document.createElement("pre");
-    pre.className = "ext-json-pre";
-    pre.textContent = JSON.stringify(data, null, 2).slice(0, 12000);
-    det.append(sum, pre);
-    card.append(det);
+    for (const node of bodyNodes) {
+      card.append(node);
+    }
+
+    if (dataHasContent) {
+      const det = document.createElement("details");
+      det.className = "ext-json-details";
+      const sum = document.createElement("summary");
+      sum.textContent = jsonSummaryLabel;
+      const pre = document.createElement("pre");
+      pre.className = "ext-json-pre";
+      const fullText = JSON.stringify(data, null, 2);
+      const limit = 16000;
+      pre.textContent = fullText.length > limit
+        ? `${fullText.slice(0, limit)}\n…（已截断显示，完整共 ${fullText.length} 字符）`
+        : fullText;
+      det.append(sum, pre);
+      card.append(det);
+    }
     return card;
   }
 
-  function renderChargingExtendedPanel(container, charging) {
+  function renderRankingsCard(container, rankings, epStatuses = {}) {
+    if (!container) return;
+    container.replaceChildren();
+    const cleaned = rankings && typeof rankings === "object" ? rankings : null;
+    const summary = [];
+    if (cleaned) {
+      if (hasMeaningfulValue(cleaned.mileage)) summary.push(["里程排行", cleaned.mileage]);
+      if (hasMeaningfulValue(cleaned.fuel_consumption)) summary.push(["油耗排行", cleaned.fuel_consumption]);
+      if (hasMeaningfulValue(cleaned.electricity_consumption)) summary.push(["电耗排行", cleaned.electricity_consumption]);
+    }
+    const emptyNote = summarizeEndpointErrors(epStatuses, [
+      "gric_rank_mileage",
+      "gric_rank_fuel",
+      "gric_rank_electricity",
+    ]);
+    if (!hasMeaningfulValue(cleaned) && !emptyNote) {
+      container.hidden = true;
+      return;
+    }
+    container.hidden = false;
+    container.append(createExtJsonCard("能耗与里程排行", cleaned, summary, { emptyNote }));
+  }
+
+  function renderChargingExtendedPanel(container, charging, epStatuses = {}) {
     if (!container) return;
     container.replaceChildren();
     if (!charging || typeof charging !== "object") {
@@ -1436,31 +1637,123 @@
     const compactObj = (obj) => {
       const out = {};
       for (const [k, v] of Object.entries(obj)) {
-        if (v !== undefined && v !== null && v !== "") out[k] = v;
+        if (hasMeaningfulValue(v)) out[k] = v;
       }
       return Object.keys(out).length > 0 ? out : null;
     };
+
+    const socPairs = [
+      ["目标充电 SOC", formatSocTargetPct(soc) || "未设置", "tnum"],
+      ["目标 SOC 更新时间", soc && typeof soc === "object" ? formatCompactDateTime(soc.socTime) : "", "tnum"],
+      ["放电截止 SOC", formatSocTargetPct(dischargeSoc) || "未设置", "tnum"],
+      ["放电阈值更新时间", dischargeSoc && typeof dischargeSoc === "object" ? formatCompactDateTime(dischargeSoc.socTime) : "", "tnum"],
+    ];
+
+    const cp = charging.charging_plan ?? charging.charging_plans;
+    const oncePlan = charging.once_charging_plan ?? charging.once_plan;
+    const bc = charging.booking_charge;
     const chargePlanCombined = compactObj({
-      charging_plan: charging.charging_plan ?? charging.charging_plans,
-      once_charging_plan: charging.once_charging_plan ?? charging.once_plan,
-      booking_charge: charging.booking_charge,
+      charging_plan: cp,
+      once_charging_plan: oncePlan,
+      booking_charge: bc,
     });
+    const chargePlanPairs = [];
+    const chargeBodyNodes = [];
+    if (cp && typeof cp === "object") {
+      const cmdLabel = cp.command === "start" ? "已启用" : cp.command === "stop" ? "已关闭" : (cp.command || "");
+      chargePlanPairs.push(["定时充电状态", cmdLabel]);
+      if (cp.startTime && cp.endTime) {
+        chargePlanPairs.push(["充电时段", `${cp.startTime} ~ ${cp.endTime}`, "tnum"]);
+      }
+      if (cp.scheduledTime) chargePlanPairs.push(["预约时间", cp.scheduledTime, "tnum"]);
+      if (Array.isArray(cp.scheduleList)) {
+        chargePlanPairs.push(["周期日程数", `${cp.scheduleList.length} 条`, "tnum"]);
+      }
+    }
+    if (bc && typeof bc === "object") {
+      if (typeof bc.priorityToSoc === "boolean") {
+        chargePlanPairs.push(["优先充至目标 SOC", fmtBoolZh(bc.priorityToSoc)]);
+      }
+      const slots = Array.isArray(bc.settings) ? bc.settings : [];
+      const slotList = makeExtScrollList(slots, (slot) => {
+        if (!slot || typeof slot !== "object") return null;
+        const enabled = Number(slot.sts) === 1 || slot.sts === true;
+        return makeExtListItem(
+          `预约槽 #${slot.id ?? "--"}`,
+          `${slot.startTime || "--"} ~ ${slot.endTime || "--"}`,
+          "",
+          [{ text: enabled ? "启用" : "未启用", cls: enabled ? "pill-success" : "" }]
+        );
+      });
+      if (slotList) chargeBodyNodes.push(slotList);
+    }
+
+    const tp = charging.travel_plan;
+    const vtm = charging.booking_vtm;
     const travelCombined = compactObj({
-      travel_plan: charging.travel_plan,
-      booking_vtm: charging.booking_vtm,
+      travel_plan: tp,
+      booking_vtm: vtm,
     });
+    const travelPairs = [];
+    const travelBodyNodes = [];
+    if (tp && typeof tp === "object") {
+      const cmdLabel = tp.command === "start" ? "已启用" : tp.command === "stop" ? "已关闭" : (tp.command || "");
+      travelPairs.push(["出行计划状态", cmdLabel]);
+      if (tp.ac !== undefined && tp.ac !== "") {
+        travelPairs.push(["预调空调", String(tp.ac) === "true" ? "开启" : "关闭"]);
+      }
+      if (tp.btActive !== undefined && tp.btActive !== "") {
+        travelPairs.push(["电池预热", String(tp.btActive) === "true" ? "开启" : "关闭"]);
+      }
+      if (tp.scheduledTime) travelPairs.push(["单次预约时间", tp.scheduledTime, "tnum"]);
+      const schedules = Array.isArray(tp.scheduleList) ? tp.scheduleList : [];
+      if (schedules.length > 0) {
+        const badgeRow = document.createElement("div");
+        badgeRow.className = "badge-row";
+        for (const sc of schedules) {
+          if (!sc || typeof sc !== "object") continue;
+          const active = String(sc.timerActivation) === "1" || sc.timerActivation === true;
+          const pill = document.createElement("span");
+          pill.className = `pill tnum ${active ? "pill-success" : ""}`.trim();
+          pill.textContent = `${formatWeekdayZh(sc.day)} ${sc.startTime || "--"}${active ? "（已启用）" : "（停用）"}`;
+          badgeRow.append(pill);
+        }
+        if (badgeRow.children.length > 0) travelBodyNodes.push(badgeRow);
+      }
+    }
+
     grid.append(
-      createExtJsonCard("目标 SOC 与放电阈值", { target_soc: soc, discharge_soc: dischargeSoc }, [
-        ["目标充电 SOC", soc !== undefined && soc !== null ? (typeof soc === "object" ? (soc.soc ?? soc.targetSoc ?? JSON.stringify(soc)) : `${soc}%`) : null],
-        ["放电截止 SOC", dischargeSoc !== undefined && dischargeSoc !== null ? (typeof dischargeSoc === "object" ? (dischargeSoc.soc ?? dischargeSoc.dischargeSoc ?? JSON.stringify(dischargeSoc)) : `${dischargeSoc}%`) : null],
-      ]),
-      createExtJsonCard("充电计划与预约", chargePlanCombined, []),
-      createExtJsonCard("出行计划与 VTM 预约", travelCombined, [])
+      createExtJsonCard(
+        "目标 SOC 与放电阈值",
+        compactObj({ target_soc: soc, discharge_soc: dischargeSoc }),
+        socPairs,
+        {
+          emptyNote: summarizeEndpointErrors(epStatuses, [
+            "gric_charge_latest_soc",
+            "gric_charge_latest_discharge_soc",
+          ]),
+        }
+      ),
+      createExtJsonCard("充电计划与预约", chargePlanCombined, chargePlanPairs, {
+        bodyNodes: chargeBodyNodes,
+        emptyNote: summarizeEndpointErrors(epStatuses, [
+          "gric_charge_plan_new",
+          "gric_charge_once_plan",
+          "gric_charge_booking",
+        ]),
+      }),
+      createExtJsonCard("出行计划与 VTM 预约", travelCombined, travelPairs, {
+        bodyNodes: travelBodyNodes,
+        emptyNote: summarizeEndpointErrors(epStatuses, [
+          "gric_charge_travel_plan",
+          "gric_charge_booking_vtm",
+        ]),
+      })
     );
     container.append(grid);
   }
 
-  function renderGuardExtendedPanel(container, gricExt) {
+  function renderGuardExtendedPanel(container, gricExt, epStatuses = {}) {
     if (!container) return;
     container.replaceChildren();
     if (!gricExt || typeof gricExt !== "object") {
@@ -1469,30 +1762,418 @@
     }
     const grid = document.createElement("div");
     grid.className = "vehicle-grid";
+
+    // 1. 电源模式与桌面组件
+    const pm = gricExt.power_mode;
+    const ws = gricExt.widget_status;
+    const pmPairs = [];
+    if (hasMeaningfulValue(pm)) {
+      pmPairs.push(["电源模式", typeof pm === "object" ? (pm.powerMode ?? JSON.stringify(pm)) : String(pm)]);
+    }
+    if (ws && typeof ws === "object") {
+      for (const [k, v] of Object.entries(ws).slice(0, 4)) {
+        if (hasMeaningfulValue(v) && typeof v !== "object") pmPairs.push([k, String(v)]);
+      }
+    }
+
+    // 2. 车机流量信息
+    const flow = gricExt.flow;
+    const flowPairs = [];
+    if (flow && typeof flow === "object") {
+      if (flow.remainFlow !== undefined && flow.remainFlow !== "") flowPairs.push(["剩余流量", String(flow.remainFlow), "tnum"]);
+      if (flow.totalFlow !== undefined && flow.totalFlow !== "") flowPairs.push(["总流量", String(flow.totalFlow), "tnum"]);
+      if (flow.usedFlow !== undefined && flow.usedFlow !== "") flowPairs.push(["已用流量", String(flow.usedFlow), "tnum"]);
+      if (flow.remainMb !== undefined && flow.remainMb !== "") flowPairs.push(["剩余流量", `${flow.remainMb} MB`, "tnum"]);
+      if (Array.isArray(flow.listFlow)) flowPairs.push(["流量包数", `${flow.listFlow.length} 个`, "tnum"]);
+    }
+
+    // 3. OTA 车机版本与检测
+    const ota = gricExt.ota && typeof gricExt.ota === "object" ? gricExt.ota : null;
+    const otaVer = ota && ota.version && typeof ota.version === "object" ? ota.version : null;
+    const otaApp = ota && ota.check_app && typeof ota.check_app === "object" ? ota.check_app : null;
+    const otaSet = ota && ota.setting && typeof ota.setting === "object" ? ota.setting : null;
+    const otaPairs = [];
+    const otaBodyNodes = [];
+    if (otaVer) {
+      const curVer = otaVer.currentVehicleVersion?.displayVersion || otaVer.currentVersion || "";
+      const tgtVer = otaVer.targetVehicleVersion?.displayVersion || "";
+      if (curVer) otaPairs.push(["当前车机版本", curVer, "mono"]);
+      if (tgtVer) otaPairs.push(["目标版本", tgtVer, "mono"]);
+      if (otaVer.hasNewAssignment === true) otaPairs.push(["新版本检测", "发现新版本"]);
+      else if (otaVer.hasNewAssignment === false) otaPairs.push(["新版本检测", "已是最新"]);
+      if (otaVer.synchronizeStatus) otaPairs.push(["云端同步状态", String(otaVer.synchronizeStatus)]);
+      const notes = otaVer.currentVehicleVersion?.bssPackageReleaseNotes;
+      if (Array.isArray(notes) && notes.length > 0) {
+        const picked =
+          notes.find((n) => n && /cn-GB|zh-CN|zh/i.test(String(n.language || ""))) ||
+          notes.find((n) => n && String(n.language || "").toLowerCase() === "default") ||
+          notes[0];
+        const noteText = picked && (picked.releaseNote || picked.note || picked.content || picked.text || "");
+        if (noteText) {
+          const det = document.createElement("details");
+          det.className = "ext-json-details";
+          const sum = document.createElement("summary");
+          sum.textContent = "查看当前版本更新说明";
+          const pre = document.createElement("pre");
+          pre.className = "ext-json-pre";
+          pre.textContent = String(noteText).slice(0, 8000);
+          det.append(sum, pre);
+          otaBodyNodes.push(det);
+        }
+      }
+    }
+    if (otaSet) {
+      if (typeof otaSet.autoDownload === "boolean") otaPairs.push(["自动下载", fmtBoolZh(otaSet.autoDownload)]);
+      if (typeof otaSet.autoInstallation === "boolean") {
+        const instVal = otaSet.autoInstallation
+          ? (otaSet.autoInstallationTime ? `开启（${otaSet.autoInstallationTime}）` : "开启")
+          : "关闭";
+        otaPairs.push(["自动安装", instVal]);
+      }
+      if (typeof otaSet.autoSync === "boolean") otaPairs.push(["自动同步", fmtBoolZh(otaSet.autoSync)]);
+      if (typeof otaSet.nightInstallation === "boolean") otaPairs.push(["夜间安装", fmtBoolZh(otaSet.nightInstallation)]);
+    }
+    const appSupport = otaApp?.isSupportApp ?? otaSet?.isSupportApp;
+    if (typeof appSupport === "boolean") {
+      otaPairs.push(["App 远程 OTA", fmtBoolZh(appSupport)]);
+    }
+
+    // 4. 车联消息列表
+    const cm = gricExt.car_messages;
+    const cmList = extractExtArray(cm);
+    const cmPairs = [];
+    const cmBodyNodes = [];
+    if (cm && typeof cm === "object" && (cm.total !== undefined || cmList.length > 0)) {
+      const totalCnt = cm.total ?? cmList.length;
+      const unreadCnt = cmList.filter((m) => m && m.read === false).length;
+      cmPairs.push(["消息总数", `${totalCnt} 条`, "tnum"]);
+      cmPairs.push(["本页加载", `${cmList.length} 条`, "tnum"]);
+      cmPairs.push(["本页未读", `${unreadCnt} 条`, "tnum"]);
+      const scroll = makeExtScrollList(cmList.slice(0, 40), (m) => {
+        if (!m || typeof m !== "object") return null;
+        const pills = [];
+        if (m.messageType) pills.push({ text: String(m.messageType), cls: "pill-brand" });
+        if (m.read === false) pills.push({ text: "未读", cls: "pill-warning" });
+        else if (m.read === true) pills.push({ text: "已读" });
+        return makeExtListItem(
+          m.title || "车联消息",
+          formatCompactDateTime(m.messageTimeStamp || m.createTime || m.sendTime),
+          m.content ? String(m.content).slice(0, 300) : "",
+          pills
+        );
+      });
+      if (scroll) cmBodyNodes.push(scroll);
+    }
+
+    // 5. 哨兵模式照片 / 录像
+    const sentinel = gricExt.sentinel && typeof gricExt.sentinel === "object" ? gricExt.sentinel : null;
+    const sPhotos = sentinel ? extractExtArray(sentinel.photos) : [];
+    const sFiles = sentinel ? extractExtArray(sentinel.files) : [];
+    const sPairs = [];
+    const sBodyNodes = [];
+    if (sPhotos.length > 0 || sFiles.length > 0) {
+      sPairs.push(["照片数", `${sPhotos.length} 张`, "tnum"]);
+      sPairs.push(["录像文件数", `${sFiles.length} 个`, "tnum"]);
+      const merged = [...sPhotos.slice(0, 20), ...sFiles.slice(0, 20)];
+      const scroll = makeExtScrollList(merged, (it) => {
+        if (!it || typeof it !== "object") return null;
+        return makeExtListItem(
+          it.fileName || it.eventType || it.name || "哨兵记录",
+          formatCompactDateTime(it.createTime || it.eventTime || it.timestamp),
+          "",
+          it.type ? [{ text: String(it.type) }] : []
+        );
+      });
+      if (scroll) sBodyNodes.push(scroll);
+    }
+
+    // 6. 电子围栏列表
+    const fences = gricExt.fences;
+    const fenceList = extractExtArray(fences);
+    const fPairs = [];
+    const fBodyNodes = [];
+    if (fenceList.length > 0) {
+      fPairs.push(["围栏数量", `${fenceList.length} 个`, "tnum"]);
+      const scroll = makeExtScrollList(fenceList.slice(0, 30), (fc) => {
+        if (!fc || typeof fc !== "object") return null;
+        const on = fc.enable === true || fc.enable === 1 || fc.status === 1;
+        return makeExtListItem(
+          fc.name || fc.centerName || "电子围栏",
+          [
+            fc.centerName && fc.centerName !== fc.name ? fc.centerName : "",
+            fc.radius !== undefined ? `半径 ${fc.radius} m` : "",
+          ].filter(Boolean).join(" · "),
+          "",
+          fc.enable !== undefined || fc.status !== undefined
+            ? [{ text: on ? "已启用" : "未启用", cls: on ? "pill-success" : "" }]
+            : []
+        );
+      });
+      if (scroll) fBodyNodes.push(scroll);
+    }
+
+    // 7. 车辆能力集与权限
+    const caps = gricExt.capabilities;
+    const perms = gricExt.permissions;
+    const capPairs = [];
+    const capBodyNodes = [];
+    if (caps && typeof caps === "object") {
+      const capCount = Array.isArray(caps) ? caps.length : Object.keys(caps).length;
+      capPairs.push(["已启用能力总数", `${capCount} 项`, "tnum"]);
+      if (!Array.isArray(caps)) {
+        if (caps.C_ZAF_9) {
+          const rangeText = String(caps.C_ZAF_9).replace(",", " ~ ");
+          capPairs.push(["空调温度区间", `${rangeText} °C`, "tnum"]);
+        }
+        if (caps.T_DK_1 !== undefined && caps.T_DK_1 !== "") {
+          capPairs.push(["数字钥匙额度", `${caps.T_DK_1} 把`, "tnum"]);
+        }
+        if (caps.S_SHARE_1 !== undefined && caps.S_SHARE_1 !== "") {
+          capPairs.push(["车辆分享额度", `${caps.S_SHARE_1} 次`, "tnum"]);
+        }
+        if (caps.V_OTA_1 !== undefined && caps.V_OTA_1 !== "") {
+          capPairs.push(["支持 OTA", String(caps.V_OTA_1).toUpperCase() === "Y" ? "支持" : String(caps.V_OTA_1)]);
+        }
+        if (caps.V_LOCATION_1 !== undefined && caps.V_LOCATION_1 !== "") {
+          capPairs.push(["支持车联定位", String(caps.V_LOCATION_1).toUpperCase() === "Y" ? "支持" : String(caps.V_LOCATION_1)]);
+        }
+      }
+    }
+    const permArr = Array.isArray(perms) ? perms : [];
+    if (permArr.length > 0) {
+      const permLabels = {
+        "digital-key": "数字钥匙",
+        "remote-control": "远程车控",
+        "view-vehicle-location": "查看车辆位置",
+      };
+      const badgeRow = document.createElement("div");
+      badgeRow.className = "badge-row";
+      for (const p of permArr) {
+        const key = String(p || "");
+        if (!key) continue;
+        const badge = document.createElement("span");
+        badge.className = "pill pill-brand";
+        badge.textContent = permLabels[key] ? `${permLabels[key]} (${key})` : key;
+        badgeRow.append(badge);
+      }
+      if (badgeRow.children.length > 0) capBodyNodes.push(badgeRow);
+    }
+
     grid.append(
-      createExtJsonCard("电源模式与桌面组件", { power_mode: gricExt.power_mode, widget_status: gricExt.widget_status }),
-      createExtJsonCard("车机流量信息", gricExt.flow),
-      createExtJsonCard("OTA 车机版本与检测", gricExt.ota),
-      createExtJsonCard("车联消息列表", gricExt.car_messages),
-      createExtJsonCard("哨兵模式照片 / 录像", gricExt.sentinel),
-      createExtJsonCard("电子围栏列表", gricExt.fences),
-      createExtJsonCard("车辆能力集与权限", { capabilities: gricExt.capabilities, permissions: gricExt.permissions })
+      createExtJsonCard(
+        "电源模式与桌面组件",
+        hasMeaningfulValue({ power_mode: pm, widget_status: ws }) ? { power_mode: pm, widget_status: ws } : null,
+        pmPairs,
+        { emptyNote: summarizeEndpointErrors(epStatuses, ["gric_power_mode", "gric_widget_status"]) }
+      ),
+      createExtJsonCard("车机流量信息", hasMeaningfulValue(flow) ? flow : null, flowPairs, {
+        emptyNote: summarizeEndpointErrors(epStatuses, ["gric_flow"]) || "暂无数据（当前车型未返回车机流量包）。",
+      }),
+      createExtJsonCard("OTA 车机版本与检测", hasMeaningfulValue(ota) ? ota : null, otaPairs, {
+        bodyNodes: otaBodyNodes,
+        emptyNote: summarizeEndpointErrors(epStatuses, ["gric_ota_version", "gric_ota_check_app", "gric_ota_setting"]),
+      }),
+      createExtJsonCard("车联消息列表", hasMeaningfulValue(cm) ? cm : null, cmPairs, {
+        bodyNodes: cmBodyNodes,
+        emptyNote: summarizeEndpointErrors(epStatuses, ["gric_car_message_list"]),
+      }),
+      createExtJsonCard("哨兵模式照片 / 录像", hasMeaningfulValue(sentinel) ? sentinel : null, sPairs, {
+        bodyNodes: sBodyNodes,
+        emptyNote: summarizeEndpointErrors(epStatuses, ["gric_sentinel_photos", "gric_sentinel_files"]),
+      }),
+      createExtJsonCard("电子围栏列表", hasMeaningfulValue(fences) ? fences : null, fPairs, {
+        bodyNodes: fBodyNodes,
+        emptyNote: summarizeEndpointErrors(epStatuses, ["gric_fences"]),
+      }),
+      createExtJsonCard(
+        "车辆能力集与权限",
+        hasMeaningfulValue({ capabilities: caps, permissions: perms }) ? { capabilities: caps, permissions: perms } : null,
+        capPairs,
+        {
+          bodyNodes: capBodyNodes,
+          emptyNote: summarizeEndpointErrors(epStatuses, ["gric_capabilities", "gric_permissions"]),
+        }
+      )
     );
     container.append(grid);
   }
 
-  function renderCabinExtendedPanel(container, gricExt, extDirect) {
+  function renderCabinExtendedPanel(container, gricExt, extDirect, epStatuses = {}) {
     if (!container) return;
     container.replaceChildren();
     const grid = document.createElement("div");
     grid.className = "vehicle-grid";
+
+    // 1. 座舱舒适（过滤空冷暖箱骨架）
+    const rawCabin = gricExt && gricExt.cabin && typeof gricExt.cabin === "object" ? gricExt.cabin : null;
+    const cabinClean = {};
+    if (rawCabin) {
+      for (const [k, v] of Object.entries(rawCabin)) {
+        if (k === "fridge" && isEmptyFridgeSkeleton(v)) continue;
+        if (hasMeaningfulValue(v)) cabinClean[k] = v;
+      }
+    }
+    const cabinHasData = Object.keys(cabinClean).length > 0;
+    const cabinPairs = [];
+    if (cabinHasData) {
+      if (cabinClean.climate_schedules !== undefined) {
+        const arr = extractExtArray(cabinClean.climate_schedules);
+        cabinPairs.push(["空调预约数", `${arr.length} 条`, "tnum"]);
+      }
+      if (cabinClean.smart_temp !== undefined) cabinPairs.push(["智能温控", cabinClean.smart_temp]);
+      if (cabinClean.temperature_pattern !== undefined) cabinPairs.push(["温控模式", cabinClean.temperature_pattern]);
+      if (cabinClean.fragrance !== undefined) cabinPairs.push(["香氛状态", cabinClean.fragrance]);
+      if (cabinClean.fridge !== undefined) cabinPairs.push(["车载冷暖箱", cabinClean.fridge]);
+      if (cabinClean.freezer !== undefined) cabinPairs.push(["冷冻箱", cabinClean.freezer]);
+      if (cabinClean.oxygen_supply !== undefined) cabinPairs.push(["供氧状态", cabinClean.oxygen_supply]);
+      if (cabinClean.ai_climate !== undefined) cabinPairs.push(["AI 空调", cabinClean.ai_climate]);
+    }
+
+    // 2. 数字钥匙
+    const dk = gricExt && gricExt.digital_keys && typeof gricExt.digital_keys === "object" ? gricExt.digital_keys : null;
+    const dkbsList = dk ? extractExtArray(dk.dkbs_keys) : [];
+    const cccList = dk ? extractExtArray(dk.ccc_keys, "shareDigitalKeyList") : [];
+    const bksList = dk ? extractExtArray(dk.bks_keys) : [];
+    const slotsRaw = dk ? dk.remaining_slots : null;
+    const slotsVal = slotsRaw && typeof slotsRaw === "object"
+      ? (slotsRaw.remainingSlotQuantity ?? slotsRaw.remaining ?? null)
+      : slotsRaw;
+    const dkPairs = [];
+    const dkBodyNodes = [];
+    if (dkHasAny(dkbsList, cccList, bksList, slotsVal)) {
+      if (dkbsList.length > 0) dkPairs.push(["DKBS 钥匙数", `${dkbsList.length} 把`, "tnum"]);
+      if (cccList.length > 0) dkPairs.push(["CCC 钥匙数", `${cccList.length} 把`, "tnum"]);
+      if (bksList.length > 0) dkPairs.push(["BKS 钥匙数", `${bksList.length} 把`, "tnum"]);
+      if (slotsVal !== null && slotsVal !== undefined && slotsVal !== "") {
+        dkPairs.push(["剩余钥匙槽位", `${slotsVal} 个`, "tnum"]);
+      }
+      const allKeys = [...dkbsList, ...cccList, ...bksList].slice(0, 30);
+      const scroll = makeExtScrollList(allKeys, (k) => {
+        if (!k || typeof k !== "object") return null;
+        return makeExtListItem(
+          k.name || k.keyName || k.nickName || k.deviceName || k.keyId || k.dkId || "数字钥匙",
+          formatCompactDateTime(k.createTime || k.updateTime),
+          "",
+          k.dkStatus !== undefined || k.status !== undefined
+            ? [{ text: String(k.dkStatus ?? k.status) }]
+            : []
+        );
+      });
+      if (scroll) dkBodyNodes.push(scroll);
+    }
+
+    // 3. 车辆授权分享与历史
+    const vs = gricExt && gricExt.vehicle_shares && typeof gricExt.vehicle_shares === "object" ? gricExt.vehicle_shares : null;
+    const shareList = vs ? extractExtArray(vs.share_list) : [];
+    const shareHist = vs ? extractExtArray(vs.share_histories) : [];
+    const shareCount = vs && vs.share_count !== null && vs.share_count !== undefined
+      ? (typeof vs.share_count === "object" ? (vs.share_count.count ?? vs.share_count.total ?? vs.share_count) : vs.share_count)
+      : null;
+    const sharePairs = [];
+    const shareBodyNodes = [];
+    if (shareCount !== null || shareList.length > 0 || shareHist.length > 0) {
+      if (shareCount !== null && shareCount !== "") sharePairs.push(["当前有效分享数", `${shareCount} 人`, "tnum"]);
+      if (shareList.length > 0) sharePairs.push(["分享列表", `${shareList.length} 条`, "tnum"]);
+      if (shareHist.length > 0) sharePairs.push(["历史分享", `${shareHist.length} 条`, "tnum"]);
+      const mergedShares = [...shareList, ...shareHist].slice(0, 30);
+      const scroll = makeExtScrollList(mergedShares, (sh) => {
+        if (!sh || typeof sh !== "object") return null;
+        return makeExtListItem(
+          sh.toUserName || sh.userName || sh.toUserPhone || sh.shareId || "车辆分享",
+          [
+            sh.startTime ? `开始 ${formatCompactDateTime(sh.startTime)}` : "",
+            sh.endTime ? `结束 ${formatCompactDateTime(sh.endTime)}` : "",
+          ].filter(Boolean).join(" · "),
+          "",
+          sh.shareStatus !== undefined ? [{ text: String(sh.shareStatus) }] : []
+        );
+      });
+      if (scroll) shareBodyNodes.push(scroll);
+    }
+
+    // 4. 站内消息与经销商档案
+    const directObj = extDirect && typeof extDirect === "object" ? extDirect : null;
+    const simDetail = directObj && directObj.sim_cert_detail && typeof directObj.sim_cert_detail === "object"
+      ? directObj.sim_cert_detail
+      : null;
+    const mallMsgs = directObj ? extractExtArray(directObj.mall_messages) : [];
+    const dealers = directObj ? extractExtArray(directObj.order_dealers) : [];
+    const directPairs = [];
+    const directBodyNodes = [];
+    if (simDetail) {
+      if (simDetail.vehicleName || simDetail.categoryName) {
+        directPairs.push(["实名车型", simDetail.vehicleName || simDetail.categoryName]);
+      }
+      if (simDetail.colorName) directPairs.push(["外观颜色", simDetail.colorName]);
+      if (simDetail.authResult) directPairs.push(["认证结果", simDetail.authResult]);
+      if (simDetail.authDate) directPairs.push(["认证时间", formatCompactDateTime(simDetail.authDate), "tnum"]);
+      if (simDetail.ownerInfo && typeof simDetail.ownerInfo === "object") {
+        if (simDetail.ownerInfo.name) directPairs.push(["实名车主", simDetail.ownerInfo.name]);
+        if (simDetail.ownerInfo.idNo) directPairs.push(["证件号", simDetail.ownerInfo.idNo, "mono"]);
+      }
+    }
+    if (mallMsgs.length > 0) {
+      directPairs.push(["站内消息数", `${mallMsgs.length} 条`, "tnum"]);
+      const scroll = makeExtScrollList(mallMsgs.slice(0, 30), (msg) => {
+        if (!msg || typeof msg !== "object") return null;
+        return makeExtListItem(
+          msg.title || "站内消息",
+          [msg.senderName || "", formatCompactDateTime(msg.sendTime)].filter(Boolean).join(" · "),
+          msg.content ? String(msg.content).slice(0, 300) : ""
+        );
+      });
+      if (scroll) directBodyNodes.push(scroll);
+    }
+    if (dealers.length > 0) {
+      directPairs.push(["关联经销商数", `${dealers.length} 家`, "tnum"]);
+      const dNames = dealers
+        .slice(0, 10)
+        .map((d) => (d && typeof d === "object" ? (d.dealerName || d.name || "") : ""))
+        .filter(Boolean);
+      if (dNames.length > 0) {
+        const note = document.createElement("p");
+        note.className = "ext-card-note";
+        note.textContent = `经销商：${dNames.join("、")}`;
+        directBodyNodes.push(note);
+      }
+    }
+
     grid.append(
-      createExtJsonCard("座舱舒适（空调预约/香氛/冷暖箱/供氧）", gricExt ? gricExt.cabin : null),
-      createExtJsonCard("数字钥匙（蓝牙/NFC/CCC 与余量）", gricExt ? gricExt.digital_keys : null),
-      createExtJsonCard("车辆授权分享与历史", gricExt ? gricExt.vehicle_shares : null),
-      createExtJsonCard("站内消息与经销商档案", extDirect || null)
+      createExtJsonCard("座舱舒适（空调预约/香氛/冷暖箱/供氧）", cabinHasData ? cabinClean : null, cabinPairs, {
+        emptyNote: "当前车型未配备或暂无座舱舒适扩展数据（香氛 / 冷暖箱 / 供氧 / AI 空调）。",
+      }),
+      createExtJsonCard("数字钥匙（蓝牙/NFC/CCC 与余量）", hasMeaningfulValue(dk) ? dk : null, dkPairs, {
+        bodyNodes: dkBodyNodes,
+        emptyNote: summarizeEndpointErrors(epStatuses, [
+          "gric_dkbs_key_list",
+          "gric_dkbs_ccc_key_list",
+          "gric_dkbs_remaining_slots",
+          "gric_bks_key_list",
+        ]),
+      }),
+      createExtJsonCard("车辆授权分享与历史", hasMeaningfulValue(vs) ? vs : null, sharePairs, {
+        bodyNodes: shareBodyNodes,
+        emptyNote: summarizeEndpointErrors(epStatuses, [
+          "gric_share_count",
+          "gric_share_list",
+          "gric_share_histories",
+        ]),
+      }),
+      createExtJsonCard("站内消息与经销商档案", hasMeaningfulValue(directObj) ? directObj : null, directPairs, {
+        bodyNodes: directBodyNodes,
+        emptyNote: summarizeEndpointErrors(epStatuses, [
+          "sim_cert_record_detail",
+          "mall_message_paging",
+          "order_dealer_list",
+        ]),
+      })
     );
     container.append(grid);
+  }
+
+  function dkHasAny(dkbsList, cccList, bksList, slotsVal) {
+    return dkbsList.length > 0 || cccList.length > 0 || bksList.length > 0
+      || (slotsVal !== null && slotsVal !== undefined && slotsVal !== "");
   }
 
   function activateVehicleTab(tabId) {
@@ -1546,17 +2227,8 @@
 
     // Rankings (from snapshot or response)
     const rankings = res.rankings || state.account?.vehicle_snapshot?.gric?.extended?.rankings || null;
-    if (rankingsWrap) {
-      rankingsWrap.replaceChildren();
-      if (rankings && typeof rankings === "object" && Object.keys(rankings).length > 0) {
-        rankingsWrap.hidden = false;
-        rankingsWrap.append(
-          createExtJsonCard("能耗与里程排行", rankings)
-        );
-      } else {
-        rankingsWrap.hidden = true;
-      }
-    }
+    const epStatuses = state.account?.vehicle_snapshot?.endpoint_statuses || {};
+    renderRankingsCard(rankingsWrap, rankings, epStatuses);
 
     listWrap.replaceChildren();
     for (const trip of trips) {

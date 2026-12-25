@@ -2506,6 +2506,29 @@ dialog.sheet-dialog[open] {
   gap: 0.55rem;
 }
 
+.ext-scroll-list {
+  display: grid;
+  gap: 0.5rem;
+  max-block-size: 320px;
+  overflow-y: auto;
+  padding-inline-end: 0.2rem;
+}
+
+.ext-item-body {
+  margin: 0.25rem 0 0;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ext-card-note {
+  margin: 0.35rem 0 0;
+  font-size: 0.78rem;
+  color: var(--text-subtle);
+}
+
 .ext-item {
   padding: 0.65rem 0.82rem;
   border-radius: var(--radius-xs);

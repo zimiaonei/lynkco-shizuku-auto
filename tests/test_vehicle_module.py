@@ -594,9 +594,9 @@ class TestVehicleModule(unittest.TestCase):
                 return _mock_resp({"code": "0", "data": [{"bksId": "B1"}]})
             if url.endswith("/ms-tsp-user-vehicle/api/v1.0/vehicle-shares/owner/share-count"):
                 return _mock_resp({"code": "0", "data": 1})
-            if url.endswith("/ms-tsp-user-vehicle/api/v1.0/vehicle-shares/owner/share-list"):
+            if "/ms-tsp-user-vehicle/api/v1.0/vehicle-shares/owner/share-list" in url:
                 return _mock_resp({"code": "0", "data": {"list": [{"shareId": "S1"}]}})
-            if url.endswith("/ms-tsp-user-vehicle/api/v1.0/vehicle-shares/owner/share-histories"):
+            if "/ms-tsp-user-vehicle/api/v1.0/vehicle-shares/owner/share-histories" in url:
                 return _mock_resp({"code": "0", "data": {"list": []}})
             # Rankings
             if url.endswith("/ms-vehicle-trail/api/v1.0/rank/getMileage"):
@@ -1399,6 +1399,259 @@ class TestVehicleModule(unittest.TestCase):
         self.assertFalse(res["endpoint_statuses"]["gric_vehicle_detail"]["ok"])
         self.assertFalse(res["endpoint_statuses"]["gric_vehicle_status"]["ok"])
         self.assertFalse(res["endpoint_statuses"]["gric_message_count"]["ok"])
+
+    def test_request_read_flexible_flips_on_json_method_not_supported_200_and_500(self) -> None:
+        future_exp = int(time.time()) + 86400
+        cached_jwt = _make_fake_jwt(future_exp)
+
+        # HTTP 200 wrapped GRIC 500 JSON (GET -> POST)
+        seen_get_to_post: list[tuple[str, str, str]] = []
+        sess1 = MagicMock()
+
+        def _req1(method, url, **kwargs):
+            body_txt = (kwargs.get("data") or b"").decode("utf-8") if kwargs.get("data") else ""
+            seen_get_to_post.append((method, url, body_txt))
+            if method == "GET":
+                return _mock_resp({"code": "500", "message": "Http Method Not Supported"}, status_code=200)
+            return _mock_resp({"code": "0", "data": {"flipped": "post"}})
+
+        sess1.request.side_effect = _req1
+        c1 = vehicle.GricTelematicsClient(
+            authorization=cached_jwt,
+            gric_secret=self.gric_secret,
+            device_id=self.device_id,
+            session=sess1,
+        )
+        r1 = c1.request_read_flexible(
+            "/ms-test/api/v1.0/a",
+            preferred_method="GET",
+            query="current=1&size=10",
+            fallback_body='{"current":1,"size":10}',
+        )
+        self.assertEqual(r1["data"], {"flipped": "post"})
+        self.assertEqual([x[0] for x in seen_get_to_post], ["GET", "POST"])
+        self.assertEqual(seen_get_to_post[1][2], '{"current":1,"size":10}')
+
+        # HTTP 500 wrapped GRIC 500 JSON (POST -> GET)
+        seen_post_to_get: list[tuple[str, str, str]] = []
+        sess2 = MagicMock()
+
+        def _req2(method, url, **kwargs):
+            body_txt = (kwargs.get("data") or b"").decode("utf-8") if kwargs.get("data") else ""
+            seen_post_to_get.append((method, url, body_txt))
+            if method == "POST":
+                return _mock_resp({"code": "500", "msg": "Http Method Not Supported"}, status_code=500)
+            return _mock_resp({"code": "0", "data": {"flipped": "get"}})
+
+        sess2.request.side_effect = _req2
+        c2 = vehicle.GricTelematicsClient(
+            authorization=cached_jwt,
+            gric_secret=self.gric_secret,
+            device_id=self.device_id,
+            session=sess2,
+        )
+        r2 = c2.request_read_flexible(
+            "/ms-test/api/v1.0/b",
+            preferred_method="POST",
+            body='{"current":2,"size":5}',
+            fallback_query="current=2&size=5",
+        )
+        self.assertEqual(r2["data"], {"flipped": "get"})
+        self.assertEqual([x[0] for x in seen_post_to_get], ["POST", "GET"])
+        self.assertTrue(seen_post_to_get[1][1].endswith("?current=2&size=5"))
+        self.assertEqual(seen_post_to_get[1][2], "")
+
+        # Native client _read_signed_flexible also flips on JSON Method Not Allowed
+        native_methods: list[str] = []
+        sess3 = MagicMock()
+
+        def _req3(method, url, **kwargs):
+            native_methods.append(method)
+            if method == "POST":
+                return _mock_resp({"code": "500", "message": "Http Method Not Supported"}, status_code=200)
+            return _mock_resp({"code": "success", "data": {"ok": True}})
+
+        sess3.request.side_effect = _req3
+        nc = vehicle.LynkCoProfileVehicleClient(
+            self.token, session=sess3, device_id=self.device_id, secrets=self.secrets
+        )
+        r3 = nc.get_hcharger_records(page_num=1, page_size=10)
+        self.assertTrue(vehicle.is_api_ok(r3))
+        self.assertEqual(native_methods, ["POST", "GET"])
+
+    def test_corrected_gric_methods_and_mybatis_plus_pagination(self) -> None:
+        future_exp = int(time.time()) + 86400
+        cached_jwt = _make_fake_jwt(future_exp)
+        captured: list[tuple[str, str, dict | None]] = []
+        sess = MagicMock()
+
+        def _req(method, url, **kwargs):
+            raw = kwargs.get("data")
+            parsed = json.loads(raw.decode("utf-8")) if raw else None
+            captured.append((method, url, parsed))
+            return _mock_resp({"code": "0", "data": {}})
+
+        sess.request.side_effect = _req
+        client = vehicle.GricTelematicsClient(
+            authorization=cached_jwt,
+            gric_secret=self.gric_secret,
+            device_id=self.device_id,
+            session=sess,
+        )
+        expected_dev = vehicle._normalize_gric_device_id(self.device_id)
+
+        client.get_journal_log_on_off()
+        client.get_driving_trips(page_num=3, page_size=15)
+        client.get_sentinel_photos(page_num=2, page_size=10)
+        client.get_sentinel_files(page_num=2, page_size=10)
+        client.get_fences(page_num=1, page_size=25)
+        client.get_dkbs_key_list()
+        client.get_dkbs_ccc_key_list()
+        client.get_vehicle_share_count()
+        client.get_vehicle_share_list(page_num=2, page_size=12)
+        client.get_vehicle_share_histories(page_num=4, page_size=8)
+
+        by_idx = captured
+        self.assertEqual(len(by_idx), 10)
+        self.assertEqual(by_idx[0][0], "POST")
+        self.assertTrue(by_idx[0][1].endswith(vehicle.EP_GRIC_JOURNAL_LOG_ON_OFF))
+        self.assertEqual(by_idx[0][2], {})
+
+        self.assertEqual(by_idx[1][0], "POST")
+        self.assertTrue(by_idx[1][1].endswith(vehicle.EP_GRIC_TRIP_LIST))
+        self.assertEqual(by_idx[1][2], {"current": 3, "size": 15})
+
+        for idx, ep in ((2, vehicle.EP_GRIC_SENTINEL_PHOTOS), (3, vehicle.EP_GRIC_SENTINEL_FILES)):
+            self.assertEqual(by_idx[idx][0], "POST")
+            self.assertTrue(by_idx[idx][1].endswith(ep))
+            self.assertEqual(by_idx[idx][2], {"current": 2, "size": 10, "pageNum": 2, "pageSize": 10})
+
+        self.assertEqual(by_idx[4][0], "POST")
+        self.assertTrue(by_idx[4][1].endswith(vehicle.EP_GRIC_FENCE_PAGE))
+        self.assertEqual(by_idx[4][2], {"current": 1, "size": 25, "pageNum": 1, "pageSize": 25})
+
+        for idx, ep in ((5, vehicle.EP_GRIC_DKBS_KEY_LIST), (6, vehicle.EP_GRIC_DKBS_CCC_KEY_LIST)):
+            self.assertEqual(by_idx[idx][0], "POST")
+            self.assertTrue(by_idx[idx][1].endswith(ep))
+            self.assertEqual(by_idx[idx][2], {"deviceId": expected_dev})
+
+        self.assertEqual(by_idx[7][0], "POST")
+        self.assertTrue(by_idx[7][1].endswith(vehicle.EP_GRIC_SHARE_COUNT))
+        self.assertEqual(by_idx[7][2], {})
+
+        self.assertEqual(by_idx[8][0], "GET")
+        self.assertTrue(by_idx[8][1].endswith(f"{vehicle.EP_GRIC_SHARE_LIST}?current=2&size=12"))
+        self.assertIsNone(by_idx[8][2])
+
+        self.assertEqual(by_idx[9][0], "GET")
+        self.assertTrue(by_idx[9][1].endswith(f"{vehicle.EP_GRIC_SHARE_HISTORIES}?current=4&size=8"))
+        self.assertIsNone(by_idx[9][2])
+
+        # Verify GET fallback for get_driving_trips uses current & size
+        fallback_calls: list[tuple[str, str]] = []
+        sess_fb = MagicMock()
+
+        def _req_fb(method, url, **kwargs):
+            fallback_calls.append((method, url))
+            if method == "POST":
+                return _mock_resp({"code": "500", "message": "Http Method Not Supported"}, status_code=200)
+            return _mock_resp({"code": "0", "data": {"list": []}})
+
+        sess_fb.request.side_effect = _req_fb
+        c_fb = vehicle.GricTelematicsClient(
+            authorization=cached_jwt,
+            gric_secret=self.gric_secret,
+            device_id=self.device_id,
+            session=sess_fb,
+        )
+        c_fb.get_driving_trips(page_num=2, page_size=7)
+        self.assertEqual(fallback_calls[0][0], "POST")
+        self.assertEqual(fallback_calls[1][0], "GET")
+        self.assertTrue(fallback_calls[1][1].endswith("?current=2&size=7"))
+
+    def test_fetch_charging_records_sends_time_window_and_falls_back_to_hcharger(self) -> None:
+        raw_vin = "L6T79999X9P222333"
+        ref_ts = 1798200000.0
+        future_exp = int(ref_ts) + 86400 * 5
+        cached_jwt = _make_fake_jwt(future_exp)
+        seen_gric_body: dict = {}
+        seen_hcharger_body: dict = {}
+        sess = MagicMock()
+
+        def _req(method, url, **kwargs):
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({
+                    "code": "0",
+                    "data": [{"vin": raw_vin, "seriesCode": "L743", "defaultCarFlag": True}],
+                })
+            if vehicle.EP_GRIC_CHARGE_RECORD_QUERY in url:
+                seen_gric_body.update(json.loads((kwargs.get("data") or b"{}").decode("utf-8")))
+                return _mock_resp({"code": "00A01", "message": "404 Not Found"})
+            if url.endswith(vehicle.EP_HCHARGER_MY_RECORDS):
+                seen_hcharger_body.update(json.loads((kwargs.get("data") or b"{}").decode("utf-8")))
+                return _mock_resp({
+                    "code": "success",
+                    "data": {"total": 1, "list": [{"orderId": "HC_01", "chargePower": 31.2}]},
+                })
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        sess.request.side_effect = _req
+        res = vehicle.fetch_gric_charging_records(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            page_num=2,
+            page_size=15,
+            session=sess,
+            now_ts=ref_ts,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["source"], "lynkco_hcharger")
+        self.assertEqual(res["total"], 1)
+        self.assertEqual(res["records"][0]["orderId"], "HC_01")
+        expected_end = int(ref_ts * 1000)
+        expected_start = expected_end - 180 * 86400 * 1000
+        self.assertEqual(seen_gric_body["startTimeStart"], expected_start)
+        self.assertEqual(seen_gric_body["startTimeEnd"], expected_end)
+        self.assertEqual(seen_gric_body["current"], 2)
+        self.assertEqual(seen_gric_body["size"], 15)
+        self.assertEqual(seen_gric_body["pageNum"], 2)
+        self.assertEqual(seen_gric_body["pageSize"], 15)
+        self.assertEqual(seen_hcharger_body, {"pageNum": 2, "pageSize": 15, "current": 2, "size": 15})
+
+        # Both GRIC and native fallback failing -> clean combined error
+        sess_fail = MagicMock()
+
+        def _req_fail(method, url, **kwargs):
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({
+                    "code": "0",
+                    "data": [{"vin": raw_vin, "seriesCode": "L743", "defaultCarFlag": True}],
+                })
+            if vehicle.EP_GRIC_CHARGE_RECORD_QUERY in url:
+                return _mock_resp({"code": "00A01", "message": "404 Not Found"})
+            if url.endswith(vehicle.EP_HCHARGER_MY_RECORDS):
+                return _mock_resp({"code": "500", "message": "native unavailable"})
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        sess_fail.request.side_effect = _req_fail
+        res_fail = vehicle.fetch_gric_charging_records(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            session=sess_fail,
+            now_ts=ref_ts,
+        )
+        self.assertFalse(res_fail["ok"])
+        self.assertIn("00A01", res_fail["message"])
+        self.assertIn("native unavailable", res_fail["message"])
+        self.assertEqual(res_fail["records"], [])
 
 
 if __name__ == "__main__":

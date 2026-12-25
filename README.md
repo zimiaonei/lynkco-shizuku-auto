@@ -22,8 +22,8 @@
 | **Android · 直连协议**（备用机推荐） | 安卓备用机 / 无需常驻官方 App | **会单设备互踢** | **无**（免 Shizuku / 免微信 / 免亮屏） | 精确闹钟后台秒级静默执行 | 免微信转发直拿分享分、一键提密钥 + 内置滑块登录、被顶告警防惊扰 |
 | **iOS · Scriptable 脚本**（iOS 免费主推） | 所有 iPhone 车主（无代理也能用） | **会单设备互踢** | 免费 Scriptable + 系统「快捷指令」 | 「快捷指令」锁屏静默自动执行 | 完全免费、永不掉签、不占 VPN、桌面小组件、8 路国内镜像自更 |
 | **iOS · 小火箭 / Loon / Surge / Stash / 圈X** | 已安装主流代理客户端的 iPhone | **会单设备互踢** | 对应代理客户端 | Loon/Surge/Stash/圈X 原生 Cron；小火箭配快捷指令 | 内置 `http://lynkco.auto/` 图形控制台 + 可选 MITM 捕获 + 无损迁移 |
-| **轻云签 CloudCheck · Windows 独立窗口 `.exe`**（电脑零配置推荐） | Windows 10/11 个人电脑 / 家庭局域网主机 | **会单设备互踢** | **无**（Edge WebView2 原生窗口，双击即用） | 系统托盘常驻 + 免 UAC 开机静默自启 | 独立应用窗口、静默启动/关闭最小化到托盘、重复双击唤醒、局域网热切换 |
-| **轻云签 CloudCheck · Web 服务端**（个人 / 家庭组推荐） | 自有云服务器 / VPS / NAS / 本地 Linux 虚拟机或 WSL2 | **会单设备互踢** | Docker 或 Ubuntu `systemd` 一键脚本 | 东八区错峰后台调度 + 全局熔断保护 | 零支付纯净开源、20 位 Ed25519 加密邀请码、AES-256-GCM 加密、无明文手机号、一键物理销毁 |
+| **轻云签 CloudCheck · Windows 独立窗口 `.exe`**（电脑零配置推荐） | Windows 10/11 个人电脑 / 家庭局域网主机 | **会单设备互踢** | **无**（Edge WebView2 原生窗口，双击即用） | 系统托盘常驻 + 免 UAC 开机静默自启 | 独立窗口、7 路多镜像 OTA、售后免费券自动领、X25519 零知识车联保险库、行车能耗图表、可选远程车控（默认关闭）与局域网热切换 |
+| **轻云签 CloudCheck · Web 服务端**（个人 / 家庭组推荐） | 自有云服务器 / VPS / NAS / 本地 Linux 虚拟机或 WSL2 | **会单设备互踢** | Docker（GHCR 或源码）或 Ubuntu `systemd` | 东八区错峰后台调度 + 全局熔断保护 | 零支付开源、Ed25519 邀请码、AES-256-GCM + X25519 零知识保险库、只读 Docker 一键热更、GHCR 多架构镜像、可选远程车控与预约出行（默认关闭） |
 
 ### 隐私与安全架构（本地客户端 vs. 开源自部署 Web 服务端）
 
@@ -215,6 +215,12 @@
   ① 确认代理开关已开且模块已启用，Safari 地址栏必须是纯 `http://lynkco.auto/`（不能写 `https://`）；② 若领克 App 证书绑定导致无法 MITM，无需抓包，直接改用免费 Scriptable 内置「一键获取签名密钥 + 短信滑块登录」全闭环跑通。
 - **Q8（签到后提示的 Co 积分和领克 App 差一点，或收不到 Bark 推送）**
   ① 领克服务端分享积分存在数秒入账延迟，双端均已内置延迟复查（默认 `5` 秒，可在设置调大至 `8~10` 秒）；② 使用 Bark 推送时优先保持默认 `GET` 方式，核对 Bark Key 无多余斜杠或空格并在设置页点「测试」验证连通。
+- **Q9（轻云签如何解锁 GRIC 实时车况与远程车控？）**
+  ① 实时车况与行程轨迹需在 `/admin#gric` 通过 L2 一键自动回收或 L1 免 PAT 密文粘贴安全提取 `gricSecret`（全程 X25519 加密信封零明文）；② 远程车控与预约出行**默认关闭**，需管理员在 `/admin` 开启全站总开关，且用户本人在前台完成 50 秒强制风险免责阅读倒计时与二次确认后方可启用。
+- **Q10（为何管理员在后台看不到用户车况/轨迹/控车记录，或短信找回密码后历史车况需重拉？）**
+  轻云签采用每用户独立 `X25519 + AES-256-GCM` 零知识加密保险库，私钥仅由用户本人登录口令包裹，管理员即使持有服务器数据库与 `SERVER_MASTER_KEY` 也无法查看或解密；通过短信找回重设密码后会安全轮换新密钥对并清空旧保险库密文，重新刷新车辆数据即可恢复。
+- **Q11（只读加固 Docker 容器如何在 `/admin` 一键在线热更新？）**
+  `v1.1.7+` 内置零依赖启动解析器 `scripts/server/docker_boot.py` 与轻量 Supervisor `scripts/server/docker_entrypoint.sh`，无需挂载 `docker.sock` 即可在 `read_only: true` 容器内校验 SHA-256、TarSlip 白名单、`requirements-server.txt` 依赖一致性并在线热备 SQLite 后平滑重启（新版本 20 秒内异常退出自动回滚）；升级基础镜像（如拉取新版 GHCR 镜像）至相同或更高版本后会自动退役旧覆写层。
 
 ---
 
@@ -223,7 +229,7 @@
 除独立 App 与 iOS 套件外，本仓库同时保留面向 PC / Android Termux 脱机环境的 Python 自动化链路：
 
 - **UI 控件树自动化（`src/ui_auto/`）**：基于 ADB + `uiautomator2` + `lxml`，支持 `--dry-run` 红框预演、`--check-device` 只读巡检、`--skip-if-done` 当日防重与 mDNS 无线调试端口自动发现。
-- **协议 API 自动化（`src/lynkco/`）**：支持本地交互登录、`workspace/state.json` 原子持久化防回退、每日签到、文章分享与多渠道通知，支持 `--dry-run` 零外网预演与 `--status-only` 只读查验。
+- **协议 API 自动化（`src/lynkco/`）**：支持本地交互登录、`workspace/state.json` 原子持久化防回退、每日签到、文章分享、售后服务免费券只读巡检/领取（`coupon.py`）、车辆档案与 GRIC 车联只读采集（`vehicle.py`）与多渠道通知，均支持 `--dry-run` 零外网预演。
 - **定时与部署脚本（`scripts/`）**：提供 Windows 计划任务注册/卸载与 Pixel/Termux 一键打包部署脚本（均支持 `-Preview` 预演）。
 
 ```bash
@@ -244,15 +250,17 @@ python -m src.ui_auto.runner --skip-if-done
 python -m src.lynkco.daily_tasks --dry-run
 python -m src.lynkco.daily_tasks --status-only
 python -m src.lynkco.daily_tasks
+python -m src.lynkco.coupon --dry-run
+python -m src.lynkco.vehicle --dry-run
 ```
 
 ---
 
 ## 轻云签 CloudCheck · 开源自部署 Web 服务端（Docker / Linux 虚拟机 / WSL2）
 
-面向个人与家庭组自用的无商业化/无支付开源 Web 服务端（`server/`），提供全新灰白极简云端控制台与蓝色双线云签品牌图标，支持**自助极验滑块登录 / 迁移 JSON 导入 / 实时分步诊断日志与倒计时 / 多渠道推送 / 物理销毁**与**零明文 `/admin` 管理后台（一键 CDN 提密钥 / 20 位 Ed25519 加密邀请码签发与验签 / 全局熔断恢复 / 运维告警）**。完整教程、Nginx HTTPS 反代模板与虚拟机配置请见 **[`docs/SERVER_DEPLOY.md`](docs/SERVER_DEPLOY.md)**。
+面向个人与家庭组自用的无商业化/无支付开源 Web 服务端（`server/`），提供灰白极简云端控制台与蓝色双线云签品牌图标，支持**自助极验滑块登录 / 迁移 JSON 导入 / 实时分步诊断日志与倒计时 / 售后服务免费券自动领取 / 全量车联与原生 SVG 行车能耗图表 / 每用户 X25519 零知识加密保险库 / 默认关闭的管理员总控远程车控与预约出行 / 多渠道推送 / 物理销毁**，以及**零明文 `/admin` 管理后台（一键 CDN 提密钥 / GRIC 云端零明文提取 `#gric` / 7 路多镜像在线 OTA 与只读 Docker 一键热更 / 20 位 Ed25519 加密邀请码签发与验签 / 全局熔断恢复 / 运维告警）**。完整教程、Nginx HTTPS 反代模板与虚拟机配置请见 **[`docs/SERVER_DEPLOY.md`](docs/SERVER_DEPLOY.md)**。
 
-### 方式一：Docker Compose（云服务器 / VPS / NAS）
+### 方式一：Docker Compose（GHCR 极速部署 / 源码构建）
 
 ```bash
 # 1. 复制容器环境变量模板并生成强随机主密钥与管理令牌（.env.server 已被 .gitignore 忽略）
@@ -260,12 +268,18 @@ cp .env.server.example .env.server
 # 使用 openssl rand -base64 32 生成 SERVER_MASTER_KEY
 # 使用 openssl rand -hex 24    生成 SERVER_ADMIN_TOKEN
 
-# 2. 创建持久化目录、授予容器非 root 用户（UID 10001）写权限并构建启动容器（默认仅监听 127.0.0.1:8100）
+# 2. 创建持久化目录并授予容器非 root 用户（UID 10001）写权限（默认仅监听 127.0.0.1:8100）
 mkdir -p data && chmod 700 data
 chown -R 10001:10001 data
+
+# 3A. 方案 A（推荐免编译）：使用 GHCR 预构建多架构镜像（linux/amd64, linux/arm64）
+docker compose -f deploy/docker/docker-compose.ghcr.yml pull
+docker compose -f deploy/docker/docker-compose.ghcr.yml up -d
+
+# 3B. 方案 B：本地源码构建启动（国内服务器可附加 PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/）
 docker compose up -d --build
 
-# 3. 检查健康状态并登录 /admin 一键从官方 CDN 提取应用签名密钥
+# 4. 检查健康状态并登录 /admin 一键提取应用签名密钥（v1.1.7+ 只读容器支持 /admin 一键热更新与异常自动回滚）
 curl -s http://127.0.0.1:8100/api/health
 ```
 
@@ -284,11 +298,11 @@ INSTALL_DIR=/opt/cloudcheck sudo -E bash scripts/vm/setup_linux_vm.sh
 
 ### 方式三：Windows 独立窗口版（`.exe` · Edge WebView2 + 托盘常驻）
 
-面向不想安装 Python / Docker / WSL2 的 Windows 10/11 用户，提供原生 **Edge WebView2** 独立桌面窗口 + 系统托盘常驻便携版：[`CloudCheck-win-v1.1.4-win64.exe`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.4/CloudCheck-win-v1.1.4-win64.exe)（国内直连：[腾讯 CNB Release](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.4/CloudCheck-win-v1.1.4-win64.exe) ｜ `32,443,485` 字节 ｜ SHA-256：`3a87d4af726f0a5c64149e79a3696f325cc81be6158a2d8f71807876b495dd97` ｜ [Release 页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.4)）。双击即打开 `1180×780` 独立应用窗口，自动生成 `.env.server`、静默提取官方 CDN 签名密钥并持久化会话到 `data/webview_data`；托盘支持开机静默自启（`--silent`）、启动时静默到托盘、关闭窗口最小化到托盘、重复双击唤醒已隐藏窗口、局域网/家庭组访问热切换与 7 路多镜像应用内在线 OTA。
+面向不想安装 Python / Docker / WSL2 的 Windows 10/11 用户，提供原生 **Edge WebView2** 独立桌面窗口 + 系统托盘常驻便携版：[`CloudCheck-win-v1.1.15-win64.exe`](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.15/CloudCheck-win-v1.1.15-win64.exe)（国内直连：[腾讯 CNB Release](https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.15/CloudCheck-win-v1.1.15-win64.exe) ｜ `32,629,685` 字节 ｜ SHA-256：`8a5e446d41de73b526583e3db9dccfc2b56cce0c8ff844d46aea9f5a1ec91e4c` ｜ [Release 页](https://github.com/zimiaonei/lynkco-shizuku-auto/releases/tag/win-v1.1.15)）。双击即打开 `1180×780` 独立应用窗口，自动生成 `.env.server`、静默提取官方 CDN 签名密钥并持久化会话到 `data/webview_data`；托盘支持开机静默自启（`--silent`）、启动时静默到托盘、关闭窗口最小化到托盘、重复双击唤醒已隐藏窗口、`/admin#gric` 密钥提取快捷入口与完成提醒、局域网/家庭组访问热切换与 7 路多镜像应用内在线 OTA。
 
 - **本机一键源码打包（含 `--check-runtime` 与真机 `.exe` 烟测）**：
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.4 -TagName win-v1.1.4
+powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Version 1.1.15 -TagName win-v1.1.15
 # 国内网络加速安装打包依赖：附加 -PipIndexUrl https://mirrors.aliyun.com/pypi/simple/
 ```
 
@@ -300,7 +314,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Versio
 请帮我一键部署并配置开源项目「轻云签 · CloudCheck」（https://github.com/zimiaonei/lynkco-shizuku-auto.git ）的个人/家庭组 Web 服务端，全程遵循安全红线，完成后输出脱敏验收结果。
 
 ### 我的部署参数（执行前按需修改）
-- 部署方式：`Docker Compose`（可选：`Docker Compose` / `Linux 虚拟机 systemd` / `Windows WSL2 Ubuntu`）
+- 部署方式：`Docker Compose (GHCR 预构建镜像)`（可选：`Docker Compose GHCR 预构建镜像` / `Docker Compose 源码构建` / `Linux 虚拟机 systemd` / `Windows WSL2 Ubuntu`）
 - 目标主机与目录：本机或 SSH 别名 `<host>`，安装目录 `/opt/cloudcheck`（端口 `8100`）
 - 对外访问地址：`http://127.0.0.1:8100`（若配置公网域名 HTTPS，改为 `https://your.domain.com` 并注明启用 Nginx + Certbot）
 - 运行模式 `RUN_MODE`：`self_hosted`（公网多用户可改为 `public`）
@@ -311,7 +325,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Versio
   - 是否配置管理员运维告警（Bark / 飞书 / 钉钉 / 企微 Webhook）：`否`（若需配置请提示我单独安全填入，勿写进公开记录）
 
 ### 执行步骤要求
-1. **拉取代码并先读真实模板**：克隆或更新仓库（`git clone https://github.com/zimiaonei/lynkco-shizuku-auto.git` 或 `git pull --ff-only`），先阅读仓内真实配置与脚本：`docker-compose.yml`、`.env.server.example`、`deploy/nginx/lynkco-web.conf.example`、`deploy/systemd/cloudcheck.service.example`、`scripts/vm/setup_linux_vm.sh`、`scripts/vm/setup_wsl_from_windows.ps1` 与 `docs/SERVER_DEPLOY.md`，严禁凭记忆猜参数。
+1. **拉取代码并先读真实模板**：克隆或更新仓库（`git clone https://github.com/zimiaonei/lynkco-shizuku-auto.git` 或 `git pull --ff-only`），先阅读仓内真实配置与脚本：`docker-compose.yml`、`deploy/docker/docker-compose.ghcr.yml`、`.env.server.example`、`deploy/nginx/lynkco-web.conf.example`、`deploy/systemd/cloudcheck.service.example`、`scripts/vm/setup_linux_vm.sh`、`scripts/vm/setup_wsl_from_windows.ps1` 与 `docs/SERVER_DEPLOY.md`，严禁凭记忆猜参数。
 2. **安全生成或保留环境文件 `.env.server`**：
    - 若目录已有 `.env.server`，**严禁覆盖或重置**（`SERVER_MASTER_KEY` 丢失会导致数据库密文永久不可解密）。
    - 若不存在，从 `.env.server.example` 复制创建，使用 `openssl rand -base64 32` 生成 `SERVER_MASTER_KEY`、使用 `openssl rand -hex 24` 生成 `SERVER_ADMIN_TOKEN`，并设置 `chmod 600 .env.server`。
@@ -333,6 +347,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_exe.ps1 -Versio
 - **严禁**在回复、终端日志或文件中明文打印 `SERVER_MASTER_KEY`、`SERVER_ADMIN_TOKEN`、用户 Token、`INVITE_ED25519_PRIVATE_KEY`、Bark Key 或 Webhook URL；仅提示我本机查看 `.env.server` 的路径。
 - **严禁**把 `.env`、`.env.server`、`data/`、`backups/` 纳入 Git 跟踪或推送至远端仓库。
 - **严禁**未经确认删除已有数据库或覆盖现有 `.env.server`；升级前务必先做 SQLite 热备份。
+- **严禁**未经我明确指令擅自开启 `/admin` 中的「全站远程车控总开关」、绕过 50 秒风险免责门禁，或在日志/回复中泄露 `gricSecret` 与车辆敏感凭据。
 ```
 
 ---
@@ -464,43 +479,50 @@ python -m unittest discover -s tests -p "test_*.py" -v
 ### Web 服务端离线测试（Python 3.12+）
 ```bash
 pip install -r requirements-server.txt httpx
-python -m compileall -q src server tests
+python -m compileall -q src server scripts/ota scripts/server tests
 python -m unittest discover -s server/tests -p "test_*.py" -v
-python -m unittest tests.test_keyvault tests.test_protocol_reentrant -v
+python -m unittest tests.test_aftersale_coupon tests.test_ota_scripts tests.test_vehicle_module tests.test_gric_extract -v
 ```
 
 ### 目录结构
 
 ```text
 .
-├── .github/workflows/       # Android OTA、iOS 镜像同步与 Windows EXE 自动发布工作流
+├── .github/workflows/       # Android/Server/Windows OTA、GHCR 多架构镜像、iOS 镜像同步与云端 X25519 gricSecret 提取工作流
 ├── android/                 # Android 独立双模式 APK（Kotlin + Jetpack Compose + ML Kit OCR + OTA）
 │   └── update-manifest.json # Android 在线 OTA 版本与校验清单
 ├── ios/                     # iOS 零编译跨宿主套件（Scriptable / 小火箭 / Loon / Surge / Stash / 圈X）
 │   ├── dist/                # 零依赖构建产物与 8 路更新清单（update-manifest.json）
 │   └── modules/             # 各代理客户端一键订阅模块与 BoxJS 订阅
-├── server/                  # 轻云签 CloudCheck 开源自部署 Web 服务端（FastAPI + SQLite WAL + AES-256-GCM）
-│   ├── desktop_win.py       # Windows 64 位无黑框系统托盘桌面版入口
+├── server/                  # 轻云签 CloudCheck 开源自部署 Web 服务端（FastAPI + SQLite WAL + AES-256-GCM + X25519 保险库）
+│   ├── desktop_win.py       # Windows 64 位原生 Edge WebView2 独立窗口与托盘入口
 │   ├── invite_crypto.py     # 20 位 Ed25519 + 秒级时间戳 SIV 加密邀请码引擎
+│   ├── legal.py             # 合规声明与 50 秒强制远程车控免责条款定义
+│   ├── version.py           # 服务端统一版本号定义
+│   ├── update-manifest.json # 服务端在线 OTA 版本与校验清单
 │   ├── routers/             # 公开健康检查、认证登录、个人面板与零明文 /admin 路由
-│   ├── services/            # 加密账号、CDN 提密钥、调度熔断与管理员运维告警服务
-│   ├── static/              # 原生无框架灰白极简控制台前端（/ 与 /admin、favicon.svg）
-│   └── tests/               # Web 服务端全离线单元测试套件
+│   ├── services/            # 加密账号、CDN 提密钥、ota_service、gric_extract、调度熔断与管理员运维告警服务
+│   ├── static/              # 原生无框架灰白极简控制台前端（/ 与 /admin、favicon.svg、SVG 能耗图表）
+│   └── tests/               # Web 服务端全离线单元测试套件（含 X25519 保险库、远程车控、OTA 等）
 ├── deploy/
+│   ├── docker/              # GHCR 预构建多架构镜像加固编排模板（docker-compose.ghcr.yml）
 │   ├── nginx/               # 通用 Nginx HTTPS 反向代理配置模板（lynkco-web.conf.example）
 │   ├── systemd/             # Linux 虚拟机 / WSL2 systemd 服务模板（cloudcheck.service.example）
-│   └── windows/             # Windows 桌面版图标资源（cloudcheck.ico / cloudcheck_tray.png）
+│   └── windows/             # Windows 桌面版图标资源与 update-manifest.json OTA 清单
 ├── docs/                    # 部署教程（SERVER_DEPLOY.md）、设计文档与实现计划
 ├── scripts/
-│   ├── android/             # OTA 清单生成与 CNB Release 发布脚本
+│   ├── android/             # Android OTA 清单生成与 CNB Release 发布脚本
+│   ├── ota/                 # 跨端确定性打包、OTA 清单生成与 CNB Release 发布脚本
+│   ├── server/              # 只读 Docker 热更引导（docker_boot.py / docker_entrypoint.sh）、upgrade 脚本与 CLI
+│   ├── tools/               # 云端 X25519 密文提取工具（extract_gric_secret.py）
 │   ├── termux/              # Termux 脱机部署与定时调度脚本
 │   ├── vm/                  # Linux 虚拟机与 Windows WSL2 一键部署脚本
 │   ├── windows/             # Windows 图标生成与 PyInstaller 一键打包烟测脚本
 │   └── *.ps1                # Windows 计划任务注册/卸载脚本
 ├── src/
-│   ├── lynkco/              # Python 协议 API 签到、分享与多渠道通知模块
+│   ├── lynkco/              # Python 协议 API 签到、分享、售后券（coupon.py）、车辆/GRIC 车联（vehicle.py）与通知模块
 │   └── ui_auto/             # ADB + uiautomator2 纯控件树 UI 自动化模块
-├── tests/                   # 全离线 Python 单元测试套件（含密钥解析与可重入客户端校验）
+├── tests/                   # 全离线 Python 单元测试套件（含密钥解析、售后券、OTA、GRIC 与车控单测）
 ├── Dockerfile               # Python 3.12 non-root 只读容器构建文件
 ├── docker-compose.yml       # 安全加固容器编排（read_only + cap_drop ALL + ./data 持久化）
 ├── .env.example             # 本地脚本环境变量配置模板
@@ -544,6 +566,9 @@ python -m unittest tests.test_keyvault tests.test_protocol_reentrant -v
    - Kotlin / AndroidX / Jetpack Compose / OkHttp（Apache License 2.0）
    - Shizuku API（Apache License 2.0）
    - Google ML Kit Chinese Text Recognition（Google APIs Terms of Service）
+   - FastAPI / Starlette / Pydantic / Uvicorn（MIT / BSD License）
+   - cryptography（Apache License 2.0 / BSD License）
+   - pywebview / pystray / Pillow（BSD / LGPL / HPND License）
 4. **问题反馈建议**：如遇新机型适配、领克 App 改版或使用疑问，建议先在 Android「记录」页或 iOS Scriptable 菜单生成脱敏诊断报告，确认不含敏感凭据后再通过 GitHub Issue 反馈。
 
 ---

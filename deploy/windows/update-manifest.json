@@ -1,27 +1,27 @@
 {
   "schemaVersion": 1,
   "target": "windows_desktop",
-  "version": "1.1.12",
-  "tag": "win-v1.1.12",
-  "publishedAtIso": "2026-12-25T14:15:55Z",
-  "releaseNotes": "fix(v1.1.12): fix GRIC query signature sorting, avgSpeed rounding, and seat/steering heat fallbacks",
-  "artifactFile": "CloudCheck-win-v1.1.12-win64.exe",
-  "sha256": "9073a3c4e0b73a0944049442a2e15e37a5a0584b091ef95797ba61d01e625573",
-  "bytes": 32564655,
+  "version": "1.1.13",
+  "tag": "win-v1.1.13",
+  "publishedAtIso": "2026-12-25T14:41:31Z",
+  "releaseNotes": "fix(v1.1.13): normalize GRIC milli-arcsecond GPS trackpoints and fix ZAF S0 / RCE conditioner seat & steering heat",
+  "artifactFile": "CloudCheck-win-v1.1.13-win64.exe",
+  "sha256": "9737c3677332751b6d5282e4107b769c56fdb1368ea2b11827261192d244cdfe",
+  "bytes": 32564728,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.12/CloudCheck-win-v1.1.12-win64.exe"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.13/CloudCheck-win-v1.1.13-win64.exe"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.12/CloudCheck-win-v1.1.12-win64.exe"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.13/CloudCheck-win-v1.1.13-win64.exe"
     }
   ],
   "minOs": "Windows 10 x64",
-  "exeFile": "CloudCheck-win-v1.1.12-win64.exe"
+  "exeFile": "CloudCheck-win-v1.1.13-win64.exe"
 }

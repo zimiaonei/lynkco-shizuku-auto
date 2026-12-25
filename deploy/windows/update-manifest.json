@@ -1,27 +1,27 @@
 {
   "schemaVersion": 1,
   "target": "windows_desktop",
-  "version": "1.1.8",
-  "tag": "win-v1.1.8",
-  "publishedAtIso": "2026-12-25T12:47:49Z",
-  "releaseNotes": "fix(v1.1.8): fix GRIC method-mismatch/pagination/hcharger fallback and overhaul extended vehicle UI",
-  "artifactFile": "CloudCheck-win-v1.1.8-win64.exe",
-  "sha256": "a6425c52d3303d732392e5a19ac96a11180b239315012e956c8591da3c8fa946",
-  "bytes": 32554777,
+  "version": "1.1.9",
+  "tag": "win-v1.1.9",
+  "publishedAtIso": "2026-12-25T13:02:38Z",
+  "releaseNotes": "fix(v1.1.9): fix GRIC remote control 1000N001 payload, tripReportTime, and frontend UX bugs",
+  "artifactFile": "CloudCheck-win-v1.1.9-win64.exe",
+  "sha256": "5e32d8cb6c412125c7e03f31092ad88fe941012cec5e64b1bb2d4e4b939cc86d",
+  "bytes": 32556788,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.8/CloudCheck-win-v1.1.8-win64.exe"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.9/CloudCheck-win-v1.1.9-win64.exe"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.8/CloudCheck-win-v1.1.8-win64.exe"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.9/CloudCheck-win-v1.1.9-win64.exe"
     }
   ],
   "minOs": "Windows 10 x64",
-  "exeFile": "CloudCheck-win-v1.1.8-win64.exe"
+  "exeFile": "CloudCheck-win-v1.1.9-win64.exe"
 }

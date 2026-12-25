@@ -1,27 +1,27 @@
 {
   "schemaVersion": 1,
   "target": "windows_desktop",
-  "version": "1.1.5",
-  "tag": "win-v1.1.5",
-  "publishedAtIso": "2026-12-24T15:11:12Z",
-  "releaseNotes": "feat(v1.1.5): support dynamic GRIC tspHost/v3 telemetry, auto-polling extractor, and GHCR Docker publish",
-  "artifactFile": "CloudCheck-win-v1.1.5-win64.exe",
-  "sha256": "837aeb8000e270906aa48f0a435f13b90d47d0aa78d280357f045cbbba34cd0f",
-  "bytes": 32454028,
+  "version": "1.1.6",
+  "tag": "win-v1.1.6",
+  "publishedAtIso": "2026-12-25T12:12:05Z",
+  "releaseNotes": "feat(v1.1.6): add full unmasked GRIC telemetry, per-user X25519 vault, and admin-gated remote control",
+  "artifactFile": "CloudCheck-win-v1.1.6-win64.exe",
+  "sha256": "45e6920e1fa559cda8c099e19f8798e6b79bbffd3d2461375006a6bc2ae73897",
+  "bytes": 32538492,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.5/CloudCheck-win-v1.1.5-win64.exe"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.6/CloudCheck-win-v1.1.6-win64.exe"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.5/CloudCheck-win-v1.1.5-win64.exe"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.6/CloudCheck-win-v1.1.6-win64.exe"
     }
   ],
   "minOs": "Windows 10 x64",
-  "exeFile": "CloudCheck-win-v1.1.5-win64.exe"
+  "exeFile": "CloudCheck-win-v1.1.6-win64.exe"
 }

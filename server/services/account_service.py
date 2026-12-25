@@ -20,6 +20,7 @@ from server.config import SHANGHAI_TZ, ServerConfig, now_shanghai
 from server.crypto import (
     USER_VAULT_DATA_PREFIX,
     CryptoBox,
+    UserVaultUnsealer,
     generate_user_vault_keypair,
     seal_user_vault_data,
     unseal_user_vault_data,
@@ -345,6 +346,7 @@ class AccountService:
         row: dict[str, Any],
         *,
         vault_priv_raw: bytes | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
         account_id = str(row["id"])
         notify_cfg = self._decrypt_notify_config(account_id, str(row.get("notify_config_enc") or ""))
@@ -387,13 +389,19 @@ class AccountService:
         uv_prefix = f"{USER_VAULT_DATA_PREFIX}:"
         has_valid_priv = isinstance(vault_priv_raw, (bytes, bytearray)) and len(vault_priv_raw) == 32
         unseal_failed = False
+        unsealer: UserVaultUnsealer | None = None
+        if has_valid_priv and (snap_enc.startswith(uv_prefix) or rc_logs_enc.startswith(uv_prefix)):
+            try:
+                unsealer = UserVaultUnsealer(bytes(vault_priv_raw))
+            except ValueError:
+                unsealer = None
+                unseal_failed = True
 
         vehicle_snapshot: dict[str, Any] | None = None
         if snap_enc.startswith(uv_prefix):
-            if has_valid_priv:
+            if unsealer is not None:
                 try:
-                    plain_snap = unseal_user_vault_data(
-                        bytes(vault_priv_raw),
+                    plain_snap = unsealer.unseal(
                         snap_enc,
                         account_id=account_id,
                         column="vehicle_snapshot_enc",
@@ -420,10 +428,9 @@ class AccountService:
 
         remote_control_logs: list[dict[str, Any]] = []
         if rc_logs_enc.startswith(uv_prefix):
-            if has_valid_priv:
+            if unsealer is not None:
                 try:
-                    plain_logs = unseal_user_vault_data(
-                        bytes(vault_priv_raw),
+                    plain_logs = unsealer.unseal(
                         rc_logs_enc,
                         account_id=account_id,
                         column="remote_control_logs_enc",
@@ -449,10 +456,14 @@ class AccountService:
         vault_enabled = bool(pub_key)
         vault_locked = bool(unseal_failed or not has_valid_priv)
 
-        secrets_status = self.secrets_svc.get_status()
+        if conn is not None:
+            secrets_status = self.secrets_svc.get_status(conn=conn)
+            admin_rc_enabled = self.is_remote_control_admin_enabled(conn=conn)
+        else:
+            with self.db.connect() as c:
+                secrets_status = self.secrets_svc.get_status(conn=c)
+                admin_rc_enabled = self.is_remote_control_admin_enabled(conn=c)
         gric_configured = bool(secrets_status.get("has_gric_secret"))
-
-        admin_rc_enabled = self.is_remote_control_admin_enabled()
         rc_accepted_ver = str(row.get("remote_control_disclaimer_version") or "").strip()
         rc_disclaimer_accepted = rc_accepted_ver == REMOTE_CONTROL_DISCLAIMER_VERSION
         rc_accepted_at = row.get("remote_control_disclaimer_accepted_at")
@@ -561,9 +572,10 @@ class AccountService:
         account_id: str,
         *,
         vault_priv_raw: bytes | None = None,
+        preloaded_row: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """返回用户脱敏仪表盘摘要（绝不含任何 Token、密钥或 Webhook 明文）。"""
-        row = self._require_account(account_id)
+        row = preloaded_row if preloaded_row is not None else self._require_account(account_id)
         return self._build_summary(row, vault_priv_raw=vault_priv_raw)
 
     def accept_legal(

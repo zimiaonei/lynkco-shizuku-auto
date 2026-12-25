@@ -195,48 +195,69 @@ def admin_overview(
     today_prefix = f"{today_cst}%"
 
     with st.db.connect() as conn:
-        total_accounts = int(conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0])
-        max_accounts = st.auth_svc.get_max_accounts(conn=conn)
+        acct_agg = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_accounts,
+                SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS st_active,
+                SUM(CASE WHEN status = 'paused_by_user' THEN 1 ELSE 0 END) AS st_paused_by_user,
+                SUM(CASE WHEN status = 'lynkco_logged_out' THEN 1 ELSE 0 END) AS st_lynkco_logged_out,
+                SUM(CASE WHEN status = 'disabled_by_admin' THEN 1 ELSE 0 END) AS st_disabled_by_admin,
+                SUM(CASE WHEN status = 'auth_invalid' THEN 1 ELSE 0 END) AS st_auth_invalid,
+                SUM(CASE WHEN last_success_date = ? THEN 1 ELSE 0 END) AS today_success,
+                SUM(CASE WHEN last_run_at LIKE ? AND last_run_status = 'partial_failed' THEN 1 ELSE 0 END) AS today_partial_failed,
+                SUM(CASE WHEN last_run_at LIKE ? AND last_run_status = 'failed' THEN 1 ELSE 0 END) AS today_failed
+            FROM accounts
+            """,
+            (today_cst, today_prefix, today_prefix),
+        ).fetchone()
+        total_accounts = int(acct_agg["total_accounts"] or 0)
+        status_counts = {
+            "active": int(acct_agg["st_active"] or 0),
+            "paused_by_user": int(acct_agg["st_paused_by_user"] or 0),
+            "lynkco_logged_out": int(acct_agg["st_lynkco_logged_out"] or 0),
+            "disabled_by_admin": int(acct_agg["st_disabled_by_admin"] or 0),
+            "auth_invalid": int(acct_agg["st_auth_invalid"] or 0),
+        }
+        today_success = int(acct_agg["today_success"] or 0)
+        today_partial_failed = int(acct_agg["today_partial_failed"] or 0)
+        today_failed = int(acct_agg["today_failed"] or 0)
 
-        status_rows = conn.execute(
-            "SELECT status, COUNT(*) AS cnt FROM accounts GROUP BY status"
-        ).fetchall()
-        status_counts = {str(r["status"]): int(r["cnt"]) for r in status_rows}
+        inv_agg = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_invites,
+                SUM(CASE WHEN enabled = 1 AND used_count < max_uses THEN 1 ELSE 0 END) AS active_invites
+            FROM invite_codes
+            """
+        ).fetchone()
+        total_invites = int(inv_agg["total_invites"] or 0)
+        active_invites = int(inv_agg["active_invites"] or 0)
 
-        today_success = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM accounts WHERE last_success_date = ?",
-                (today_cst,),
-            ).fetchone()[0]
+        smap = st.db.get_settings_map(
+            ("max_accounts", "scheduler_paused", "scheduler_pause_reason", "announcement", "remote_control_enabled", "require_invite_code"),
+            conn=conn,
         )
-        today_partial_failed = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM accounts WHERE last_run_at LIKE ? AND last_run_status = 'partial_failed'",
-                (today_prefix,),
-            ).fetchone()[0]
+        raw_max = smap.get("max_accounts", "")
+        try:
+            max_accounts = max(1, int(raw_max)) if raw_max else int(st.config.max_accounts)
+        except ValueError:
+            max_accounts = int(st.config.max_accounts)
+        scheduler_paused = smap.get("scheduler_paused", "0").strip().lower() in ("1", "true", "yes", "on")
+        pause_reason = redact_text(smap.get("scheduler_pause_reason", ""))
+        announcement = smap.get("announcement", "")
+        remote_control_enabled = smap.get("remote_control_enabled", "0").strip().lower() in ("1", "true", "yes", "on")
+        require_invite_code = (
+            True
+            if st.config.run_mode == "public"
+            else (
+                smap["require_invite_code"].strip().lower() in ("1", "true", "yes", "on")
+                if "require_invite_code" in smap
+                else bool(st.config.require_invite_code)
+            )
         )
-        today_failed = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM accounts WHERE last_run_at LIKE ? AND last_run_status = 'failed'",
-                (today_prefix,),
-            ).fetchone()[0]
-        )
-        scheduler_paused = (
-            st.db.get_setting("scheduler_paused", "0", conn=conn).strip().lower()
-            in ("1", "true", "yes", "on")
-        )
-        pause_reason = redact_text(st.db.get_setting("scheduler_pause_reason", "", conn=conn))
-        announcement = st.db.get_setting("announcement", "", conn=conn)
-        remote_control_enabled = (
-            st.db.get_setting("remote_control_enabled", "0", conn=conn).strip().lower()
-            in ("1", "true", "yes", "on")
-        )
-        total_invites = int(conn.execute("SELECT COUNT(*) FROM invite_codes").fetchone()[0])
-        active_invites = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM invite_codes WHERE enabled = 1 AND used_count < max_uses"
-            ).fetchone()[0]
-        )
+        secrets_status = st.secrets_svc.get_status(conn=conn)
+        admin_alert_status = st.admin_alert.get_status(conn=conn)
 
     pub_info = st.invite_crypto.get_public_key_info()
     ota_svc = getattr(st, "ota_svc", None)
@@ -268,17 +289,17 @@ def admin_overview(
             "paused": scheduler_paused,
             "pause_reason": pause_reason,
         },
-        "secrets": st.secrets_svc.get_status(),
+        "secrets": secrets_status,
         "gric_extract": st.gric_extract_svc.get_status(poll=False)
         if getattr(st, "gric_extract_svc", None) is not None
         else None,
         "invite_crypto": pub_info,
-        "admin_alert": st.admin_alert.get_status(),
+        "admin_alert": admin_alert_status,
         "ota": ota_summary,
         "settings": {
             "run_mode": st.config.run_mode,
             "max_accounts": max_accounts,
-            "require_invite_code": st.auth_svc.is_invite_required(),
+            "require_invite_code": require_invite_code,
             "announcement": announcement,
             "allow_custom_time": st.config.run_mode == "self_hosted",
             "remote_control_enabled": remote_control_enabled,

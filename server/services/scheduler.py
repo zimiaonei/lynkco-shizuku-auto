@@ -17,6 +17,7 @@ import inspect
 import json
 import random
 import secrets as std_secrets
+import sqlite3
 from typing import Any, Awaitable, Callable
 import weakref
 
@@ -161,8 +162,8 @@ class StaggeredScheduler:
                 break
             await self._wait_next_poll(interval_sec)
 
-    def _is_paused(self) -> bool:
-        return _is_truthy_setting(self.db.get_setting("scheduler_paused", "0"))
+    def _is_paused(self, *, conn: sqlite3.Connection | None = None) -> bool:
+        return _is_truthy_setting(self.db.get_setting("scheduler_paused", "0", conn=conn))
 
     def _find_due_accounts(
         self,
@@ -170,6 +171,7 @@ class StaggeredScheduler:
         today_cst: str,
         now_ts: int,
         now_minute_cst: int,
+        conn: sqlite3.Connection | None = None,
     ) -> list[tuple[str, str]]:
         """
         查询当前北京时间下待执行账号 `(account_id, trigger_source)`：
@@ -177,18 +179,19 @@ class StaggeredScheduler:
         - 故意忽略 `legal_accepted_version`，确保老用户后台定时不中断（决策 2A）；
         - 当日已安排重试但未到 `retry_after_ts` 时严禁提前重跑；当日重试已耗尽（`retry_date == today_cst` 且 `retry_after_ts IS NULL`）时不再死循环重跑。
         """
-        with self.db.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, assigned_minute_of_day, last_success_date, retry_after_ts, retry_date,
-                       subscription_expires_at
-                FROM accounts
-                WHERE status = 'active'
-                  AND (last_success_date IS NULL OR last_success_date < ?)
-                ORDER BY assigned_minute_of_day ASC, created_at ASC
-                """,
-                (today_cst,),
-            ).fetchall()
+        sql = """
+            SELECT id, assigned_minute_of_day, last_success_date, retry_after_ts, retry_date,
+                   subscription_expires_at
+            FROM accounts
+            WHERE status = 'active'
+              AND (last_success_date IS NULL OR last_success_date < ?)
+            ORDER BY assigned_minute_of_day ASC, created_at ASC
+        """
+        if conn is not None:
+            rows = conn.execute(sql, (today_cst,)).fetchall()
+        else:
+            with self.db.connect() as c:
+                rows = c.execute(sql, (today_cst,)).fetchall()
 
         due_items: list[tuple[str, str]] = []
         enforce_sub = self.config.run_mode == "public"
@@ -224,19 +227,26 @@ class StaggeredScheduler:
 
         return due_items
 
-    def _find_due_coupon_accounts(self, *, now_ts: int) -> list[str]:
+    def _find_due_coupon_accounts(
+        self,
+        *,
+        now_ts: int,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[str]:
         """查询到达售后服务券定期巡检时间的活跃账号 ID 列表。"""
-        with self.db.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, aftersale_coupon_interval_hours, last_coupon_check_at,
-                       aftersale_coupon_state_json, subscription_expires_at
-                FROM accounts
-                WHERE status = 'active'
-                  AND auto_claim_aftersale_coupon = 1
-                ORDER BY created_at ASC
-                """
-            ).fetchall()
+        sql = """
+            SELECT id, aftersale_coupon_interval_hours, last_coupon_check_at,
+                   aftersale_coupon_state_json, subscription_expires_at
+            FROM accounts
+            WHERE status = 'active'
+              AND auto_claim_aftersale_coupon = 1
+            ORDER BY created_at ASC
+        """
+        if conn is not None:
+            rows = conn.execute(sql).fetchall()
+        else:
+            with self.db.connect() as c:
+                rows = c.execute(sql).fetchall()
 
         due_ids: list[str] = []
         enforce_sub = self.config.run_mode == "public"
@@ -290,19 +300,26 @@ class StaggeredScheduler:
 
         return due_ids
 
-    def _find_due_vehicle_accounts(self, *, now_ts: int) -> list[str]:
+    def _find_due_vehicle_accounts(
+        self,
+        *,
+        now_ts: int,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[str]:
         """查询到达车辆与 GRIC 车联参数定时只读刷新时间的活跃账号 ID 列表（零唤醒）。"""
-        with self.db.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, vehicle_refresh_interval_hours, last_vehicle_check_at,
-                       last_vehicle_check_status, subscription_expires_at
-                FROM accounts
-                WHERE status = 'active'
-                  AND auto_refresh_vehicle = 1
-                ORDER BY created_at ASC
-                """
-            ).fetchall()
+        sql = """
+            SELECT id, vehicle_refresh_interval_hours, last_vehicle_check_at,
+                   last_vehicle_check_status, subscription_expires_at
+            FROM accounts
+            WHERE status = 'active'
+              AND auto_refresh_vehicle = 1
+            ORDER BY created_at ASC
+        """
+        if conn is not None:
+            rows = conn.execute(sql).fetchall()
+        else:
+            with self.db.connect() as c:
+                rows = c.execute(sql).fetchall()
 
         due_ids: list[str] = []
         enforce_sub = self.config.run_mode == "public"
@@ -353,22 +370,31 @@ class StaggeredScheduler:
         today_cst: str,
         now_dt: datetime,
         now_ts: int,
+        conn: sqlite3.Connection | None = None,
+        rc_enabled: bool | None = None,
     ) -> list[str]:
         """查询到达云端预约出行冗余执行窗口 [HH:MM, HH:MM+15min] 的活跃账号 ID 列表。"""
-        if not _is_truthy_setting(self.db.get_setting("remote_control_enabled", "0")):
+        enabled_flag = (
+            rc_enabled
+            if rc_enabled is not None
+            else _is_truthy_setting(self.db.get_setting("remote_control_enabled", "0", conn=conn))
+        )
+        if not enabled_flag:
             return []
-        with self.db.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, departure_plan_json, remote_control_disclaimer_version,
-                       subscription_expires_at
-                FROM accounts
-                WHERE status = 'active'
-                  AND remote_control_enabled_by_user = 1
-                  AND departure_plan_json != ''
-                ORDER BY created_at ASC
-                """
-            ).fetchall()
+        sql = """
+            SELECT id, departure_plan_json, remote_control_disclaimer_version,
+                   subscription_expires_at
+            FROM accounts
+            WHERE status = 'active'
+              AND remote_control_enabled_by_user = 1
+              AND departure_plan_json != ''
+            ORDER BY created_at ASC
+        """
+        if conn is not None:
+            rows = conn.execute(sql).fetchall()
+        else:
+            with self.db.connect() as c:
+                rows = c.execute(sql).fetchall()
 
         due_ids: list[str] = []
         enforce_sub = self.config.run_mode == "public"
@@ -466,38 +492,46 @@ class StaggeredScheduler:
             now_ts = int(now_dt.timestamp())
             now_minute_cst = now_dt.hour * 60 + now_dt.minute
 
-            if self._is_paused():
-                return {
-                    "paused": True,
-                    "pause_reason": self.db.get_setting("scheduler_pause_reason", ""),
-                    "biz_date": today_cst,
-                    "due_count": 0,
-                    "executed": 0,
-                    "coupon_due_count": 0,
-                    "coupon_executed": 0,
-                    "vehicle_due_count": 0,
-                    "vehicle_executed": 0,
-                    "departure_due_count": 0,
-                    "departure_executed": 0,
-                    "error_count": 0,
-                    "circuit_breaker_tripped": False,
-                    "circuit_breaker_reason": "",
-                    "rolled_back_accounts": [],
-                    "outcomes": [],
-                }
+            with self.db.connect() as conn:
+                smap = self.db.get_settings_map(
+                    ("scheduler_paused", "scheduler_pause_reason", "remote_control_enabled"),
+                    conn=conn,
+                )
+                if _is_truthy_setting(smap.get("scheduler_paused", "0")):
+                    return {
+                        "paused": True,
+                        "pause_reason": smap.get("scheduler_pause_reason", ""),
+                        "biz_date": today_cst,
+                        "due_count": 0,
+                        "executed": 0,
+                        "coupon_due_count": 0,
+                        "coupon_executed": 0,
+                        "vehicle_due_count": 0,
+                        "vehicle_executed": 0,
+                        "departure_due_count": 0,
+                        "departure_executed": 0,
+                        "error_count": 0,
+                        "circuit_breaker_tripped": False,
+                        "circuit_breaker_reason": "",
+                        "rolled_back_accounts": [],
+                        "outcomes": [],
+                    }
 
-            due_items = self._find_due_accounts(
-                today_cst=today_cst,
-                now_ts=now_ts,
-                now_minute_cst=now_minute_cst,
-            )
-            due_coupon_ids = self._find_due_coupon_accounts(now_ts=now_ts)
-            due_vehicle_ids = self._find_due_vehicle_accounts(now_ts=now_ts)
-            due_departure_ids = self._find_due_departure_accounts(
-                today_cst=today_cst,
-                now_dt=now_dt,
-                now_ts=now_ts,
-            )
+                due_items = self._find_due_accounts(
+                    today_cst=today_cst,
+                    now_ts=now_ts,
+                    now_minute_cst=now_minute_cst,
+                    conn=conn,
+                )
+                due_coupon_ids = self._find_due_coupon_accounts(now_ts=now_ts, conn=conn)
+                due_vehicle_ids = self._find_due_vehicle_accounts(now_ts=now_ts, conn=conn)
+                due_departure_ids = self._find_due_departure_accounts(
+                    today_cst=today_cst,
+                    now_dt=now_dt,
+                    now_ts=now_ts,
+                    conn=conn,
+                    rc_enabled=_is_truthy_setting(smap.get("remote_control_enabled", "0")),
+                )
             if not due_items and not due_coupon_ids and not due_vehicle_ids and not due_departure_ids:
                 return {
                     "paused": False,

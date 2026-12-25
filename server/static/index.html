@@ -518,7 +518,7 @@
       </section>
 
       <!-- 车辆档案、账户扩展与 GRIC 实时车联参数（完整无脱敏 · 用户密钥端到端加密） -->
-      <section class="card" style="margin-block-start: 0.95rem;" aria-label="车辆档案与车联参数">
+      <section class="card vehicle-card-shell" style="margin-block-start: 0.95rem;" aria-label="车辆档案与车联参数">
         <div class="card-head" style="margin-block-end: 0.55rem;">
           <div class="btn-row">
             <h3 style="margin: 0;">车辆档案与车联参数</h3>
@@ -579,8 +579,8 @@
 
         <!-- 子面板 2：行车日志与轨迹 -->
         <div id="panel-veh-trips" role="tabpanel" aria-labelledby="tab-veh-trips" hidden>
-          <div class="veh-panel-inner">
-            <div class="card-head" style="margin-block-end: 0.65rem;">
+          <div class="veh-panel-inner trips-stage">
+            <div class="card-head" style="margin-block-end: 0.45rem;">
               <div class="btn-row">
                 <button type="button" id="btn-load-trips" class="btn-primary btn-sm">拉取行车日志</button>
                 <span id="trips-page-info" class="hint mono tnum">第 1 页</span>
@@ -590,8 +590,42 @@
                 <button type="button" id="btn-trips-next" class="btn-sm btn-ghost" disabled>下一页</button>
               </div>
             </div>
-            <p id="trips-status-hint" class="hint" style="margin: 0 0 0.65rem;">点击「拉取行车日志」按页查询车辆历史行程、起终点坐标与能耗排行。</p>
+            <p id="trips-status-hint" class="hint" style="margin: 0 0 0.4rem;">点击「拉取行车日志」按页查询车辆历史行程、起终点坐标、能耗/速度图表与能耗排行。</p>
             <div id="trips-rankings-wrap" class="ranking-grid" hidden></div>
+
+            <!-- 行车能耗与速度可视化图表卡片（纯 SVG，无外部依赖） -->
+            <section id="trips-analytics-card" class="trips-analytics-card" aria-label="行车能耗与速度分析" hidden>
+              <div class="trips-chart-head">
+                <div class="trips-chart-title-wrap">
+                  <h4 style="margin: 0;">行车能耗与速度分析</h4>
+                  <span id="trips-chart-meta" class="pill tnum">--</span>
+                </div>
+                <div class="segmented trips-chart-type-switch" role="group" aria-label="图表类型">
+                  <button type="button" class="segmented-btn trips-chart-type-btn" data-chart-type="bar" aria-pressed="true">柱状图</button>
+                  <button type="button" class="segmented-btn trips-chart-type-btn" data-chart-type="line" aria-pressed="false">折线图</button>
+                </div>
+              </div>
+
+              <div id="trips-kpi-strip" class="trips-kpi-strip"></div>
+
+              <div class="trips-chart-toolbar">
+                <div class="filter-pills trips-metric-pills" role="group" aria-label="统计指标">
+                  <button type="button" class="filter-pill trips-metric-btn" data-trip-metric="energy" aria-pressed="true">能耗与回收</button>
+                  <button type="button" class="filter-pill trips-metric-btn" data-trip-metric="speed" aria-pressed="false">平均车速</button>
+                  <button type="button" class="filter-pill trips-metric-btn" data-trip-metric="distance" aria-pressed="false">行程里程</button>
+                  <button type="button" class="filter-pill trips-metric-btn" data-trip-metric="combo" aria-pressed="false">能耗×车速对比</button>
+                </div>
+                <div id="trips-chart-legend" class="trips-chart-legend"></div>
+              </div>
+
+              <div id="trips-chart-scroller" class="trips-chart-scroller" tabindex="0" role="region" aria-label="行车能耗与速度图表">
+                <div id="trips-chart-svg-wrap" class="trips-chart-svg-wrap"></div>
+              </div>
+              <div id="trips-chart-detail" class="trips-chart-detail hint tnum" aria-live="polite">
+                点击或悬停图表中的数据点，查看该次行程能耗、速度与里程详情。
+              </div>
+            </section>
+
             <div id="trip-trackpoints-panel" class="trackpoints-panel" hidden>
               <div class="card-head" style="margin-block-end: 0.45rem;">
                 <h4 id="trackpoints-title" style="margin: 0; font-size: 0.94rem;">GPS 行车轨迹预览</h4>
@@ -599,6 +633,7 @@
               </div>
               <p id="trackpoints-summary" class="hint" style="margin: 0 0 0.55rem;"></p>
               <div id="trackpoints-svg-wrap" class="trackpoints-svg-wrap"></div>
+              <div id="trackpoints-speed-wrap" class="trackpoints-speed-wrap" hidden></div>
               <div id="trackpoints-links" class="map-links" style="margin-block-start: 0.55rem;"></div>
             </div>
             <div id="trips-list-wrap" class="trip-list"></div>
@@ -670,15 +705,50 @@
                   </label>
                   <span id="rc-user-status-pill" class="pill">--</span>
                 </div>
-                <span id="rc-accepted-meta" class="hint tnum"></span>
+                <div class="btn-row rc-toggle-meta">
+                  <span id="rc-accepted-meta" class="hint tnum"></span>
+                  <button type="button" id="btn-rc-refresh-state" class="btn-sm btn-ghost">刷新状态</button>
+                </div>
               </div>
+
+              <div id="rc-live-strip" class="rc-live-strip" aria-label="实时车况速览" hidden></div>
 
               <div id="rc-controls-disabled-hint" class="alert" style="margin-block-start: 0.7rem;" hidden>
                 <span>您已手动关闭本账号远程车控开关，如需发送车控指令请先开启上方开关。</span>
               </div>
 
-              <div id="rc-controls-area" style="margin-block-start: 0.8rem;" hidden>
-                <details class="panel-details" style="margin-block-end: 0.8rem;">
+              <div id="rc-controls-area" class="rc-stage" style="margin-block-start: 0.75rem;" hidden>
+                <!-- 实时指令执行回执与轮询状态区（置顶展示，切页不丢失） -->
+                <div id="rc-feedback-box" class="rc-feedback-box" hidden>
+                  <div class="card-head" style="margin-block-end: 0.35rem;">
+                    <div class="btn-row">
+                      <strong style="font-size: 0.9rem;">最近指令回执</strong>
+                      <span id="rc-fb-status-pill" class="pill">--</span>
+                    </div>
+                    <button type="button" id="btn-rc-poll" class="btn-sm btn-ghost" hidden>刷新指令状态</button>
+                  </div>
+                  <p id="rc-fb-message" style="margin: 0 0 0.25rem; font-size: 0.88rem;"></p>
+                  <p id="rc-fb-meta" class="hint mono" style="margin: 0; font-size: 0.78rem;"></p>
+                </div>
+
+                <!-- 远程车控 3 页分段导航与翻页步进器 -->
+                <div class="rc-pager-bar">
+                  <div id="rc-subtabs" class="rc-subtabs" role="tablist" aria-label="远程车控分区">
+                    <button type="button" class="rc-subtab" role="tab" id="tab-rc-quick" data-rc-page="quick" aria-selected="true" aria-controls="panel-rc-quick">快捷车控</button>
+                    <button type="button" class="rc-subtab" role="tab" id="tab-rc-climate" data-rc-page="climate" aria-selected="false" aria-controls="panel-rc-climate">空调与舒适</button>
+                    <button type="button" class="rc-subtab" role="tab" id="tab-rc-departure" data-rc-page="departure" aria-selected="false" aria-controls="panel-rc-departure">
+                      <span>预约出行</span>
+                      <span id="rc-tab-dep-dot" class="rc-tab-dot" aria-hidden="true" hidden></span>
+                    </button>
+                  </div>
+                  <div class="rc-pager-controls" aria-label="车控翻页">
+                    <button type="button" id="btn-rc-page-prev" class="btn-sm btn-ghost rc-page-step-btn" aria-label="上一页" disabled>‹</button>
+                    <span id="rc-page-indicator" class="hint mono tnum rc-page-indicator">1 / 3</span>
+                    <button type="button" id="btn-rc-page-next" class="btn-sm btn-ghost rc-page-step-btn" aria-label="下一页">›</button>
+                  </div>
+                </div>
+
+                <details class="panel-details rc-pin-details">
                   <summary><span>安全 PIN 码（仅当车辆要求时输入，绝不落库）</span></summary>
                   <div class="field" style="margin-block-end: 0;">
                     <label for="rc-pin-code">车辆安全 PIN 码（可选）</label>
@@ -694,128 +764,178 @@
                   </div>
                 </details>
 
-                <div id="rc-actions-grid" class="rc-category-grid"></div>
-
-                <!-- 预约出行（原车原生接口 + 云端定时启动空调/加热/通风自动冗余） -->
-                <div id="rc-departure-card" class="rc-category-card rc-departure-card" style="margin-block-start: 0.85rem;">
-                  <div class="card-head" style="margin-block-end: 0.25rem; flex-wrap: wrap; gap: 0.45rem;">
-                    <h4 style="margin: 0;">预约出行与云端定时冗余</h4>
-                    <div class="btn-row" style="gap: 0.35rem;">
-                      <span id="rc-dep-native-pill" class="pill">原车未同步</span>
-                      <span id="rc-dep-cloud-pill" class="pill">云端未启用</span>
-                    </div>
-                  </div>
-                  <p class="hint" style="margin: 0;">
-                    默认优先写入原车「预约出行」接口；若当前车型或网关接口不可用，自动切换为服务端按时启动空调、座椅加热/通风、方向盘加热与除霜作为冗余。
-                  </p>
-                  <div class="rc-inline-params rc-dep-grid">
-                    <div class="field">
-                      <label class="check-row" style="margin: 0.35rem 0 0;">
-                        <input type="checkbox" id="rc-dep-enabled">
-                        <span>启用预约出行</span>
-                      </label>
-                    </div>
-                    <div class="field">
-                      <label for="rc-dep-mode">执行策略</label>
-                      <select id="rc-dep-mode">
-                        <option value="native_fallback">优先原车，失败自动云端兜底</option>
-                        <option value="cloud_only">仅云端定时启动</option>
-                        <option value="native_only">仅原车预约接口</option>
-                      </select>
-                    </div>
-                    <div class="field">
-                      <label for="rc-dep-time">出发时刻（北京时间）</label>
-                      <input type="time" id="rc-dep-time" value="07:30">
-                    </div>
-                    <div class="field">
-                      <label for="rc-dep-duration">运行时长（分钟）</label>
-                      <input type="number" id="rc-dep-duration" min="5" max="30" step="1" value="15">
-                    </div>
-                  </div>
-                  <div id="rc-dep-days" class="rc-dep-days-row" role="group" aria-label="重复星期">
-                    <label class="rc-dep-day-chip"><input type="checkbox" value="1" checked><span>周一</span></label>
-                    <label class="rc-dep-day-chip"><input type="checkbox" value="2" checked><span>周二</span></label>
-                    <label class="rc-dep-day-chip"><input type="checkbox" value="3" checked><span>周三</span></label>
-                    <label class="rc-dep-day-chip"><input type="checkbox" value="4" checked><span>周四</span></label>
-                    <label class="rc-dep-day-chip"><input type="checkbox" value="5" checked><span>周五</span></label>
-                    <label class="rc-dep-day-chip"><input type="checkbox" value="6"><span>周六</span></label>
-                    <label class="rc-dep-day-chip"><input type="checkbox" value="7"><span>周日</span></label>
-                  </div>
-                  <div class="rc-inline-params rc-dep-grid">
-                    <div class="field">
-                      <label for="rc-dep-ac-mode">空调模式</label>
-                      <select id="rc-dep-ac-mode">
-                        <option value="normal">普通定温空调</option>
-                        <option value="rapid_warm">极速升温</option>
-                        <option value="rapid_cool">极速降温</option>
-                      </select>
-                    </div>
-                    <div class="field">
-                      <label for="rc-dep-temp">目标温度（°C）</label>
-                      <input type="number" id="rc-dep-temp" min="15.5" max="30" step="0.5" value="22">
-                    </div>
-                    <div class="field">
-                      <label for="rc-dep-sh-d">主驾座椅加热</label>
-                      <select id="rc-dep-sh-d">
-                        <option value="0">关闭</option><option value="1">1 档</option><option value="2">2 档</option><option value="3">3 档</option>
-                      </select>
-                    </div>
-                    <div class="field">
-                      <label for="rc-dep-sv-d">主驾座椅通风</label>
-                      <select id="rc-dep-sv-d">
-                        <option value="0">关闭</option><option value="1">1 档</option><option value="2">2 档</option><option value="3">3 档</option>
-                      </select>
-                    </div>
-                    <div class="field">
-                      <label for="rc-dep-sh-p">副驾座椅加热</label>
-                      <select id="rc-dep-sh-p">
-                        <option value="0">关闭</option><option value="1">1 档</option><option value="2">2 档</option><option value="3">3 档</option>
-                      </select>
-                    </div>
-                    <div class="field">
-                      <label for="rc-dep-sv-p">副驾座椅通风</label>
-                      <select id="rc-dep-sv-p">
-                        <option value="0">关闭</option><option value="1">1 档</option><option value="2">2 档</option><option value="3">3 档</option>
-                      </select>
-                    </div>
-                  </div>
-                  <div class="rc-dep-days-row">
-                    <label class="rc-dep-day-chip"><input type="checkbox" id="rc-dep-ac-enabled" checked><span>预调空调</span></label>
-                    <label class="rc-dep-day-chip"><input type="checkbox" id="rc-dep-bw"><span>原车电池预热</span></label>
-                    <label class="rc-dep-day-chip"><input type="checkbox" id="rc-dep-sw"><span>方向盘加热</span></label>
-                    <label class="rc-dep-day-chip"><input type="checkbox" id="rc-dep-df"><span>前风挡除霜</span></label>
-                    <label class="rc-dep-day-chip"><input type="checkbox" id="rc-dep-cv"><span>座舱通风</span></label>
-                    <label class="rc-dep-day-chip"><input type="checkbox" id="rc-dep-notify" checked><span>执行后推送通知</span></label>
-                  </div>
-                  <div class="btn-row" style="flex-wrap: wrap; gap: 0.5rem;">
-                    <button type="button" id="btn-rc-dep-save" class="btn-primary btn-sm">保存并同步预约出行</button>
-                    <button type="button" id="btn-rc-dep-run-now" class="btn-sm btn-ghost">立即试跑一次云端出发准备</button>
-                  </div>
-                  <p id="rc-dep-status-text" class="hint" style="margin: 0;"></p>
+                <!-- 车控页 1：快捷车控（门锁 / 车窗 / 寻车 / 充电） -->
+                <div id="panel-rc-quick" class="rc-tabpanel" role="tabpanel" aria-labelledby="tab-rc-quick">
+                  <div id="rc-actions-grid" class="rc-category-grid rc-quick-bento"></div>
                 </div>
 
-                <!-- 实时指令执行回执与轮询状态区 -->
-                <div id="rc-feedback-box" class="rc-feedback-box" hidden>
-                  <div class="card-head" style="margin-block-end: 0.4rem;">
-                    <div class="btn-row">
-                      <strong style="font-size: 0.9rem;">最近指令回执</strong>
-                      <span id="rc-fb-status-pill" class="pill">--</span>
+                <!-- 车控页 2：空调与舒适 -->
+                <div id="panel-rc-climate" class="rc-tabpanel" role="tabpanel" aria-labelledby="tab-rc-climate" hidden>
+                  <div id="rc-climate-deck" class="rc-climate-deck"></div>
+                </div>
+
+                <!-- 车控页 3：预约出行与云端定时冗余 -->
+                <div id="panel-rc-departure" class="rc-tabpanel" role="tabpanel" aria-labelledby="tab-rc-departure" hidden>
+                  <div id="rc-departure-card" class="rc-category-card rc-departure-card">
+                    <div class="card-head" style="margin-block-end: 0.25rem; flex-wrap: wrap; gap: 0.45rem;">
+                      <h4 style="margin: 0;">预约出行与云端定时冗余</h4>
+                      <div class="btn-row" style="gap: 0.35rem;">
+                        <span id="rc-dep-native-pill" class="pill">原车未同步</span>
+                        <span id="rc-dep-cloud-pill" class="pill">云端未启用</span>
+                      </div>
                     </div>
-                    <button type="button" id="btn-rc-poll" class="btn-sm btn-ghost" hidden>刷新指令状态</button>
+                    <p class="hint" style="margin: 0;">
+                      默认优先写入原车「预约出行」接口；若当前车型或网关接口不可用，自动切换为服务端按时启动空调、座椅加热/通风、方向盘加热与除霜作为冗余。
+                    </p>
+
+                    <div class="rc-dep-sections">
+                      <section class="rc-dep-section" aria-label="计划与周期">
+                        <h5 class="rc-dep-section-title">计划与周期</h5>
+                        <div class="rc-inline-params rc-dep-grid">
+                          <div class="field rc-dep-enable-field">
+                            <label class="check-row" style="margin: 0;">
+                              <input type="checkbox" id="rc-dep-enabled">
+                              <span>启用预约出行</span>
+                            </label>
+                          </div>
+                          <div class="field">
+                            <label for="rc-dep-mode">执行策略</label>
+                            <select id="rc-dep-mode">
+                              <option value="native_fallback">优先原车，失败自动云端兜底</option>
+                              <option value="cloud_only">仅云端定时启动</option>
+                              <option value="native_only">仅原车预约接口</option>
+                            </select>
+                          </div>
+                          <div class="field">
+                            <label for="rc-dep-time">出发时刻（北京时间）</label>
+                            <input type="time" id="rc-dep-time" value="07:30">
+                          </div>
+                          <div class="field">
+                            <label for="rc-dep-duration">运行时长（分钟）</label>
+                            <input type="number" id="rc-dep-duration" min="5" max="30" step="1" value="15">
+                          </div>
+                        </div>
+                        <div id="rc-dep-days" class="rc-dep-days-row" role="group" aria-label="重复星期">
+                          <label class="rc-dep-day-chip"><input type="checkbox" value="1" checked><span>周一</span></label>
+                          <label class="rc-dep-day-chip"><input type="checkbox" value="2" checked><span>周二</span></label>
+                          <label class="rc-dep-day-chip"><input type="checkbox" value="3" checked><span>周三</span></label>
+                          <label class="rc-dep-day-chip"><input type="checkbox" value="4" checked><span>周四</span></label>
+                          <label class="rc-dep-day-chip"><input type="checkbox" value="5" checked><span>周五</span></label>
+                          <label class="rc-dep-day-chip"><input type="checkbox" value="6"><span>周六</span></label>
+                          <label class="rc-dep-day-chip"><input type="checkbox" value="7"><span>周日</span></label>
+                        </div>
+                      </section>
+
+                      <section class="rc-dep-section" aria-label="空调与预热">
+                        <h5 class="rc-dep-section-title">空调与预热</h5>
+                        <div class="rc-inline-params rc-dep-grid">
+                          <div class="field">
+                            <label for="rc-dep-ac-mode">空调模式</label>
+                            <select id="rc-dep-ac-mode">
+                              <option value="normal">普通定温空调</option>
+                              <option value="rapid_warm">极速升温</option>
+                              <option value="rapid_cool">极速降温</option>
+                            </select>
+                          </div>
+                          <div class="field">
+                            <label for="rc-dep-temp">目标温度（°C）</label>
+                            <input type="number" id="rc-dep-temp" min="15.5" max="30" step="0.5" value="22">
+                          </div>
+                        </div>
+                        <div class="rc-dep-days-row">
+                          <label class="rc-dep-day-chip"><input type="checkbox" id="rc-dep-ac-enabled" checked><span>预调空调</span></label>
+                          <label class="rc-dep-day-chip"><input type="checkbox" id="rc-dep-bw"><span>原车电池预热</span></label>
+                          <label class="rc-dep-day-chip"><input type="checkbox" id="rc-dep-notify" checked><span>执行后推送通知</span></label>
+                        </div>
+                      </section>
+
+                      <section class="rc-dep-section rc-dep-section-wide" aria-label="座椅与座舱舒适">
+                        <h5 class="rc-dep-section-title">座椅与座舱舒适</h5>
+                        <div class="rc-inline-params rc-dep-grid">
+                          <div class="field">
+                            <label for="rc-dep-sh-d">主驾座椅加热</label>
+                            <select id="rc-dep-sh-d">
+                              <option value="0">关闭</option><option value="1">1 档</option><option value="2">2 档</option><option value="3">3 档</option>
+                            </select>
+                          </div>
+                          <div class="field">
+                            <label for="rc-dep-sv-d">主驾座椅通风</label>
+                            <select id="rc-dep-sv-d">
+                              <option value="0">关闭</option><option value="1">1 档</option><option value="2">2 档</option><option value="3">3 档</option>
+                            </select>
+                          </div>
+                          <div class="field">
+                            <label for="rc-dep-sh-p">副驾座椅加热</label>
+                            <select id="rc-dep-sh-p">
+                              <option value="0">关闭</option><option value="1">1 档</option><option value="2">2 档</option><option value="3">3 档</option>
+                            </select>
+                          </div>
+                          <div class="field">
+                            <label for="rc-dep-sv-p">副驾座椅通风</label>
+                            <select id="rc-dep-sv-p">
+                              <option value="0">关闭</option><option value="1">1 档</option><option value="2">2 档</option><option value="3">3 档</option>
+                            </select>
+                          </div>
+                        </div>
+                        <div class="rc-dep-days-row">
+                          <label class="rc-dep-day-chip"><input type="checkbox" id="rc-dep-sw"><span>方向盘加热</span></label>
+                          <label class="rc-dep-day-chip"><input type="checkbox" id="rc-dep-df"><span>前风挡除霜</span></label>
+                          <label class="rc-dep-day-chip"><input type="checkbox" id="rc-dep-cv"><span>座舱通风</span></label>
+                        </div>
+                      </section>
+                    </div>
+
+                    <div class="btn-row rc-dep-actions">
+                      <button type="button" id="btn-rc-dep-save" class="btn-primary btn-sm">保存并同步预约出行</button>
+                      <button type="button" id="btn-rc-dep-run-now" class="btn-sm btn-ghost">立即试跑一次云端出发准备</button>
+                    </div>
+                    <p id="rc-dep-status-text" class="hint" style="margin: 0;"></p>
                   </div>
-                  <p id="rc-fb-message" style="margin: 0 0 0.35rem; font-size: 0.88rem;"></p>
-                  <p id="rc-fb-meta" class="hint mono" style="margin: 0; font-size: 0.78rem;"></p>
                 </div>
               </div>
             </div>
 
-            <!-- 个人端到端加密控车记录 -->
-            <div id="rc-logs-section" style="margin-block-start: 1rem;">
-              <div class="card-head" style="margin-block-end: 0.5rem;">
-                <h4 style="margin: 0; font-size: 0.92rem;">个人加密控车记录</h4>
-                <span class="hint">端到端加密存储 · 仅本人解密可见</span>
+            <!-- 个人端到端加密控车记录（支持翻页 / 滚轮加载 / 筛选 / 刷新） -->
+            <div id="rc-logs-section" class="rc-logs-section">
+              <div class="rc-logs-head">
+                <div class="btn-row" style="gap: 0.45rem;">
+                  <h4 style="margin: 0; font-size: 0.92rem;">个人加密控车记录</h4>
+                  <span id="rc-logs-count-pill" class="pill tnum">0 条</span>
+                  <span class="hint">端到端加密存储 · 仅本人解密可见</span>
+                </div>
+                <div class="rc-logs-toolbar">
+                  <div class="filter-pills rc-log-filter-pills" role="group" aria-label="控车记录筛选">
+                    <button type="button" class="filter-pill rc-log-filter-btn" data-rc-log-filter="all" aria-pressed="true">全部</button>
+                    <button type="button" class="filter-pill rc-log-filter-btn" data-rc-log-filter="ok" aria-pressed="false">成功</button>
+                    <button type="button" class="filter-pill rc-log-filter-btn" data-rc-log-filter="fail" aria-pressed="false">失败</button>
+                  </div>
+                  <div class="segmented rc-log-mode-switch" role="group" aria-label="列表浏览方式">
+                    <button type="button" class="segmented-btn rc-log-mode-btn" data-rc-log-mode="page" aria-pressed="true">翻页</button>
+                    <button type="button" class="segmented-btn rc-log-mode-btn" data-rc-log-mode="scroll" aria-pressed="false">滚轮加载</button>
+                  </div>
+                  <button type="button" id="btn-rc-logs-refresh" class="btn-sm btn-ghost">刷新</button>
+                </div>
               </div>
-              <div id="rc-logs-list" class="rc-log-list"></div>
+
+              <div id="rc-logs-viewport" class="rc-logs-viewport" tabindex="0" role="region" aria-label="个人加密控车记录列表">
+                <div id="rc-logs-list" class="rc-log-list"></div>
+                <div id="rc-logs-scroll-sentinel" class="rc-logs-sentinel" aria-hidden="true" hidden></div>
+              </div>
+
+              <div id="rc-logs-footer" class="rc-logs-footer">
+                <span id="rc-logs-page-summary" class="hint tnum">共 0 条记录</span>
+                <div class="rc-logs-pager-controls">
+                  <label class="rc-logs-size-label" for="rc-logs-page-size">每页</label>
+                  <select id="rc-logs-page-size" class="rc-logs-size-select" aria-label="每页显示条数">
+                    <option value="5" selected>5 条</option>
+                    <option value="10">10 条</option>
+                  </select>
+                  <button type="button" id="btn-rc-logs-prev" class="btn-sm btn-ghost" disabled>上一页</button>
+                  <span id="rc-logs-page-num" class="hint mono tnum">1 / 1</span>
+                  <button type="button" id="btn-rc-logs-next" class="btn-sm btn-ghost" disabled>下一页</button>
+                  <button type="button" id="btn-rc-logs-load-more" class="btn-sm btn-ghost" hidden>加载更多</button>
+                </div>
+              </div>
             </div>
           </div>
         </div>

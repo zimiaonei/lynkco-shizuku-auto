@@ -366,6 +366,28 @@ class TestSignatureConstruction(unittest.TestCase):
         ).decode()
         self.assertEqual(headers["x-ca-signature"], expected_sig)
 
+    def test_redact_text_cache_invalidates_on_register_clear_and_env(self) -> None:
+        common.clear_registered_secrets()
+        self.addCleanup(common.clear_registered_secrets)
+
+        s1 = "DYNAMIC_SECRET_ALPHA_111"
+        s2 = "DYNAMIC_SECRET_BETA_222"
+        self.assertEqual(common.redact_text(f"v={s1}"), f"v={s1}")
+
+        common.register_secret_value(s1)
+        self.assertEqual(common.redact_text(f"v={s1}"), "v=***")
+
+        common.register_secret_value(s2)
+        self.assertEqual(common.redact_text(f"a={s1} b={s2}"), "a=*** b=***")
+
+        with mock.patch.dict(os.environ, {"LYNKCO_TOKEN": "bearerENVSECRET987654"}):
+            # Full registered/env secret is matched before _BEARER_PATTERN, redacting the whole value.
+            self.assertEqual(common.redact_text("tok=bearerENVSECRET987654"), "tok=***")
+            self.assertEqual(common.redact_text("raw=ENVSECRET987654"), "raw=***")
+
+        common.clear_registered_secrets()
+        self.assertEqual(common.redact_text(f"v={s1}"), f"v={s1}")
+
 
 if __name__ == "__main__":
     unittest.main()

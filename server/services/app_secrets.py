@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime
 import json
 import sqlite3
+import threading
 from typing import Any, Callable, Mapping
 
 from server.config import now_shanghai
@@ -78,16 +79,19 @@ class AppSecretsService:
         self.db = db
         self.crypto = crypto
         self.clock = clock
+        self._cache_lock = threading.Lock()
+        self._decrypt_cache: tuple[str, dict[str, str] | None] | None = None
 
-    def _read_row(self) -> sqlite3.Row | None:
-        with self.db.connect() as conn:
-            return conn.execute(
-                """
-                SELECT id, secrets_enc, apk_version, source, updated_at
-                FROM system_secrets
-                WHERE id = 1
-                """
-            ).fetchone()
+    def _read_row(self, *, conn: sqlite3.Connection | None = None) -> sqlite3.Row | None:
+        sql = """
+            SELECT id, secrets_enc, apk_version, source, updated_at
+            FROM system_secrets
+            WHERE id = 1
+        """
+        if conn is not None:
+            return conn.execute(sql).fetchone()
+        with self.db.connect() as c:
+            return c.execute(sql).fetchone()
 
     def _decrypt_row(self, row: sqlite3.Row | None) -> dict[str, str] | None:
         if row is None:
@@ -95,6 +99,10 @@ class AppSecretsService:
         enc = str(row["secrets_enc"] or "")
         if not enc:
             return None
+        with self._cache_lock:
+            if self._decrypt_cache is not None and self._decrypt_cache[0] == enc:
+                cached = self._decrypt_cache[1]
+                return dict(cached) if cached is not None else None
         plaintext = self.crypto.decrypt_field(
             enc,
             table=_SYSTEM_SECRETS_TABLE,
@@ -113,9 +121,14 @@ class AppSecretsService:
             "lynkcoAppsecret": _clean_str(raw.get("lynkcoAppsecret")),
         }
         _register_secrets(normalized)
-        if not normalized["nativeAppKey"] or not normalized["nativeAppSecret"]:
-            return None
-        return normalized
+        result = (
+            normalized
+            if normalized["nativeAppKey"] and normalized["nativeAppSecret"]
+            else None
+        )
+        with self._cache_lock:
+            self._decrypt_cache = (enc, dict(result) if result is not None else None)
+        return dict(result) if result is not None else None
 
     def _upsert_secrets(
         self,
@@ -152,26 +165,27 @@ class AppSecretsService:
                 (enc, apk_version, source, updated_at),
             )
 
-    def get_secrets(self) -> dict[str, str] | None:
+    def get_secrets(self, *, conn: sqlite3.Connection | None = None) -> dict[str, str] | None:
         """读取并解密 `system_secrets`，回退环境变量补全可选 GRIC 密钥，同时登记脱敏器。"""
-        data = self._decrypt_row(self._read_row())
+        data = self._decrypt_row(self._read_row(conn=conn))
         if data is None:
             return None
-        if not data.get("gricSecret"):
+        out = dict(data)
+        if not out.get("gricSecret"):
             env_gric = env_value("GEELY_GRIC_SECRET")
             if env_gric:
-                data["gricSecret"] = env_gric
+                out["gricSecret"] = env_gric
                 register_secret_value(env_gric)
-        if not data.get("lynkcoAppsecret"):
+        if not out.get("lynkcoAppsecret"):
             env_as = env_value("GEELY_LYNKCO_APPSECRET")
             if env_as:
-                data["lynkcoAppsecret"] = env_as
+                out["lynkcoAppsecret"] = env_as
                 register_secret_value(env_as)
-        return data
+        return out
 
-    def get_status(self) -> dict[str, Any]:
+    def get_status(self, *, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
         """返回脱敏后的应用密钥配置状态（绝不返回任何明文）。"""
-        row = self._read_row()
+        row = self._read_row(conn=conn)
         raw_secrets = self._decrypt_row(row) if row is not None else None
         env_gric = bool(env_value("GEELY_GRIC_SECRET"))
         env_as = bool(env_value("GEELY_LYNKCO_APPSECRET"))

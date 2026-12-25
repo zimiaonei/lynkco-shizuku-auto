@@ -143,6 +143,9 @@ _KV_SECRET_PATTERN = re.compile(
 
 _REGISTERED_SECRETS_LOCK = threading.Lock()
 _REGISTERED_SECRETS: set[str] = set()
+_REGISTERED_SECRETS_VERSION = 0
+_REDACT_CACHE_KEY: tuple[Any, ...] | None = None
+_REDACT_COMPILED_RE: re.Pattern[str] | None = None
 _LOGGING_CONFIGURED = False
 
 
@@ -238,21 +241,69 @@ def sha256_hex(value: str) -> str:
 
 def register_secret_value(value: Any) -> None:
     """将运行期出现的高敏值登记到日志全局脱敏表中。"""
+    global _REGISTERED_SECRETS_VERSION
     if not isinstance(value, str):
         return
     cleaned = value.strip()
     if len(cleaned) < 6:
         return
     with _REGISTERED_SECRETS_LOCK:
+        changed = cleaned not in _REGISTERED_SECRETS
         _REGISTERED_SECRETS.add(cleaned)
         if cleaned.lower().startswith("bearer") and len(cleaned) > 12:
-            _REGISTERED_SECRETS.add(cleaned[6:])
+            tail = cleaned[6:]
+            if tail not in _REGISTERED_SECRETS:
+                _REGISTERED_SECRETS.add(tail)
+                changed = True
+        if changed:
+            _REGISTERED_SECRETS_VERSION += 1
 
 
 def clear_registered_secrets() -> None:
     """仅用于单元测试清理已登记的敏感值缓存。"""
+    global _REGISTERED_SECRETS_VERSION, _REDACT_CACHE_KEY, _REDACT_COMPILED_RE
     with _REGISTERED_SECRETS_LOCK:
         _REGISTERED_SECRETS.clear()
+        _REGISTERED_SECRETS_VERSION += 1
+        _REDACT_CACHE_KEY = None
+        _REDACT_COMPILED_RE = None
+
+
+def _get_compiled_secret_regex() -> re.Pattern[str] | None:
+    global _REDACT_CACHE_KEY, _REDACT_COMPILED_RE
+    env_fingerprint = tuple(
+        os.environ.get(var_name, "") for var_name in _SENSITIVE_ENV_VARS_FOR_TEXT_SCRUB
+    ) + (os.environ.get("LYNKCO_APP_SECRETS", ""),)
+    with _REGISTERED_SECRETS_LOCK:
+        cache_key = (_REGISTERED_SECRETS_VERSION, env_fingerprint)
+        if _REDACT_CACHE_KEY == cache_key:
+            return _REDACT_COMPILED_RE
+        reg_snapshot = tuple(_REGISTERED_SECRETS)
+
+    values: set[str] = set(reg_snapshot)
+    for var_name in _SENSITIVE_ENV_VARS_FOR_TEXT_SCRUB:
+        val = env_value(var_name)
+        if len(val) >= 6:
+            values.add(val)
+            if val.lower().startswith("bearer") and len(val) > 12:
+                values.add(val[6:])
+    bundled = _load_bundled_secrets()
+    for sec_key in ("nativeAppSecret", "nativeAppCode", "loginAppCode"):
+        val = str(bundled.get(sec_key) or "").strip()
+        if len(val) >= 6:
+            values.add(val)
+
+    # 按长度降序拼接单个正则，避免短子串破坏长串匹配，同时将多次 C 级扫描合并为一次
+    compiled = (
+        re.compile("|".join(re.escape(s) for s in sorted(values, key=len, reverse=True)))
+        if values
+        else None
+    )
+    with _REGISTERED_SECRETS_LOCK:
+        if _REGISTERED_SECRETS_VERSION == cache_key[0]:
+            _REDACT_CACHE_KEY = cache_key
+            _REDACT_COMPILED_RE = compiled
+    return compiled
 
 
 def _collect_live_secrets(extra_secrets: Iterable[str] | None = None) -> list[str]:
@@ -274,29 +325,42 @@ def _collect_live_secrets(extra_secrets: Iterable[str] | None = None) -> list[st
         for item in extra_secrets:
             if isinstance(item, str) and len(item.strip()) >= 6:
                 values.add(item.strip())
-    # 按长度降序替换，避免短子串破坏长串匹配
     return sorted(values, key=len, reverse=True)
 
 
+def _kv_replace(match: re.Match[str]) -> str:
+    prefix = match.group(1)
+    val = match.group(2)
+    if val in ("***", "None", "null", "True", "False", "true", "false"):
+        return match.group(0)
+    return f"{prefix}***"
+
+
 def redact_text(text: str, extra_secrets: Iterable[str] | None = None) -> str:
-    """对任意日志文本执行全链路脱敏（动态已知密文 + bearer/APPCODE/键值正则）。"""
+    """对任意日志文本执行全链路脱敏（缓存编译正则 + bearer/APPCODE/键值正则）。"""
     if not isinstance(text, str) or not text:
         return text
     redacted = text
-    for secret in _collect_live_secrets(extra_secrets):
-        if secret in redacted:
-            redacted = redacted.replace(secret, "***")
-    redacted = _BEARER_PATTERN.sub("bearer***", redacted)
-    redacted = _APPCODE_PATTERN.sub("APPCODE ***", redacted)
+    compiled = _get_compiled_secret_regex()
+    if compiled is not None:
+        redacted = compiled.sub("***", redacted)
+    if extra_secrets:
+        extras = sorted(
+            {item.strip() for item in extra_secrets if isinstance(item, str) and len(item.strip()) >= 6},
+            key=len,
+            reverse=True,
+        )
+        for secret in extras:
+            if secret in redacted:
+                redacted = redacted.replace(secret, "***")
 
-    def _kv_replace(match: re.Match[str]) -> str:
-        prefix = match.group(1)
-        val = match.group(2)
-        if val in ("***", "None", "null", "True", "False", "true", "false"):
-            return match.group(0)
-        return f"{prefix}***"
-
-    redacted = _KV_SECRET_PATTERN.sub(_kv_replace, redacted)
+    lowered = redacted.lower()
+    if "bearer" in lowered:
+        redacted = _BEARER_PATTERN.sub("bearer***", redacted)
+    if "appcode" in lowered:
+        redacted = _APPCODE_PATTERN.sub("APPCODE ***", redacted)
+    if ":" in redacted or "=" in redacted:
+        redacted = _KV_SECRET_PATTERN.sub(_kv_replace, redacted)
     return redacted
 
 

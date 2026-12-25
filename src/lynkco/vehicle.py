@@ -38,11 +38,13 @@ import argparse
 import base64
 import copy
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import ipaddress
 import json
 import sys
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import quote, urlparse
@@ -50,6 +52,7 @@ import uuid
 
 from loguru import logger
 import requests
+from requests.adapters import HTTPAdapter
 
 from .common import (
     BASE_URL,
@@ -2498,6 +2501,18 @@ def _sanitize_vehicles(
     return vehicles
 
 
+def _is_real_requests_session(sess: Any) -> bool:
+    return type(sess) is requests.Session
+
+
+def _configure_http_pool(sess: Any, *, pool_size: int = 16) -> None:
+    if not _is_real_requests_session(sess):
+        return
+    adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+    sess.mount("https://", adapter)
+    sess.mount("http://", adapter)
+
+
 def _bootstrap_gric_vehicle_session(
     *,
     token: str,
@@ -2517,125 +2532,133 @@ def _bootstrap_gric_vehicle_session(
     sess = session if session is not None else requests.Session()
     if own_session:
         sess.trust_env = False
+        _configure_http_pool(sess)
 
-    cleaned_gric_secret = str(gric_secret or "").strip()
-    if not cleaned_gric_secret:
-        raise ValueError("未配置 GRIC_SECRET（gricSecret）")
-    register_secret_value(cleaned_gric_secret)
+    try:
+        cleaned_gric_secret = str(gric_secret or "").strip()
+        if not cleaned_gric_secret:
+            raise ValueError("未配置 GRIC_SECRET（gricSecret）")
+        register_secret_value(cleaned_gric_secret)
 
-    client = LynkCoProfileVehicleClient(
-        token,
-        session=sess,
-        device_id=device_id or None,
-        secrets=secrets,
-    )
-
-    active_jwt = str(cached_gric_jwt or "").strip()
-    active_exp = int(cached_gric_jwt_exp or 0) or (decode_jwt_exp(active_jwt) if active_jwt else 0)
-    if active_jwt:
-        register_secret_value(active_jwt)
-
-    gric_jwt_updated = False
-    new_gric_jwt = ""
-    new_gric_jwt_exp = 0
-
-    def _obtain_fresh_jwt() -> tuple[str, int]:
-        access_code = client.get_oauth2_access_code(lynkco_appsecret=lynkco_appsecret)
-        return GricTelematicsClient.exchange_jwt(
-            access_code,
-            gric_secret=cleaned_gric_secret,
-            device_id=device_id,
+        client = LynkCoProfileVehicleClient(
+            token,
             session=sess,
+            device_id=device_id or None,
+            secrets=secrets,
         )
 
-    if not active_jwt or active_exp <= int(ref_ts) + 120:
-        active_jwt, active_exp = _obtain_fresh_jwt()
-        gric_jwt_updated = True
-        new_gric_jwt = active_jwt
-        new_gric_jwt_exp = active_exp
+        active_jwt = str(cached_gric_jwt or "").strip()
+        active_exp = int(cached_gric_jwt_exp or 0) or (decode_jwt_exp(active_jwt) if active_jwt else 0)
+        if active_jwt:
+            register_secret_value(active_jwt)
 
-    fav_resp = None
-    for attempt in range(2):
-        base_gric = GricTelematicsClient(
-            authorization=active_jwt,
-            gric_secret=cleaned_gric_secret,
-            device_id=device_id,
-            session=sess,
-        )
-        try:
-            fav_resp = base_gric.get_favorite_vehicles()
-            break
-        except PermissionError:
-            if attempt == 0:
-                active_jwt, active_exp = _obtain_fresh_jwt()
-                gric_jwt_updated = True
-                new_gric_jwt = active_jwt
-                new_gric_jwt_exp = active_exp
-                continue
-            raise
+        gric_jwt_updated = False
+        new_gric_jwt = ""
+        new_gric_jwt_exp = 0
 
-    if not is_api_ok(fav_resp):
-        ec, em = _extract_code_and_msg(fav_resp)
-        raise RuntimeError(f"favorite-vehicles 查询失败：{redact_text(em or ec or '业务返回非成功')}")
+        def _obtain_fresh_jwt() -> tuple[str, int]:
+            access_code = client.get_oauth2_access_code(lynkco_appsecret=lynkco_appsecret)
+            return GricTelematicsClient.exchange_jwt(
+                access_code,
+                gric_secret=cleaned_gric_secret,
+                device_id=device_id,
+                session=sess,
+            )
 
-    fav_items_raw = (fav_resp or {}).get("data")
-    fav_items = [x for x in fav_items_raw if isinstance(x, Mapping)] if isinstance(fav_items_raw, list) else []
-    chosen_car: Mapping[str, Any] | None = None
-    for car in fav_items:
-        car_vin = _safe_str(car.get("vin"))
-        if car_vin and mask_personal_data:
-            register_secret_value(car_vin)
-        if chosen_car is None and car.get("defaultCarFlag"):
-            chosen_car = car
-    if chosen_car is None and fav_items:
-        chosen_car = fav_items[0]
+        if not active_jwt or active_exp <= int(ref_ts) + 120:
+            active_jwt, active_exp = _obtain_fresh_jwt()
+            gric_jwt_updated = True
+            new_gric_jwt = active_jwt
+            new_gric_jwt_exp = active_exp
 
-    veh_client: GricTelematicsClient | None = None
-    car_vin = ""
-    series_code = ""
-    tsp_platform = "2"
-    tbox_platform = ""
-    if chosen_car is not None:
-        car_vin = _safe_str(chosen_car.get("vin"))
-        series_code = _safe_str(chosen_car.get("seriesCode"))
-        tsp_host = _resolve_safe_tsp_host(chosen_car.get("tspHost"))
-        tsp_platform = _safe_str(chosen_car.get("tspPlatform")) or "2"
-        tbox_platform = _safe_str(chosen_car.get("tboxPlatform"))
-        tenant_id = _safe_str(chosen_car.get("tenantId")) or "LYNKCO"
-        vehicle_brand = _safe_str(chosen_car.get("brandCode")) or "LYNKCO"
-        veh_id_enc = encrypt_vehicle_identifier(car_vin) if car_vin else ""
-        veh_series_b64 = (
-            base64.b64encode(series_code.encode("utf-8")).decode("ascii")
-            if series_code
-            else ""
-        )
-        veh_client = GricTelematicsClient(
-            authorization=active_jwt,
-            gric_secret=cleaned_gric_secret,
-            device_id=device_id,
-            vehicle_identifier=veh_id_enc,
-            vehicle_series=veh_series_b64,
-            vehicle_brand=vehicle_brand,
-            base_url=tsp_host,
-            tsp_platform=tsp_platform,
-            tenant_id=tenant_id,
-            session=sess,
-        )
+        fav_resp = None
+        for attempt in range(2):
+            base_gric = GricTelematicsClient(
+                authorization=active_jwt,
+                gric_secret=cleaned_gric_secret,
+                device_id=device_id,
+                session=sess,
+            )
+            try:
+                fav_resp = base_gric.get_favorite_vehicles()
+                break
+            except PermissionError:
+                if attempt == 0:
+                    active_jwt, active_exp = _obtain_fresh_jwt()
+                    gric_jwt_updated = True
+                    new_gric_jwt = active_jwt
+                    new_gric_jwt_exp = active_exp
+                    continue
+                raise
 
-    return {
-        "ref_ts": ref_ts,
-        "fav_items": fav_items,
-        "chosen_car": chosen_car,
-        "veh_client": veh_client,
-        "car_vin": car_vin,
-        "series_code": series_code,
-        "tsp_platform": tsp_platform,
-        "tbox_platform": tbox_platform,
-        "active_exp": active_exp,
-        "gric_jwt_updated": gric_jwt_updated,
-        "new_gric_jwt": new_gric_jwt,
-        "new_gric_jwt_exp": new_gric_jwt_exp,
-    }
+        if not is_api_ok(fav_resp):
+            ec, em = _extract_code_and_msg(fav_resp)
+            raise RuntimeError(f"favorite-vehicles 查询失败：{redact_text(em or ec or '业务返回非成功')}")
+
+        fav_items_raw = (fav_resp or {}).get("data")
+        fav_items = [x for x in fav_items_raw if isinstance(x, Mapping)] if isinstance(fav_items_raw, list) else []
+        chosen_car: Mapping[str, Any] | None = None
+        for car in fav_items:
+            car_vin = _safe_str(car.get("vin"))
+            if car_vin and mask_personal_data:
+                register_secret_value(car_vin)
+            if chosen_car is None and car.get("defaultCarFlag"):
+                chosen_car = car
+        if chosen_car is None and fav_items:
+            chosen_car = fav_items[0]
+
+        veh_client: GricTelematicsClient | None = None
+        car_vin = ""
+        series_code = ""
+        tsp_platform = "2"
+        tbox_platform = ""
+        if chosen_car is not None:
+            car_vin = _safe_str(chosen_car.get("vin"))
+            series_code = _safe_str(chosen_car.get("seriesCode"))
+            tsp_host = _resolve_safe_tsp_host(chosen_car.get("tspHost"))
+            tsp_platform = _safe_str(chosen_car.get("tspPlatform")) or "2"
+            tbox_platform = _safe_str(chosen_car.get("tboxPlatform"))
+            tenant_id = _safe_str(chosen_car.get("tenantId")) or "LYNKCO"
+            vehicle_brand = _safe_str(chosen_car.get("brandCode")) or "LYNKCO"
+            veh_id_enc = encrypt_vehicle_identifier(car_vin) if car_vin else ""
+            veh_series_b64 = (
+                base64.b64encode(series_code.encode("utf-8")).decode("ascii")
+                if series_code
+                else ""
+            )
+            veh_client = GricTelematicsClient(
+                authorization=active_jwt,
+                gric_secret=cleaned_gric_secret,
+                device_id=device_id,
+                vehicle_identifier=veh_id_enc,
+                vehicle_series=veh_series_b64,
+                vehicle_brand=vehicle_brand,
+                base_url=tsp_host,
+                tsp_platform=tsp_platform,
+                tenant_id=tenant_id,
+                session=sess,
+            )
+
+        return {
+            "ref_ts": ref_ts,
+            "fav_items": fav_items,
+            "chosen_car": chosen_car,
+            "veh_client": veh_client,
+            "car_vin": car_vin,
+            "series_code": series_code,
+            "tsp_platform": tsp_platform,
+            "tbox_platform": tbox_platform,
+            "active_exp": active_exp,
+            "gric_jwt_updated": gric_jwt_updated,
+            "new_gric_jwt": new_gric_jwt,
+            "new_gric_jwt_exp": new_gric_jwt_exp,
+        }
+    finally:
+        if own_session:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
 
 def fetch_vehicle_and_profile_snapshot(
@@ -2652,13 +2675,13 @@ def fetch_vehicle_and_profile_snapshot(
     include_extended: bool = True,
     mask_personal_data: bool = False,
     now_ts: float | None = None,
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
     """
     统一只读采集入口：
     - 第一阶段调用 8 个直连只读接口，并在 `include_extended=True` 时采集 5 个扩展直连只读接口；
     - 第二阶段在配置 `gric_secret` 且 `include_gric=True` 时换取/复用 JWT，采集核心车况与全量扩展 GRIC 只读接口；
-    - 默认 `mask_personal_data=False` 完整保留车主个人数据（VIN/车牌/GPS/设备标识与个人档案），
-      传入 `mask_personal_data=True` 时严格脱敏并剔除原始 GPS 与个人 PII。
+    - 真实 `requests.Session` 或显式传入 `max_workers > 1` 时自动通过线程池并发扇出，单测 Mock 默认保持串行兼容。
     """
     ref_ts = float(now_ts if now_ts is not None else time.time())
     checked_at = datetime.fromtimestamp(ref_ts, tz=_SHANGHAI_TZ).isoformat()
@@ -2666,535 +2689,625 @@ def fetch_vehicle_and_profile_snapshot(
     sess = session if session is not None else requests.Session()
     if own_session:
         sess.trust_env = False
+        _configure_http_pool(sess)
 
-    client = LynkCoProfileVehicleClient(
-        token,
-        session=sess,
-        device_id=device_id or None,
-        secrets=secrets,
-    )
-    endpoint_statuses: dict[str, dict[str, Any]] = {}
-    auth_error_msg = ""
+    if max_workers is not None:
+        effective_workers = max(1, int(max_workers))
+    else:
+        effective_workers = 6 if _is_real_requests_session(sess) else 1
 
-    def _safe_direct(key: str, fn: Callable[[], dict[str, Any]]) -> Any:
-        nonlocal auth_error_msg
-        t0 = time.monotonic()
-        try:
-            payload = fn()
-        except Exception as exc:
-            ms = int((time.monotonic() - t0) * 1000)
-            msg = redact_text(str(exc))[:180]
-            if is_vehicle_auth_error(None) or "未登录" in msg or ("token" in msg.lower() and "401" in msg):
-                auth_error_msg = msg
-                endpoint_statuses[key] = {"ok": False, "auth_invalid": True, "ms": ms, "error": msg}
-                return None
-            endpoint_statuses[key] = {"ok": False, "ms": ms, "error": msg}
-            return None
-        ms = int((time.monotonic() - t0) * 1000)
-        if is_vehicle_auth_error(payload):
-            _, em = _extract_code_and_msg(payload)
-            auth_error_msg = redact_text(em or "领克登录态已失效")
-            endpoint_statuses[key] = {"ok": False, "auth_invalid": True, "ms": ms, "error": auth_error_msg}
-            return None
-        if not is_api_ok(payload):
-            ec, em = _extract_code_and_msg(payload)
-            endpoint_statuses[key] = {
-                "ok": False,
-                "ms": ms,
-                "error": redact_text(em or ec or "业务返回非成功")[:160],
-            }
-            return None
-        endpoint_statuses[key] = {"ok": True, "ms": ms}
-        return payload.get("data")
-
-    def _safe_extended_direct(key: str, fn: Callable[[], dict[str, Any]]) -> Any:
-        """扩展直连只读接口隔离调用：单接口失败/无权限绝不中断整体快照。"""
-        t0 = time.monotonic()
-        try:
-            payload = fn()
-        except Exception as exc:
-            ms = int((time.monotonic() - t0) * 1000)
-            endpoint_statuses[key] = {"ok": False, "ms": ms, "error": redact_text(str(exc))[:160]}
-            return None
-        ms = int((time.monotonic() - t0) * 1000)
-        if not is_api_ok(payload):
-            ec, em = _extract_code_and_msg(payload)
-            endpoint_statuses[key] = {
-                "ok": False,
-                "ms": ms,
-                "error": redact_text(em or ec or "业务返回非成功")[:160],
-            }
-            return None
-        endpoint_statuses[key] = {"ok": True, "ms": ms}
-        data = payload.get("data")
-        return _scrub_extended_pii(data) if mask_personal_data else data
-
-    def _auth_abort() -> dict[str, Any]:
-        return {
-            "ok": False,
-            "error_kind": "auth_invalid",
-            "error_message": auth_error_msg or "领克登录态已失效",
-            "checked_at": checked_at,
-            "endpoint_statuses": endpoint_statuses,
-            "gric_jwt_updated": False,
-            "new_gric_jwt": "",
-            "new_gric_jwt_exp": 0,
-        }
-
-    # 第一阶段：直连 8 个核心只读接口
-    user_info = _safe_direct("user_info", client.get_user_info)
-    if auth_error_msg:
-        return _auth_abort()
-
-    member_info = _safe_direct("member_info", client.get_member_info)
-    if auth_error_msg:
-        return _auth_abort()
-
-    energy_expire = _safe_direct("energy_expire", client.get_energy_expire)
-    if auth_error_msg:
-        return _auth_abort()
-
-    all_count = _safe_direct("all_count", client.get_account_counts)
-    if auth_error_msg:
-        return _auth_abort()
-
-    is_owner = _safe_direct("car_owner", client.check_car_owner)
-    if auth_error_msg:
-        return _auth_abort()
-
-    aftersale_raw = _safe_direct("aftersale_vehicle_file", client.get_aftersale_vehicle_files)
-    if auth_error_msg:
-        return _auth_abort()
-    aftersale_list = [x for x in aftersale_raw if isinstance(x, Mapping)] if isinstance(aftersale_raw, list) else []
-
-    detail_by_vin: dict[str, Mapping[str, Any]] = {}
-    first_vin = ""
-    for item in aftersale_list:
-        vin = _safe_str(item.get("vin"))
-        if not vin:
-            continue
-        if not first_vin:
-            first_vin = vin
-        if mask_personal_data:
-            register_secret_value(vin)
-        vf_raw = _safe_direct(
-            "vehicle_file",
-            lambda v=vin: client.get_vehicle_file(v, register_vin_secret=mask_personal_data),
+    try:
+        client = LynkCoProfileVehicleClient(
+            token,
+            session=sess,
+            device_id=device_id or None,
+            secrets=secrets,
         )
+        ep_lock = threading.Lock()
+        endpoint_statuses: dict[str, dict[str, Any]] = {}
+        auth_error_msg = ""
+
+        def _set_ep(key: str, val: dict[str, Any]) -> None:
+            with ep_lock:
+                endpoint_statuses[key] = val
+
+        def _safe_direct(key: str, fn: Callable[[], dict[str, Any]]) -> Any:
+            nonlocal auth_error_msg
+            t0 = time.monotonic()
+            try:
+                payload = fn()
+            except Exception as exc:
+                ms = int((time.monotonic() - t0) * 1000)
+                msg = redact_text(str(exc))[:180]
+                if is_vehicle_auth_error(None) or "未登录" in msg or ("token" in msg.lower() and "401" in msg):
+                    with ep_lock:
+                        if not auth_error_msg:
+                            auth_error_msg = msg
+                        endpoint_statuses[key] = {"ok": False, "auth_invalid": True, "ms": ms, "error": msg}
+                    return None
+                _set_ep(key, {"ok": False, "ms": ms, "error": msg})
+                return None
+            ms = int((time.monotonic() - t0) * 1000)
+            if is_vehicle_auth_error(payload):
+                _, em = _extract_code_and_msg(payload)
+                err_txt = redact_text(em or "领克登录态已失效")
+                with ep_lock:
+                    if not auth_error_msg:
+                        auth_error_msg = err_txt
+                    endpoint_statuses[key] = {"ok": False, "auth_invalid": True, "ms": ms, "error": err_txt}
+                return None
+            if not is_api_ok(payload):
+                ec, em = _extract_code_and_msg(payload)
+                _set_ep(
+                    key,
+                    {
+                        "ok": False,
+                        "ms": ms,
+                        "error": redact_text(em or ec or "业务返回非成功")[:160],
+                    },
+                )
+                return None
+            _set_ep(key, {"ok": True, "ms": ms})
+            return payload.get("data")
+
+        def _safe_extended_direct(key: str, fn: Callable[[], dict[str, Any]]) -> Any:
+            """扩展直连只读接口隔离调用：单接口失败/无权限绝不中断整体快照。"""
+            t0 = time.monotonic()
+            try:
+                payload = fn()
+            except Exception as exc:
+                ms = int((time.monotonic() - t0) * 1000)
+                _set_ep(key, {"ok": False, "ms": ms, "error": redact_text(str(exc))[:160]})
+                return None
+            ms = int((time.monotonic() - t0) * 1000)
+            if not is_api_ok(payload):
+                ec, em = _extract_code_and_msg(payload)
+                _set_ep(
+                    key,
+                    {
+                        "ok": False,
+                        "ms": ms,
+                        "error": redact_text(em or ec or "业务返回非成功")[:160],
+                    },
+                )
+                return None
+            _set_ep(key, {"ok": True, "ms": ms})
+            data = payload.get("data")
+            return _scrub_extended_pii(data) if mask_personal_data else data
+
+        def _auth_abort() -> dict[str, Any]:
+            return {
+                "ok": False,
+                "error_kind": "auth_invalid",
+                "error_message": auth_error_msg or "领克登录态已失效",
+                "checked_at": checked_at,
+                "endpoint_statuses": endpoint_statuses,
+                "gric_jwt_updated": False,
+                "new_gric_jwt": "",
+                "new_gric_jwt_exp": 0,
+            }
+
+        def _run_tasks(tasks: list[tuple[str, Callable[[], Any]]]) -> dict[str, Any]:
+            if effective_workers > 1 and len(tasks) > 1:
+                workers = min(effective_workers, len(tasks))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futs = {name: pool.submit(fn) for name, fn in tasks}
+                    return {name: fut.result() for name, fut in futs.items()}
+            return {name: fn() for name, fn in tasks}
+
+        # 第一阶段：先探测 user_info 快速识别 auth_invalid，再并发其余独立直连只读接口
+        user_info = _safe_direct("user_info", client.get_user_info)
         if auth_error_msg:
             return _auth_abort()
-        if isinstance(vf_raw, list):
-            for rec in vf_raw:
-                if isinstance(rec, Mapping):
-                    rec_vin = _safe_str(rec.get("vin")) or vin
-                    if mask_personal_data:
-                        register_secret_value(rec_vin)
-                    detail_by_vin[rec_vin] = rec
-        elif isinstance(vf_raw, Mapping):
-            detail_by_vin[vin] = vf_raw
 
-    sim_raw = _safe_direct("sim_cert_record", client.get_sim_cert_records)
-    if auth_error_msg:
-        return _auth_abort()
-    sim_by_vin: dict[str, Mapping[str, Any]] = {}
-    if isinstance(sim_raw, list):
-        for rec in sim_raw:
-            if isinstance(rec, Mapping):
-                rec_vin = _safe_str(rec.get("vin"))
-                if rec_vin:
-                    if not first_vin:
-                        first_vin = rec_vin
-                    if mask_personal_data:
-                        register_secret_value(rec_vin)
-                    sim_by_vin[rec_vin] = rec
+        if effective_workers > 1:
+            phase1_res = _run_tasks([
+                ("member_info", lambda: _safe_direct("member_info", client.get_member_info)),
+                ("energy_expire", lambda: _safe_direct("energy_expire", client.get_energy_expire)),
+                ("all_count", lambda: _safe_direct("all_count", client.get_account_counts)),
+                ("car_owner", lambda: _safe_direct("car_owner", client.check_car_owner)),
+                ("aftersale_vehicle_file", lambda: _safe_direct("aftersale_vehicle_file", client.get_aftersale_vehicle_files)),
+                ("sim_cert_record", lambda: _safe_direct("sim_cert_record", client.get_sim_cert_records)),
+            ])
+            if auth_error_msg:
+                return _auth_abort()
+            member_info = phase1_res["member_info"]
+            energy_expire = phase1_res["energy_expire"]
+            all_count = phase1_res["all_count"]
+            is_owner = phase1_res["car_owner"]
+            aftersale_raw = phase1_res["aftersale_vehicle_file"]
+            sim_raw = phase1_res["sim_cert_record"]
+        else:
+            member_info = _safe_direct("member_info", client.get_member_info)
+            if auth_error_msg:
+                return _auth_abort()
+            energy_expire = _safe_direct("energy_expire", client.get_energy_expire)
+            if auth_error_msg:
+                return _auth_abort()
+            all_count = _safe_direct("all_count", client.get_account_counts)
+            if auth_error_msg:
+                return _auth_abort()
+            is_owner = _safe_direct("car_owner", client.check_car_owner)
+            if auth_error_msg:
+                return _auth_abort()
+            aftersale_raw = _safe_direct("aftersale_vehicle_file", client.get_aftersale_vehicle_files)
+            if auth_error_msg:
+                return _auth_abort()
+            sim_raw = None
 
-    # Section A.13 扩展直连只读接口（单点隔离）
-    extended_direct: dict[str, Any] = {}
-    if include_extended:
-        extended_direct = {
-            "sim_cert_detail": _safe_extended_direct(
-                "sim_cert_record_detail",
-                lambda: client.get_sim_cert_record_detail(first_vin),
-            ),
-            "mall_messages": _safe_extended_direct("mall_message_paging", client.get_mall_messages),
-            "mall_unread_count": _safe_extended_direct(
-                "mall_message_unread_count", client.get_mall_message_unread_count
-            ),
-            "birthday_reminder": _safe_extended_direct(
-                "member_birthday_reminder", client.get_member_birthday_reminder
-            ),
-            "order_dealers": _safe_extended_direct("order_dealer_list", client.get_order_dealer_list),
-        }
+        aftersale_list = [x for x in aftersale_raw if isinstance(x, Mapping)] if isinstance(aftersale_raw, list) else []
+        detail_by_vin: dict[str, Mapping[str, Any]] = {}
+        vins_to_fetch: list[str] = []
+        first_vin = ""
+        for item in aftersale_list:
+            vin = _safe_str(item.get("vin"))
+            if not vin:
+                continue
+            if not first_vin:
+                first_vin = vin
+            if mask_personal_data:
+                register_secret_value(vin)
+            vins_to_fetch.append(vin)
 
-    profile = _sanitize_profile(
-        user_info=user_info,
-        member_info=member_info,
-        energy_expire=energy_expire,
-        all_count=all_count,
-        is_owner=is_owner,
-        mask_personal_data=mask_personal_data,
-    )
-    vehicles = _sanitize_vehicles(
-        aftersale_list=aftersale_list,
-        detail_by_vin=detail_by_vin,
-        sim_by_vin=sim_by_vin,
-        mask_personal_data=mask_personal_data,
-    )
-
-    # 第二阶段：GRIC 车联实时状态与扩展只读接口
-    gric_jwt_updated = False
-    new_gric_jwt = ""
-    new_gric_jwt_exp = 0
-    cleaned_gric_secret = str(gric_secret or "").strip()
-    if cleaned_gric_secret:
-        register_secret_value(cleaned_gric_secret)
-
-    if not include_gric:
-        gric_result: dict[str, Any] = {
-            "status": "skipped",
-            "message": "本次仅采集直连车辆档案与账户扩展参数。",
-            "extended": {},
-        }
-    elif not cleaned_gric_secret:
-        gric_result = {
-            "status": "not_configured",
-            "message": (
-                "未配置 GRIC 车联密钥（gricSecret），已采集现有 Token 直连可获取的车辆档案与账户扩展参数；"
-                "配置后可解锁实时电量/油量、续航、里程、胎压与门窗锁态。"
-            ),
-            "extended": {},
-        }
-    else:
-        gric_result = {
-            "status": "error",
-            "message": "",
-            "vehicles": [],
-            "vehicle_detail": None,
-            "vehicle_status": None,
-            "unread_car_messages": None,
-            "jwt_expires_in_sec": None,
-            "extended": {},
-        }
-        try:
-            boot = _bootstrap_gric_vehicle_session(
-                token=token,
-                device_id=device_id,
-                secrets=secrets,
-                gric_secret=cleaned_gric_secret,
-                lynkco_appsecret=lynkco_appsecret,
-                cached_gric_jwt=cached_gric_jwt,
-                cached_gric_jwt_exp=cached_gric_jwt_exp,
-                session=sess,
-                now_ts=ref_ts,
-                mask_personal_data=mask_personal_data,
-            )
-            gric_jwt_updated = boot["gric_jwt_updated"]
-            new_gric_jwt = boot["new_gric_jwt"]
-            new_gric_jwt_exp = boot["new_gric_jwt_exp"]
-            active_exp = boot["active_exp"]
-            fav_items = boot["fav_items"]
-            chosen_car = boot["chosen_car"]
-            veh_client = boot["veh_client"]
-
-            endpoint_statuses["gric_favorite_vehicles"] = {"ok": True}
-            sanitized_favs: list[dict[str, Any]] = []
-            for car in fav_items:
-                car_vin_i = _safe_str(car.get("vin"))
-                car_plate_i = _safe_str(car.get("plateNo"))
-                fav_entry: dict[str, Any] = {
-                    "vin_masked": mask_vin(car_vin_i),
-                    "plate_masked": mask_plate(car_plate_i),
-                    "model_name": _safe_str(car.get("modelName")),
-                    "series_code": _safe_str(car.get("seriesCode")),
-                    "default": bool(car.get("defaultCarFlag")),
+        if effective_workers > 1:
+            sim_by_vin: dict[str, Mapping[str, Any]] = {}
+            if isinstance(sim_raw, list):
+                for rec in sim_raw:
+                    if isinstance(rec, Mapping):
+                        rec_vin = _safe_str(rec.get("vin"))
+                        if rec_vin:
+                            if not first_vin:
+                                first_vin = rec_vin
+                            if mask_personal_data:
+                                register_secret_value(rec_vin)
+                            sim_by_vin[rec_vin] = rec
+            p1b_tasks: list[tuple[str, Callable[[], Any]]] = [
+                (
+                    f"vf:{v}",
+                    lambda vv=v: (
+                        vv,
+                        _safe_direct(
+                            "vehicle_file",
+                            lambda: client.get_vehicle_file(vv, register_vin_secret=mask_personal_data),
+                        ),
+                    ),
+                )
+                for v in vins_to_fetch
+            ]
+            if include_extended:
+                p1b_tasks.extend([
+                    ("ext_sim_detail", lambda: _safe_extended_direct("sim_cert_record_detail", lambda: client.get_sim_cert_record_detail(first_vin))),
+                    ("ext_mall_msg", lambda: _safe_extended_direct("mall_message_paging", client.get_mall_messages)),
+                    ("ext_mall_unread", lambda: _safe_extended_direct("mall_message_unread_count", client.get_mall_message_unread_count)),
+                    ("ext_birthday", lambda: _safe_extended_direct("member_birthday_reminder", client.get_member_birthday_reminder)),
+                    ("ext_dealers", lambda: _safe_extended_direct("order_dealer_list", client.get_order_dealer_list)),
+                ])
+            p1b_res = _run_tasks(p1b_tasks)
+            if auth_error_msg:
+                return _auth_abort()
+            for v in vins_to_fetch:
+                _, vf_raw = p1b_res[f"vf:{v}"]
+                if isinstance(vf_raw, list):
+                    for rec in vf_raw:
+                        if isinstance(rec, Mapping):
+                            rec_vin = _safe_str(rec.get("vin")) or v
+                            if mask_personal_data:
+                                register_secret_value(rec_vin)
+                            detail_by_vin[rec_vin] = rec
+                elif isinstance(vf_raw, Mapping):
+                    detail_by_vin[v] = vf_raw
+            extended_direct: dict[str, Any] = (
+                {
+                    "sim_cert_detail": p1b_res["ext_sim_detail"],
+                    "mall_messages": p1b_res["ext_mall_msg"],
+                    "mall_unread_count": p1b_res["ext_mall_unread"],
+                    "birthday_reminder": p1b_res["ext_birthday"],
+                    "order_dealers": p1b_res["ext_dealers"],
                 }
-                if not mask_personal_data:
-                    fav_entry["vin"] = car_vin_i
-                    fav_entry["plate_no"] = car_plate_i
-                sanitized_favs.append(fav_entry)
+                if include_extended
+                else {}
+            )
+        else:
+            for vin in vins_to_fetch:
+                vf_raw = _safe_direct(
+                    "vehicle_file",
+                    lambda v=vin: client.get_vehicle_file(v, register_vin_secret=mask_personal_data),
+                )
+                if auth_error_msg:
+                    return _auth_abort()
+                if isinstance(vf_raw, list):
+                    for rec in vf_raw:
+                        if isinstance(rec, Mapping):
+                            rec_vin = _safe_str(rec.get("vin")) or vin
+                            if mask_personal_data:
+                                register_secret_value(rec_vin)
+                            detail_by_vin[rec_vin] = rec
+                elif isinstance(vf_raw, Mapping):
+                    detail_by_vin[vin] = vf_raw
 
-            gric_result["vehicles"] = sanitized_favs
-            gric_result["jwt_expires_in_sec"] = max(0, int(active_exp - ref_ts)) if active_exp > 0 else None
+            sim_raw = _safe_direct("sim_cert_record", client.get_sim_cert_records)
+            if auth_error_msg:
+                return _auth_abort()
+            sim_by_vin = {}
+            if isinstance(sim_raw, list):
+                for rec in sim_raw:
+                    if isinstance(rec, Mapping):
+                        rec_vin = _safe_str(rec.get("vin"))
+                        if rec_vin:
+                            if not first_vin:
+                                first_vin = rec_vin
+                            if mask_personal_data:
+                                register_secret_value(rec_vin)
+                            sim_by_vin[rec_vin] = rec
 
-            if chosen_car is None or veh_client is None:
-                gric_result["status"] = "ok"
-                gric_result["message"] = "GRIC 登录成功，但未查询到绑定车辆。"
-            else:
-                car_vin = boot["car_vin"]
-                series_code = boot["series_code"]
-                tsp_platform = boot["tsp_platform"]
+            # Section A.13 扩展直连只读接口（单点隔离）
+            extended_direct = {}
+            if include_extended:
+                extended_direct = {
+                    "sim_cert_detail": _safe_extended_direct(
+                        "sim_cert_record_detail",
+                        lambda: client.get_sim_cert_record_detail(first_vin),
+                    ),
+                    "mall_messages": _safe_extended_direct("mall_message_paging", client.get_mall_messages),
+                    "mall_unread_count": _safe_extended_direct(
+                        "mall_message_unread_count", client.get_mall_message_unread_count
+                    ),
+                    "birthday_reminder": _safe_extended_direct(
+                        "member_birthday_reminder", client.get_member_birthday_reminder
+                    ),
+                    "order_dealers": _safe_extended_direct("order_dealer_list", client.get_order_dealer_list),
+                }
 
-                def _gric_resp_error(resp_payload: Mapping[str, Any] | None) -> str:
-                    ec, em = _extract_code_and_msg(resp_payload)
-                    if ec and em:
-                        return redact_text(f"{ec}: {em}")[:140]
-                    return redact_text(em or ec or "业务返回非成功")[:140]
+        profile = _sanitize_profile(
+            user_info=user_info,
+            member_info=member_info,
+            energy_expire=energy_expire,
+            all_count=all_count,
+            is_owner=is_owner,
+            mask_personal_data=mask_personal_data,
+        )
+        vehicles = _sanitize_vehicles(
+            aftersale_list=aftersale_list,
+            detail_by_vin=detail_by_vin,
+            sim_by_vin=sim_by_vin,
+            mask_personal_data=mask_personal_data,
+        )
 
-                # vehicle-detail
-                try:
-                    vd_resp = veh_client.get_vehicle_detail()
-                    vd_data = vd_resp.get("data") if isinstance(vd_resp.get("data"), Mapping) else {}
-                    if mask_personal_data:
-                        for secret_key in ("iccid", "imsi", "msisdn", "tboxId", "vin"):
-                            sec_val = _safe_str(vd_data.get(secret_key))
-                            if sec_val:
-                                register_secret_value(sec_val)
-                    if is_api_ok(vd_resp):
-                        endpoint_statuses["gric_vehicle_detail"] = {"ok": True}
-                        raw_plate = _safe_str(vd_data.get("plateNo") or chosen_car.get("plateNo"))
-                        vd_out: dict[str, Any] = {
-                            "model_name": _safe_str(vd_data.get("modelName") or chosen_car.get("modelName")),
-                            "item_name": _safe_str(vd_data.get("itemName") or chosen_car.get("itemName")),
-                            "series_code": _safe_str(vd_data.get("seriesCode") or series_code),
-                            "plate_masked": mask_plate(raw_plate),
-                            "color_name": _safe_str(
-                                vd_data.get("colorName")
-                                or vd_data.get("exteriorColorName")
-                                or chosen_car.get("colorName")
-                                or chosen_car.get("appearanceName")
-                            ),
-                            "tsp_platform": tsp_platform,
-                            "vin_masked": mask_vin(car_vin),
-                        }
-                        if not mask_personal_data:
-                            vd_out["vin"] = car_vin
-                            vd_out["plate_no"] = raw_plate
-                            vd_out["iccid"] = _safe_str(vd_data.get("iccid"))
-                            vd_out["imsi"] = _safe_str(vd_data.get("imsi"))
-                            vd_out["msisdn"] = _safe_str(vd_data.get("msisdn"))
-                            vd_out["tbox_id"] = _safe_str(vd_data.get("tboxId"))
-                        gric_result["vehicle_detail"] = vd_out
-                    else:
-                        endpoint_statuses["gric_vehicle_detail"] = {
-                            "ok": False,
-                            "error": _gric_resp_error(vd_resp),
-                        }
-                except Exception as exc:
-                    endpoint_statuses["gric_vehicle_detail"] = {
-                        "ok": False,
-                        "error": redact_text(str(exc))[:140],
+        # 第二阶段：GRIC 车联实时状态与扩展只读接口
+        gric_jwt_updated = False
+        new_gric_jwt = ""
+        new_gric_jwt_exp = 0
+        cleaned_gric_secret = str(gric_secret or "").strip()
+        if cleaned_gric_secret:
+            register_secret_value(cleaned_gric_secret)
+
+        if not include_gric:
+            gric_result: dict[str, Any] = {
+                "status": "skipped",
+                "message": "本次仅采集直连车辆档案与账户扩展参数。",
+                "extended": {},
+            }
+        elif not cleaned_gric_secret:
+            gric_result = {
+                "status": "not_configured",
+                "message": (
+                    "未配置 GRIC 车联密钥（gricSecret），已采集现有 Token 直连可获取的车辆档案与账户扩展参数；"
+                    "配置后可解锁实时电量/油量、续航、里程、胎压与门窗锁态。"
+                ),
+                "extended": {},
+            }
+        else:
+            gric_result = {
+                "status": "error",
+                "message": "",
+                "vehicles": [],
+                "vehicle_detail": None,
+                "vehicle_status": None,
+                "unread_car_messages": None,
+                "jwt_expires_in_sec": None,
+                "extended": {},
+            }
+            try:
+                boot = _bootstrap_gric_vehicle_session(
+                    token=token,
+                    device_id=device_id,
+                    secrets=secrets,
+                    gric_secret=cleaned_gric_secret,
+                    lynkco_appsecret=lynkco_appsecret,
+                    cached_gric_jwt=cached_gric_jwt,
+                    cached_gric_jwt_exp=cached_gric_jwt_exp,
+                    session=sess,
+                    now_ts=ref_ts,
+                    mask_personal_data=mask_personal_data,
+                )
+                gric_jwt_updated = boot["gric_jwt_updated"]
+                new_gric_jwt = boot["new_gric_jwt"]
+                new_gric_jwt_exp = boot["new_gric_jwt_exp"]
+                active_exp = boot["active_exp"]
+                fav_items = boot["fav_items"]
+                chosen_car = boot["chosen_car"]
+                veh_client = boot["veh_client"]
+
+                _set_ep("gric_favorite_vehicles", {"ok": True})
+                sanitized_favs: list[dict[str, Any]] = []
+                for car in fav_items:
+                    car_vin_i = _safe_str(car.get("vin"))
+                    car_plate_i = _safe_str(car.get("plateNo"))
+                    fav_entry: dict[str, Any] = {
+                        "vin_masked": mask_vin(car_vin_i),
+                        "plate_masked": mask_plate(car_plate_i),
+                        "model_name": _safe_str(car.get("modelName")),
+                        "series_code": _safe_str(car.get("seriesCode")),
+                        "default": bool(car.get("defaultCarFlag")),
                     }
+                    if not mask_personal_data:
+                        fav_entry["vin"] = car_vin_i
+                        fav_entry["plate_no"] = car_plate_i
+                    sanitized_favs.append(fav_entry)
 
-                # vehicle/status/latest
-                try:
-                    vs_resp = veh_client.get_vehicle_status_latest()
-                    if is_api_ok(vs_resp):
-                        endpoint_statuses["gric_vehicle_status"] = {"ok": True}
-                        gric_result["vehicle_status"] = parse_gric_vehicle_status(
-                            vs_resp,
-                            strip_gps=mask_personal_data,
-                        )
-                    else:
-                        endpoint_statuses["gric_vehicle_status"] = {
-                            "ok": False,
-                            "error": _gric_resp_error(vs_resp),
-                        }
-                except Exception as exc:
-                    endpoint_statuses["gric_vehicle_status"] = {
-                        "ok": False,
-                        "error": redact_text(str(exc))[:140],
-                    }
+                gric_result["vehicles"] = sanitized_favs
+                gric_result["jwt_expires_in_sec"] = max(0, int(active_exp - ref_ts)) if active_exp > 0 else None
 
-                # messageCount (v2.0 -> v1.0 fallback)
-                try:
-                    mc_resp = veh_client.get_car_message_count()
-                    if is_api_ok(mc_resp):
-                        endpoint_statuses["gric_message_count"] = {"ok": True}
-                        mc_data = mc_resp.get("data")
-                        if isinstance(mc_data, Mapping):
-                            gric_result["unread_car_messages"] = _safe_int(
-                                _first_present(
-                                    mc_data,
-                                    "unreadTotal",
-                                    "unreadCount",
-                                    "unReadCount",
-                                    "alarmsTotal",
-                                    "total",
-                                    "count",
-                                )
-                            )
-                        else:
-                            gric_result["unread_car_messages"] = _safe_int(mc_data)
-                    else:
-                        endpoint_statuses["gric_message_count"] = {
-                            "ok": False,
-                            "error": _gric_resp_error(mc_resp),
-                        }
-                except Exception as exc:
-                    endpoint_statuses["gric_message_count"] = {
-                        "ok": False,
-                        "error": redact_text(str(exc))[:140],
-                    }
+                if chosen_car is None or veh_client is None:
+                    gric_result["status"] = "ok"
+                    gric_result["message"] = "GRIC 登录成功，但未查询到绑定车辆。"
+                else:
+                    car_vin = boot["car_vin"]
+                    series_code = boot["series_code"]
+                    tsp_platform = boot["tsp_platform"]
 
-                # Section A.2 – A.12 扩展只读接口（单点防御隔离，永不拖垮主快照）
-                if include_extended:
+                    def _gric_resp_error(resp_payload: Mapping[str, Any] | None) -> str:
+                        ec, em = _extract_code_and_msg(resp_payload)
+                        if ec and em:
+                            return redact_text(f"{ec}: {em}")[:140]
+                        return redact_text(em or ec or "业务返回非成功")[:140]
+
+                    def _fetch_vehicle_detail() -> dict[str, Any] | None:
+                        try:
+                            vd_resp = veh_client.get_vehicle_detail()
+                            vd_data = vd_resp.get("data") if isinstance(vd_resp.get("data"), Mapping) else {}
+                            if mask_personal_data:
+                                for secret_key in ("iccid", "imsi", "msisdn", "tboxId", "vin"):
+                                    sec_val = _safe_str(vd_data.get(secret_key))
+                                    if sec_val:
+                                        register_secret_value(sec_val)
+                            if is_api_ok(vd_resp):
+                                _set_ep("gric_vehicle_detail", {"ok": True})
+                                raw_plate = _safe_str(vd_data.get("plateNo") or chosen_car.get("plateNo"))
+                                vd_out: dict[str, Any] = {
+                                    "model_name": _safe_str(vd_data.get("modelName") or chosen_car.get("modelName")),
+                                    "item_name": _safe_str(vd_data.get("itemName") or chosen_car.get("itemName")),
+                                    "series_code": _safe_str(vd_data.get("seriesCode") or series_code),
+                                    "plate_masked": mask_plate(raw_plate),
+                                    "color_name": _safe_str(
+                                        vd_data.get("colorName")
+                                        or vd_data.get("exteriorColorName")
+                                        or chosen_car.get("colorName")
+                                        or chosen_car.get("appearanceName")
+                                    ),
+                                    "tsp_platform": tsp_platform,
+                                    "vin_masked": mask_vin(car_vin),
+                                }
+                                if not mask_personal_data:
+                                    vd_out["vin"] = car_vin
+                                    vd_out["plate_no"] = raw_plate
+                                    vd_out["iccid"] = _safe_str(vd_data.get("iccid"))
+                                    vd_out["imsi"] = _safe_str(vd_data.get("imsi"))
+                                    vd_out["msisdn"] = _safe_str(vd_data.get("msisdn"))
+                                    vd_out["tbox_id"] = _safe_str(vd_data.get("tboxId"))
+                                return vd_out
+                            _set_ep("gric_vehicle_detail", {"ok": False, "error": _gric_resp_error(vd_resp)})
+                        except Exception as exc:
+                            _set_ep("gric_vehicle_detail", {"ok": False, "error": redact_text(str(exc))[:140]})
+                        return None
+
+                    def _fetch_vehicle_status() -> dict[str, Any] | None:
+                        try:
+                            vs_resp = veh_client.get_vehicle_status_latest()
+                            if is_api_ok(vs_resp):
+                                _set_ep("gric_vehicle_status", {"ok": True})
+                                return parse_gric_vehicle_status(vs_resp, strip_gps=mask_personal_data)
+                            _set_ep("gric_vehicle_status", {"ok": False, "error": _gric_resp_error(vs_resp)})
+                        except Exception as exc:
+                            _set_ep("gric_vehicle_status", {"ok": False, "error": redact_text(str(exc))[:140]})
+                        return None
+
+                    def _fetch_message_count() -> int | None:
+                        try:
+                            mc_resp = veh_client.get_car_message_count()
+                            if is_api_ok(mc_resp):
+                                _set_ep("gric_message_count", {"ok": True})
+                                mc_data = mc_resp.get("data")
+                                if isinstance(mc_data, Mapping):
+                                    return _safe_int(
+                                        _first_present(
+                                            mc_data,
+                                            "unreadTotal",
+                                            "unreadCount",
+                                            "unReadCount",
+                                            "alarmsTotal",
+                                            "total",
+                                            "count",
+                                        )
+                                    )
+                                return _safe_int(mc_data)
+                            _set_ep("gric_message_count", {"ok": False, "error": _gric_resp_error(mc_resp)})
+                        except Exception as exc:
+                            _set_ep("gric_message_count", {"ok": False, "error": redact_text(str(exc))[:140]})
+                        return None
+
                     def _safe_gric_ext(ep_key: str, fn: Callable[[], dict[str, Any]]) -> Any:
                         t0 = time.monotonic()
                         try:
                             resp = fn()
                         except Exception as exc:
                             ms = int((time.monotonic() - t0) * 1000)
-                            endpoint_statuses[ep_key] = {
-                                "ok": False,
-                                "ms": ms,
-                                "error": redact_text(str(exc))[:140],
-                            }
+                            _set_ep(ep_key, {"ok": False, "ms": ms, "error": redact_text(str(exc))[:140]})
                             return None
                         ms = int((time.monotonic() - t0) * 1000)
                         if not is_api_ok(resp):
-                            endpoint_statuses[ep_key] = {
-                                "ok": False,
-                                "ms": ms,
-                                "error": _gric_resp_error(resp),
-                            }
+                            _set_ep(ep_key, {"ok": False, "ms": ms, "error": _gric_resp_error(resp)})
                             return None
-                        endpoint_statuses[ep_key] = {"ok": True, "ms": ms}
+                        _set_ep(ep_key, {"ok": True, "ms": ms})
                         data = resp.get("data")
                         return _scrub_extended_pii(data) if mask_personal_data else data
 
-                    gric_result["extended"] = {
-                        "power_mode": _safe_gric_ext("gric_power_mode", veh_client.get_power_mode),
-                        "widget_status": _safe_gric_ext("gric_widget_status", veh_client.get_widget_status),
-                        "capabilities": _safe_gric_ext("gric_capabilities", veh_client.get_capabilities),
-                        "permissions": _safe_gric_ext("gric_permissions", veh_client.get_permissions),
-                        # journalLog/onOff 是写开关接口（serviceId=JOU），只读快照严禁主动调用。
-                        "journal_log_status": None,
-                        "charging": {
-                            "latest_soc": _safe_gric_ext("gric_charge_latest_soc", veh_client.get_latest_soc),
-                            "latest_discharge_soc": _safe_gric_ext(
-                                "gric_charge_latest_discharge_soc", veh_client.get_latest_discharge_soc
-                            ),
-                            "charging_plan": _safe_gric_ext(
-                                "gric_charge_plan_new", veh_client.get_charging_plan_new
-                            ),
-                            "once_charging_plan": _safe_gric_ext(
-                                "gric_charge_once_plan", veh_client.get_once_charging_plan
-                            ),
-                            "booking_charge": _safe_gric_ext(
-                                "gric_charge_booking", veh_client.get_booking_charge
-                            ),
-                            "travel_plan": _safe_gric_ext(
-                                "gric_charge_travel_plan", veh_client.get_travel_plan
-                            ),
-                            "booking_vtm": _safe_gric_ext(
-                                "gric_charge_booking_vtm", veh_client.get_booking_vtm
-                            ),
-                        },
-                        "flow": _safe_gric_ext("gric_flow", veh_client.get_vehicle_flow),
-                        "ota": {
-                            "version": _safe_gric_ext("gric_ota_version", veh_client.get_ota_version),
-                            "check_app": _safe_gric_ext("gric_ota_check_app", veh_client.get_ota_check_app),
-                            "setting": _safe_gric_ext("gric_ota_setting", veh_client.get_ota_setting),
-                        },
-                        "car_messages": _safe_gric_ext(
-                            "gric_car_message_list", veh_client.get_car_message_list
-                        ),
-                        "sentinel": {
-                            "parking_pics": _safe_gric_ext(
-                                "gric_parking_pics", veh_client.get_parking_photos
-                            ),
-                            "alarm_events": _safe_gric_ext(
-                                "gric_sentinel_events",
-                                lambda: veh_client.get_sentinel_alarm_events(vin=car_vin, now_ts=ref_ts),
-                            ),
-                            "photos": _safe_gric_ext(
-                                "gric_sentinel_photos", veh_client.get_sentinel_photos
-                            ),
-                            "files": _safe_gric_ext(
-                                "gric_sentinel_files",
-                                lambda: veh_client.get_sentinel_files(now_ts=ref_ts),
-                            ),
-                        },
-                        "fences": _safe_gric_ext("gric_fences", veh_client.get_fences),
-                        "cabin": {
-                            "climate_schedules": _safe_gric_ext(
-                                "gric_climate_schedules", veh_client.get_climate_schedule_list
-                            ),
-                            "smart_temp": _safe_gric_ext("gric_smart_temp", veh_client.get_smart_temp),
-                            "temperature_pattern": _safe_gric_ext(
-                                "gric_temperature_pattern", veh_client.get_temperature_pattern
-                            ),
-                            "fragrance": _safe_gric_ext(
-                                "gric_vehicle_fragrance", veh_client.get_vehicle_fragrance
-                            ),
-                            "fridge": _safe_gric_ext("gric_fridge_data", veh_client.get_fridge_data),
-                            "freezer": _safe_gric_ext("gric_freezer_data", veh_client.get_freezer_data),
-                            "oxygen_supply": _safe_gric_ext(
-                                "gric_oxygen_supply", veh_client.get_oxygen_supply
-                            ),
-                            "ai_climate": _safe_gric_ext("gric_ai_climate", veh_client.get_ai_climate),
-                        },
-                        "digital_keys": {
-                            "dkbs_keys": _safe_gric_ext("gric_dkbs_key_list", veh_client.get_dkbs_key_list),
-                            "ccc_keys": _safe_gric_ext(
-                                "gric_dkbs_ccc_key_list", veh_client.get_dkbs_ccc_key_list
-                            ),
-                            "remaining_slots": _safe_gric_ext(
-                                "gric_dkbs_remaining_slots", veh_client.get_dkbs_remaining_slots
-                            ),
-                            "bks_keys": _safe_gric_ext("gric_bks_key_list", veh_client.get_bks_key_list),
-                        },
-                        "vehicle_shares": {
-                            "share_count": _safe_gric_ext(
-                                "gric_share_count", veh_client.get_vehicle_share_count
-                            ),
-                            "share_list": _safe_gric_ext(
-                                "gric_share_list", veh_client.get_vehicle_share_list
-                            ),
-                            "share_histories": _safe_gric_ext(
-                                "gric_share_histories", veh_client.get_vehicle_share_histories
-                            ),
-                        },
-                        "rankings": {
-                            "mileage": _safe_gric_ext("gric_rank_mileage", veh_client.get_rank_mileage),
-                            "fuel_consumption": _safe_gric_ext(
-                                "gric_rank_fuel", veh_client.get_rank_fuel_consumption
-                            ),
-                            "electricity_consumption": _safe_gric_ext(
-                                "gric_rank_electricity", veh_client.get_rank_electricity_consumption
-                            ),
-                        },
-                    }
+                    gric_tasks: list[tuple[str, Callable[[], Any]]] = [
+                        ("gric_vehicle_detail", _fetch_vehicle_detail),
+                        ("gric_vehicle_status", _fetch_vehicle_status),
+                        ("gric_message_count", _fetch_message_count),
+                    ]
+                    if include_extended:
+                        gric_tasks.extend([
+                            ("gric_power_mode", lambda: _safe_gric_ext("gric_power_mode", veh_client.get_power_mode)),
+                            ("gric_widget_status", lambda: _safe_gric_ext("gric_widget_status", veh_client.get_widget_status)),
+                            ("gric_capabilities", lambda: _safe_gric_ext("gric_capabilities", veh_client.get_capabilities)),
+                            ("gric_permissions", lambda: _safe_gric_ext("gric_permissions", veh_client.get_permissions)),
+                            ("gric_charge_latest_soc", lambda: _safe_gric_ext("gric_charge_latest_soc", veh_client.get_latest_soc)),
+                            ("gric_charge_latest_discharge_soc", lambda: _safe_gric_ext("gric_charge_latest_discharge_soc", veh_client.get_latest_discharge_soc)),
+                            ("gric_charge_plan_new", lambda: _safe_gric_ext("gric_charge_plan_new", veh_client.get_charging_plan_new)),
+                            ("gric_charge_once_plan", lambda: _safe_gric_ext("gric_charge_once_plan", veh_client.get_once_charging_plan)),
+                            ("gric_charge_booking", lambda: _safe_gric_ext("gric_charge_booking", veh_client.get_booking_charge)),
+                            ("gric_charge_travel_plan", lambda: _safe_gric_ext("gric_charge_travel_plan", veh_client.get_travel_plan)),
+                            ("gric_charge_booking_vtm", lambda: _safe_gric_ext("gric_charge_booking_vtm", veh_client.get_booking_vtm)),
+                            ("gric_flow", lambda: _safe_gric_ext("gric_flow", veh_client.get_vehicle_flow)),
+                            ("gric_ota_version", lambda: _safe_gric_ext("gric_ota_version", veh_client.get_ota_version)),
+                            ("gric_ota_check_app", lambda: _safe_gric_ext("gric_ota_check_app", veh_client.get_ota_check_app)),
+                            ("gric_ota_setting", lambda: _safe_gric_ext("gric_ota_setting", veh_client.get_ota_setting)),
+                            ("gric_car_message_list", lambda: _safe_gric_ext("gric_car_message_list", veh_client.get_car_message_list)),
+                            ("gric_parking_pics", lambda: _safe_gric_ext("gric_parking_pics", veh_client.get_parking_photos)),
+                            ("gric_sentinel_events", lambda: _safe_gric_ext("gric_sentinel_events", lambda: veh_client.get_sentinel_alarm_events(vin=car_vin, now_ts=ref_ts))),
+                            ("gric_sentinel_photos", lambda: _safe_gric_ext("gric_sentinel_photos", veh_client.get_sentinel_photos)),
+                            ("gric_sentinel_files", lambda: _safe_gric_ext("gric_sentinel_files", lambda: veh_client.get_sentinel_files(now_ts=ref_ts))),
+                            ("gric_fences", lambda: _safe_gric_ext("gric_fences", veh_client.get_fences)),
+                            ("gric_climate_schedules", lambda: _safe_gric_ext("gric_climate_schedules", veh_client.get_climate_schedule_list)),
+                            ("gric_smart_temp", lambda: _safe_gric_ext("gric_smart_temp", veh_client.get_smart_temp)),
+                            ("gric_temperature_pattern", lambda: _safe_gric_ext("gric_temperature_pattern", veh_client.get_temperature_pattern)),
+                            ("gric_vehicle_fragrance", lambda: _safe_gric_ext("gric_vehicle_fragrance", veh_client.get_vehicle_fragrance)),
+                            ("gric_fridge_data", lambda: _safe_gric_ext("gric_fridge_data", veh_client.get_fridge_data)),
+                            ("gric_freezer_data", lambda: _safe_gric_ext("gric_freezer_data", veh_client.get_freezer_data)),
+                            ("gric_oxygen_supply", lambda: _safe_gric_ext("gric_oxygen_supply", veh_client.get_oxygen_supply)),
+                            ("gric_ai_climate", lambda: _safe_gric_ext("gric_ai_climate", veh_client.get_ai_climate)),
+                            ("gric_dkbs_key_list", lambda: _safe_gric_ext("gric_dkbs_key_list", veh_client.get_dkbs_key_list)),
+                            ("gric_dkbs_ccc_key_list", lambda: _safe_gric_ext("gric_dkbs_ccc_key_list", veh_client.get_dkbs_ccc_key_list)),
+                            ("gric_dkbs_remaining_slots", lambda: _safe_gric_ext("gric_dkbs_remaining_slots", veh_client.get_dkbs_remaining_slots)),
+                            ("gric_bks_key_list", lambda: _safe_gric_ext("gric_bks_key_list", veh_client.get_bks_key_list)),
+                            ("gric_share_count", lambda: _safe_gric_ext("gric_share_count", veh_client.get_vehicle_share_count)),
+                            ("gric_share_list", lambda: _safe_gric_ext("gric_share_list", veh_client.get_vehicle_share_list)),
+                            ("gric_share_histories", lambda: _safe_gric_ext("gric_share_histories", veh_client.get_vehicle_share_histories)),
+                            ("gric_rank_mileage", lambda: _safe_gric_ext("gric_rank_mileage", veh_client.get_rank_mileage)),
+                            ("gric_rank_fuel", lambda: _safe_gric_ext("gric_rank_fuel", veh_client.get_rank_fuel_consumption)),
+                            ("gric_rank_electricity", lambda: _safe_gric_ext("gric_rank_electricity", veh_client.get_rank_electricity_consumption)),
+                        ])
 
-                if endpoint_statuses.get("gric_vehicle_status", {}).get("ok"):
-                    gric_result["status"] = "ok"
-                    gric_result["message"] = (
-                        "GRIC 实时车况采集完成（已自动剔除原始 GPS 坐标）。"
-                        if mask_personal_data
-                        else "GRIC 实时车况采集完成。"
-                    )
-                else:
-                    first_err = ""
-                    for ep_key in ("gric_vehicle_status", "gric_vehicle_detail", "gric_message_count"):
-                        ep_err = _safe_str((endpoint_statuses.get(ep_key) or {}).get("error"))
-                        if ep_err:
-                            first_err = ep_err
-                            break
-                    gric_result["status"] = "error"
-                    gric_result["message"] = f"GRIC 车况接口未返回有效数据：{first_err or '未知错误'}"
-        except PermissionError as exc:
-            msg = redact_text(str(exc))[:180]
-            endpoint_statuses["gric_auth"] = {"ok": False, "error": msg}
-            gric_result["status"] = "error"
-            gric_result["message"] = f"GRIC 鉴权失败：{msg}"
-        except Exception as exc:
-            msg = redact_text(str(exc))[:180]
-            endpoint_statuses["gric_error"] = {"ok": False, "error": msg}
-            gric_result["status"] = "error"
-            gric_result["message"] = f"GRIC 车联暂不可用：{msg}"
+                    gric_res_map = _run_tasks(gric_tasks)
+                    gric_result["vehicle_detail"] = gric_res_map["gric_vehicle_detail"]
+                    gric_result["vehicle_status"] = gric_res_map["gric_vehicle_status"]
+                    gric_result["unread_car_messages"] = gric_res_map["gric_message_count"]
 
-    return {
-        "ok": True,
-        "checked_at": checked_at,
-        "profile": profile,
-        "vehicles": vehicles,
-        "extended_direct": extended_direct,
-        "gric": gric_result,
-        "endpoint_statuses": endpoint_statuses,
-        "gric_jwt_updated": gric_jwt_updated,
-        "new_gric_jwt": new_gric_jwt,
-        "new_gric_jwt_exp": new_gric_jwt_exp,
-    }
+                    if include_extended:
+                        gric_result["extended"] = {
+                            "power_mode": gric_res_map["gric_power_mode"],
+                            "widget_status": gric_res_map["gric_widget_status"],
+                            "capabilities": gric_res_map["gric_capabilities"],
+                            "permissions": gric_res_map["gric_permissions"],
+                            "journal_log_status": None,
+                            "charging": {
+                                "latest_soc": gric_res_map["gric_charge_latest_soc"],
+                                "latest_discharge_soc": gric_res_map["gric_charge_latest_discharge_soc"],
+                                "charging_plan": gric_res_map["gric_charge_plan_new"],
+                                "once_charging_plan": gric_res_map["gric_charge_once_plan"],
+                                "booking_charge": gric_res_map["gric_charge_booking"],
+                                "travel_plan": gric_res_map["gric_charge_travel_plan"],
+                                "booking_vtm": gric_res_map["gric_charge_booking_vtm"],
+                            },
+                            "flow": gric_res_map["gric_flow"],
+                            "ota": {
+                                "version": gric_res_map["gric_ota_version"],
+                                "check_app": gric_res_map["gric_ota_check_app"],
+                                "setting": gric_res_map["gric_ota_setting"],
+                            },
+                            "car_messages": gric_res_map["gric_car_message_list"],
+                            "sentinel": {
+                                "parking_pics": gric_res_map["gric_parking_pics"],
+                                "alarm_events": gric_res_map["gric_sentinel_events"],
+                                "photos": gric_res_map["gric_sentinel_photos"],
+                                "files": gric_res_map["gric_sentinel_files"],
+                            },
+                            "fences": gric_res_map["gric_fences"],
+                            "cabin": {
+                                "climate_schedules": gric_res_map["gric_climate_schedules"],
+                                "smart_temp": gric_res_map["gric_smart_temp"],
+                                "temperature_pattern": gric_res_map["gric_temperature_pattern"],
+                                "fragrance": gric_res_map["gric_vehicle_fragrance"],
+                                "fridge": gric_res_map["gric_fridge_data"],
+                                "freezer": gric_res_map["gric_freezer_data"],
+                                "oxygen_supply": gric_res_map["gric_oxygen_supply"],
+                                "ai_climate": gric_res_map["gric_ai_climate"],
+                            },
+                            "digital_keys": {
+                                "dkbs_keys": gric_res_map["gric_dkbs_key_list"],
+                                "ccc_keys": gric_res_map["gric_dkbs_ccc_key_list"],
+                                "remaining_slots": gric_res_map["gric_dkbs_remaining_slots"],
+                                "bks_keys": gric_res_map["gric_bks_key_list"],
+                            },
+                            "vehicle_shares": {
+                                "share_count": gric_res_map["gric_share_count"],
+                                "share_list": gric_res_map["gric_share_list"],
+                                "share_histories": gric_res_map["gric_share_histories"],
+                            },
+                            "rankings": {
+                                "mileage": gric_res_map["gric_rank_mileage"],
+                                "fuel_consumption": gric_res_map["gric_rank_fuel"],
+                                "electricity_consumption": gric_res_map["gric_rank_electricity"],
+                            },
+                        }
+
+                    if endpoint_statuses.get("gric_vehicle_status", {}).get("ok"):
+                        gric_result["status"] = "ok"
+                        gric_result["message"] = (
+                            "GRIC 实时车况采集完成（已自动剔除原始 GPS 坐标）。"
+                            if mask_personal_data
+                            else "GRIC 实时车况采集完成。"
+                        )
+                    else:
+                        first_err = ""
+                        for ep_key in ("gric_vehicle_status", "gric_vehicle_detail", "gric_message_count"):
+                            ep_err = _safe_str((endpoint_statuses.get(ep_key) or {}).get("error"))
+                            if ep_err:
+                                first_err = ep_err
+                                break
+                        gric_result["status"] = "error"
+                        gric_result["message"] = f"GRIC 车况接口未返回有效数据：{first_err or '未知错误'}"
+            except PermissionError as exc:
+                msg = redact_text(str(exc))[:180]
+                _set_ep("gric_auth", {"ok": False, "error": msg})
+                gric_result["status"] = "error"
+                gric_result["message"] = f"GRIC 鉴权失败：{msg}"
+            except Exception as exc:
+                msg = redact_text(str(exc))[:180]
+                _set_ep("gric_error", {"ok": False, "error": msg})
+                gric_result["status"] = "error"
+                gric_result["message"] = f"GRIC 车联暂不可用：{msg}"
+
+        return {
+            "ok": True,
+            "checked_at": checked_at,
+            "profile": profile,
+            "vehicles": vehicles,
+            "extended_direct": extended_direct,
+            "gric": gric_result,
+            "endpoint_statuses": endpoint_statuses,
+            "gric_jwt_updated": gric_jwt_updated,
+            "new_gric_jwt": new_gric_jwt,
+            "new_gric_jwt_exp": new_gric_jwt_exp,
+        }
+    finally:
+        if own_session:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
 
 def _extract_paged_items(data: Any, *list_keys: str) -> tuple[list[Any], int | None]:

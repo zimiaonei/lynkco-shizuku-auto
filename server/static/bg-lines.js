@@ -9,6 +9,10 @@
   const reducedMotionQuery = window.matchMedia
     ? window.matchMedia("(prefers-reduced-motion: reduce)")
     : { matches: false };
+  const coarsePointerQuery = window.matchMedia
+    ? window.matchMedia("(pointer: coarse)")
+    : { matches: false };
+  const FRAME_INTERVAL_MS = coarsePointerQuery.matches ? 42 : 33;
 
   let width = 0;
   let height = 0;
@@ -20,6 +24,10 @@
   let smoothY = 0.5;
   let time = 0;
   let lastTs = 0;
+  let lastDrawTs = 0;
+  let cachedDark = false;
+  let cachedRibbonColors = [];
+  let cachedThreadColor = "";
 
   // Curated architectural silk-ribbon curves (delicate multi-layer mist aesthetic)
   const RIBBONS = [
@@ -63,14 +71,19 @@
     return `rgba(71, 85, 105, ${alpha.toFixed(3)})`;
   }
 
+  function refreshThemePalette() {
+    cachedDark = isDarkScheme();
+    cachedRibbonColors = RIBBONS.map((r) => strokeColor(r.tone, r.alpha, cachedDark));
+    cachedThreadColor = cachedDark ? "rgba(148, 163, 184, 0.14)" : "rgba(71, 85, 105, 0.085)";
+  }
+
   function resize() {
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
-    width = window.innerWidth;
-    height = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const parent = canvas.parentElement;
+    width = Math.max(1, Math.floor((parent && parent.clientWidth) || document.documentElement.clientWidth || window.innerWidth));
+    height = Math.max(1, Math.floor((parent && parent.clientHeight) || document.documentElement.clientHeight || window.innerHeight));
     canvas.width = Math.max(1, Math.floor(width * dpr));
     canvas.height = Math.max(1, Math.floor(height * dpr));
-    canvas.style.width = `${width}px`;
-    canvas.style.height = `${height}px`;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     drawFrame(time);
   }
@@ -85,12 +98,12 @@
 
   function drawFrame(t) {
     ctx.clearRect(0, 0, width, height);
-    const dark = isDarkScheme();
+    const dark = cachedDark;
     const px = (smoothX - 0.5) * 18;
     const py = (smoothY - 0.5) * 14;
 
     // 1. Subtle flowing contour silk ribbons
-    const segments = Math.max(24, Math.min(52, Math.floor(width / 34)));
+    const segments = Math.max(20, Math.min(44, Math.floor(width / 38)));
     for (let i = 0; i < RIBBONS.length; i += 1) {
       const r = RIBBONS[i];
       const depthFactor = 0.45 + (i / RIBBONS.length) * 0.75;
@@ -108,7 +121,7 @@
         else ctx.lineTo(x, y);
       }
       ctx.lineWidth = r.width;
-      ctx.strokeStyle = strokeColor(r.tone, r.alpha, dark);
+      ctx.strokeStyle = cachedRibbonColors[i];
       ctx.stroke();
     }
 
@@ -126,7 +139,7 @@
       ctx.moveTo(p0x, p0y);
       ctx.quadraticCurveTo(cpx, cpy, p1x, p1y);
       ctx.lineWidth = 1;
-      ctx.strokeStyle = dark ? "rgba(148, 163, 184, 0.14)" : "rgba(71, 85, 105, 0.085)";
+      ctx.strokeStyle = cachedThreadColor;
       ctx.stroke();
 
       // Gliding light-pulse segment along the curve
@@ -167,9 +180,20 @@
       rafId = null;
       return;
     }
+    if (lastDrawTs && ts - lastDrawTs < FRAME_INTERVAL_MS) {
+      rafId = window.requestAnimationFrame(tick);
+      return;
+    }
+    if (document.querySelector("dialog[open]")) {
+      lastDrawTs = ts;
+      lastTs = ts;
+      rafId = window.requestAnimationFrame(tick);
+      return;
+    }
     if (!lastTs) lastTs = ts;
-    const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
+    const dt = Math.min(0.08, Math.max(0.001, (ts - lastTs) / 1000));
     lastTs = ts;
+    lastDrawTs = ts;
     time += dt;
     smoothX += (pointerX - smoothX) * Math.min(1, dt * 2.4);
     smoothY += (pointerY - smoothY) * Math.min(1, dt * 2.4);
@@ -184,6 +208,7 @@
     }
     if (rafId === null && !document.hidden) {
       lastTs = 0;
+      lastDrawTs = 0;
       rafId = window.requestAnimationFrame(tick);
     }
   }
@@ -210,7 +235,10 @@
     if (document.hidden) stop();
     else start();
   });
-  window.addEventListener("lky:theme-change", () => drawFrame(time));
+  window.addEventListener("lky:theme-change", () => {
+    refreshThemePalette();
+    drawFrame(time);
+  });
   if (typeof reducedMotionQuery.addEventListener === "function") {
     reducedMotionQuery.addEventListener("change", () => {
       if (reducedMotionQuery.matches) {
@@ -222,6 +250,7 @@
     });
   }
 
+  refreshThemePalette();
   resize();
   start();
 })();

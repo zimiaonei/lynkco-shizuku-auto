@@ -2877,6 +2877,94 @@ class TestVehicleModule(unittest.TestCase):
         self.assertEqual(calls_off[0]["command"], "stop")
         self.assertTrue(all(it["timerActivation"] == "0" for it in calls_off[0]["scheduleList"]))
 
+    def test_fetch_vehicle_snapshot_parallel_matches_serial_and_fail_fast(self) -> None:
+        import threading
+
+        future_exp = int(time.time()) + 86400
+        cached_jwt = _make_fake_jwt(future_exp)
+        raw_vin = "L6T79999X9P123456"
+
+        class _ThreadSafeSession:
+            def __init__(self, *, fail_auth: bool = False) -> None:
+                self.fail_auth = fail_auth
+                self.lock = threading.Lock()
+                self.active = 0
+                self.max_active = 0
+
+            def request(self, method, url, **kwargs):
+                with self.lock:
+                    self.active += 1
+                    if self.active > self.max_active:
+                        self.max_active = self.active
+                try:
+                    time.sleep(0.01)
+                    if self.fail_auth and "/auth/user/info" in url:
+                        return _mock_resp({"code": "401", "message": "token expired"})
+                    if "/favorite-vehicles" in url:
+                        return _mock_resp({"code": "0", "data": [{"vin": raw_vin, "seriesCode": "L743", "defaultCarFlag": True}]})
+                    if "/afterSale/vehicleFile" in url:
+                        return _mock_resp({"code": "success", "data": [{"vin": raw_vin, "vehicleTypeName": "领克07"}]})
+                    if "/vehicleFile" in url:
+                        return _mock_resp({"code": "success", "data": [{"vin": raw_vin, "plateNo": "苏F·PAR01"}]})
+                    if "/sim/cert/record" in url:
+                        return _mock_resp({"code": "success", "data": [{"vin": raw_vin, "status": "1"}]})
+                    if "/vehicle/status/latest" in url:
+                        return _mock_resp({"code": "0", "data": {"vehicleStatus": {"basicVehicleStatus": {"distanceToEmpty": 520}}}})
+                    if "/messageCount" in url:
+                        return _mock_resp({"code": "0", "data": {"unreadTotal": 3}})
+                    return _mock_resp({"code": "0" if "/ms-" in url else "success", "data": {}})
+                finally:
+                    with self.lock:
+                        self.active -= 1
+
+            def get(self, url, **kwargs):
+                return self.request("GET", url, **kwargs)
+
+            def post(self, url, **kwargs):
+                return self.request("POST", url, **kwargs)
+
+        s_serial = _ThreadSafeSession()
+        s_parallel = _ThreadSafeSession()
+        res_1 = vehicle.fetch_vehicle_and_profile_snapshot(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            session=s_serial,
+            now_ts=1798200000.0,
+            max_workers=1,
+        )
+        res_6 = vehicle.fetch_vehicle_and_profile_snapshot(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            session=s_parallel,
+            now_ts=1798200000.0,
+            max_workers=6,
+        )
+        self.assertTrue(res_1["ok"] and res_6["ok"])
+        self.assertEqual(set(res_1["endpoint_statuses"].keys()), set(res_6["endpoint_statuses"].keys()))
+        self.assertEqual(res_1["gric"]["unread_car_messages"], res_6["gric"]["unread_car_messages"])
+        self.assertEqual(res_1["gric"]["vehicle_status"], res_6["gric"]["vehicle_status"])
+        self.assertGreater(s_parallel.max_active, 1)
+
+        s_auth = _ThreadSafeSession(fail_auth=True)
+        res_auth = vehicle.fetch_vehicle_and_profile_snapshot(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            session=s_auth,
+            max_workers=6,
+        )
+        self.assertFalse(res_auth["ok"])
+        self.assertEqual(res_auth["error_kind"], "auth_invalid")
+
 
 if __name__ == "__main__":
     unittest.main()

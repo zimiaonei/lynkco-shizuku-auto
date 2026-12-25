@@ -716,6 +716,8 @@ class TaskExecutor:
         self.secrets_svc = secrets_svc
         self.clock = clock
         self._session_factory = session_factory
+        self._shared_session: requests.Session | None = None
+        self._shared_session_lock = threading.Lock()
         self._locks_guard = threading.Lock()
         self._loop_locks: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
@@ -826,18 +828,38 @@ class TaskExecutor:
             )
             return cur.rowcount > 0
 
+    def _get_shared_session(self) -> requests.Session:
+        with self._shared_session_lock:
+            if self._shared_session is None:
+                from requests.adapters import HTTPAdapter
+
+                sess = requests.Session()
+                sess.trust_env = False
+                adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+                sess.mount("https://", adapter)
+                sess.mount("http://", adapter)
+                self._shared_session = sess
+            return self._shared_session
+
+    def close(self) -> None:
+        """释放复用的上游 HTTP 连接池（优雅停机时调用）。"""
+        with self._shared_session_lock:
+            sess = self._shared_session
+            self._shared_session = None
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
+
     def _call_with_session(self, fn: Callable[[Any], Any], *, observe_gateway: bool) -> Any:
-        created = self._session_factory is None
-        raw_sess = self._session_factory() if self._session_factory is not None else requests.Session()
-        try:
+        if self._session_factory is not None:
+            raw_sess = self._session_factory()
             sess = _ObservedSession(raw_sess) if observe_gateway else raw_sess
             return fn(sess)
-        finally:
-            if created:
-                try:
-                    raw_sess.close()
-                except Exception:
-                    pass
+        raw_sess = self._get_shared_session()
+        sess = _ObservedSession(raw_sess) if observe_gateway else raw_sess
+        return fn(sess)
 
     async def _refresh_and_persist(
         self,

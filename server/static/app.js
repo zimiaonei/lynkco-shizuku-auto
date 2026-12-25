@@ -40,9 +40,21 @@
     cooldownBannerPrefix: "",
     tickerId: null,
     activeVehicleTab: "tab-veh-live",
+    activeRcPage: "quick",
+    rcLogsMode: "page", // "page" | "scroll"
+    rcLogsFilter: "all", // "all" | "ok" | "fail"
+    rcLogsPage: 1,
+    rcLogsPageSize: 5,
+    rcLogsLoadedCount: 5,
+    rcLogsAll: [],
+    rcLogsScrollObserver: null,
     tripsPage: 1,
     tripsPageSize: 20,
     tripsTotal: 0,
+    tripsLastData: [],
+    tripsChartMetric: "energy", // "energy" | "speed" | "distance" | "combo"
+    tripsChartType: "bar", // "bar" | "line"
+    tripsChartActiveIdx: -1,
     chargingPage: 1,
     chargingPageSize: 20,
     chargingTotal: 0,
@@ -54,7 +66,17 @@
     rcLastSessionId: "",
     depDirty: false,
     savedDeparturePlan: null,
+    lastVehicleRenderKey: "",
+    lastRcActionsKey: "",
   };
+
+  function setTextIfChanged(el, nextText) {
+    if (el && el.textContent !== nextText) el.textContent = nextText;
+  }
+
+  function setClassIfChanged(el, nextClass) {
+    if (el && el.className !== nextClass) el.className = nextClass;
+  }
 
   /* ---------- Utilities & Safe DOM Helpers ---------- */
 
@@ -383,10 +405,10 @@
 
     if (remSec > 0) {
       const pct = Math.min(100, Math.max(0, (remSec / Math.max(1, slot.totalSec)) * 100));
-      btn.disabled = true;
+      if (!btn.disabled) btn.disabled = true;
       btn.style.setProperty("--cd-progress", `${pct.toFixed(1)}%`);
-      badge.textContent = formatMMSS(remSec);
-      badge.hidden = false;
+      setTextIfChanged(badge, formatMMSS(remSec));
+      if (badge.hidden) badge.hidden = false;
     } else {
       if (slot.deadline > 0) {
         slot.deadline = 0;
@@ -412,10 +434,13 @@
           ((action === "status_check" || action === "coupon_check") &&
             state.account.status === "lynkco_logged_out"));
       if (!btn.dataset.busy) {
-        btn.disabled = Boolean(lockedByStatus);
+        const wantDisabled = Boolean(lockedByStatus);
+        if (btn.disabled !== wantDisabled) btn.disabled = wantDisabled;
       }
-      btn.style.setProperty("--cd-progress", "0%");
-      badge.hidden = true;
+      if (btn.style.getPropertyValue("--cd-progress") !== "0%") {
+        btn.style.setProperty("--cd-progress", "0%");
+      }
+      if (!badge.hidden) badge.hidden = true;
     }
     return remSec;
   }
@@ -456,7 +481,7 @@
     // 2. 北京时间实时时钟 & 下次自动签到跳秒倒计时
     const cst = formatCstClock(serverNowMs);
     const clockEl = document.getElementById("dash-cst-clock");
-    if (clockEl) clockEl.textContent = `${cst.timeStr} CST`;
+    setTextIfChanged(clockEl, `${cst.timeStr} CST`);
 
     const nextCdEl = document.getElementById("stat-next-run-countdown");
     const nextHintEl = document.getElementById("stat-next-run-hint");
@@ -467,26 +492,26 @@
     const doneToday = acc.last_success_date === cst.dateStr;
 
     if (todayBadgeEl) {
-      todayBadgeEl.className = "pill";
+      let badgeText = "今日待执行";
+      let badgeCls = "pill pill-brand";
       if (acc.subscription_expired && state.publicInfo?.run_mode === "public") {
-        todayBadgeEl.textContent = "已到期暂停";
-        todayBadgeEl.classList.add("pill-warning");
+        badgeText = "已到期暂停";
+        badgeCls = "pill pill-warning";
       } else if (acc.status === "lynkco_logged_out") {
-        todayBadgeEl.textContent = "领克已登出";
-        todayBadgeEl.classList.add("pill-warning");
+        badgeText = "领克已登出";
+        badgeCls = "pill pill-warning";
       } else if (acc.status === "paused_by_user") {
-        todayBadgeEl.textContent = "已手动暂停";
-        todayBadgeEl.classList.add("pill-warning");
+        badgeText = "已手动暂停";
+        badgeCls = "pill pill-warning";
       } else if (acc.status === "auth_invalid") {
-        todayBadgeEl.textContent = "待重登领克";
-        todayBadgeEl.classList.add("pill-danger");
+        badgeText = "待重登领克";
+        badgeCls = "pill pill-danger";
       } else if (doneToday) {
-        todayBadgeEl.textContent = "✓ 今日已完成";
-        todayBadgeEl.classList.add("pill-success");
-      } else {
-        todayBadgeEl.textContent = "今日待执行";
-        todayBadgeEl.classList.add("pill-brand");
+        badgeText = "✓ 今日已完成";
+        badgeCls = "pill pill-success";
       }
+      setClassIfChanged(todayBadgeEl, badgeCls);
+      setTextIfChanged(todayBadgeEl, badgeText);
     }
 
     if (nextCdEl && nextHintEl) {
@@ -494,26 +519,28 @@
         acc.status !== "active" ||
         (acc.subscription_expired && state.publicInfo?.run_mode === "public")
       ) {
-        nextCdEl.textContent = acc.status === "lynkco_logged_out" ? "已登出领克" : "已暂停";
-        nextHintEl.textContent =
+        setTextIfChanged(nextCdEl, acc.status === "lynkco_logged_out" ? "已登出领克" : "已暂停");
+        setTextIfChanged(
+          nextHintEl,
           acc.status === "lynkco_logged_out"
             ? "当前已手动登出领克 App，重新登录后恢复东八区定时执行"
             : acc.status === "auth_invalid"
             ? "领克登录态已失效，点击「登录领克 App」后恢复自动签到"
-            : "恢复正常状态后将自动恢复东八区定时执行";
+            : "恢复正常状态后将自动恢复东八区定时执行"
+        );
       } else {
         let deltaSec;
         if (doneToday) {
           deltaSec = 86400 - cst.secOfDay + targetSecOfDay;
-          nextHintEl.textContent = `今日已打卡，距明日 ${acc.estimated_run_time} 自动执行`;
+          setTextIfChanged(nextHintEl, `今日已打卡，距明日 ${acc.estimated_run_time} 自动执行`);
         } else if (cst.secOfDay < targetSecOfDay) {
           deltaSec = targetSecOfDay - cst.secOfDay;
-          nextHintEl.textContent = `预计今日 ${acc.estimated_run_time} CST 自动执行`;
+          setTextIfChanged(nextHintEl, `预计今日 ${acc.estimated_run_time} CST 自动执行`);
         } else {
           deltaSec = 0;
-          nextHintEl.textContent = `已进入今日 ${acc.estimated_run_time} 触发窗口，调度队列排队中`;
+          setTextIfChanged(nextHintEl, `已进入今日 ${acc.estimated_run_time} 触发窗口，调度队列排队中`);
         }
-        nextCdEl.textContent = deltaSec > 0 ? formatHHMMSS(deltaSec) : "队列触发中";
+        setTextIfChanged(nextCdEl, deltaSec > 0 ? formatHHMMSS(deltaSec) : "队列触发中");
       }
     }
 
@@ -551,7 +578,12 @@
 
   function ensureTickerRunning() {
     if (state.tickerId !== null) return;
-    state.tickerId = window.setInterval(renderLiveTimers, 250);
+    state.tickerId = window.setInterval(() => {
+      if (!document.hidden) renderLiveTimers();
+    }, 1000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) renderLiveTimers();
+    });
   }
 
   /* ---------- Accessible Form Validation ---------- */
@@ -929,6 +961,7 @@
     }
 
     if (!snapshot || typeof snapshot !== "object") {
+      state.lastVehicleRenderKey = "";
       updatedEl.textContent = state.account?.vault_locked ? "加密已锁定" : "尚未采集";
       wrap.hidden = true;
       wrap.replaceChildren();
@@ -943,6 +976,12 @@
       renderExtendedTabPlaceholder(cabinExtWrap, "暂无座舱与钥匙快照，请先抓取完整车辆参数。");
       return;
     }
+
+    const vehRenderKey = `${Boolean(gricConfigured)}|${Boolean(state.account?.vault_locked)}|${snapshot.checked_at || ""}|${gric.status || ""}|${gric.vehicle_status?.updated_at || ""}|${Object.keys(snapshot.endpoint_statuses || {}).length}`;
+    if (state.lastVehicleRenderKey === vehRenderKey && !wrap.hidden && wrap.childElementCount > 0) {
+      return;
+    }
+    state.lastVehicleRenderKey = vehRenderKey;
 
     if (liveEmpty) liveEmpty.hidden = true;
     updatedEl.textContent = snapshot.checked_at ? `采集于 ${formatIsoShort(snapshot.checked_at)}` : "已采集";
@@ -2400,6 +2439,507 @@
     return remSec > 0 ? `${mins} 分 ${remSec} 秒` : `${mins} 分`;
   }
 
+  function parseTripNum(raw) {
+    if (raw === null || raw === undefined || raw === "") return null;
+    if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
+    const m = String(raw).trim().match(/-?\d+(?:\.\d+)?/);
+    if (!m) return null;
+    const n = Number(m[0]);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function formatTripShortLabel(rawTime, fallbackIdx) {
+    const formatted = formatIsoShort(rawTime);
+    if (formatted && formatted !== "--") {
+      const m = formatted.match(/(?:\d{4}-)(\d{2}-\d{2})\s+(\d{2}:\d{2})/) || formatted.match(/(\d{2}-\d{2})\s+(\d{2}:\d{2})/);
+      if (m) return `${m[1]} ${m[2]}`;
+      const d = formatted.match(/(?:\d{4}-)(\d{2}-\d{2})/) || formatted.match(/(\d{2}-\d{2})/);
+      if (d) return d[1];
+    }
+    return `#${fallbackIdx + 1}`;
+  }
+
+  function formatTripDateOnly(rawTime, fallbackIdx) {
+    const formatted = formatIsoShort(rawTime);
+    if (formatted && formatted !== "--") {
+      const m = formatted.match(/(?:\d{4}-)(\d{2}-\d{2})/) || formatted.match(/(\d{2}-\d{2})/);
+      if (m) return m[1];
+    }
+    return `#${fallbackIdx + 1}`;
+  }
+
+  function extractTripAnalyticsRecords(trips) {
+    const records = trips.map((trip, origIdx) => {
+      const startTime = trip.startTime ?? trip.start_time ?? "";
+      const endTime = trip.endTime ?? trip.end_time ?? "";
+      const sortRaw = startTime || endTime;
+      let sortMs = 0;
+      const nRaw = Number(sortRaw);
+      if (Number.isFinite(nRaw) && nRaw > 0) sortMs = nRaw > 1e11 ? nRaw : nRaw * 1000;
+      else if (sortRaw) {
+        const parsed = Date.parse(String(sortRaw).replace(" ", "T"));
+        if (Number.isFinite(parsed)) sortMs = parsed;
+      }
+      const dist = parseTripNum(trip.traveledDistance ?? trip.distance ?? trip.mileage ?? trip.totalDistance);
+      const speed = parseTripNum(trip.avgSpeed ?? trip.averageSpeed ?? trip.avg_speed);
+      const elec = parseTripNum(trip.electricConsumption ?? trip.electricityConsumption ?? trip.powerConsumption ?? trip.energy);
+      const regen = parseTripNum(trip.electricRegeneration);
+      const fuel = parseTripNum(trip.fuelConsumption);
+      let dur = parseTripNum(trip.duration ?? trip.drivingTime ?? trip.costTime);
+      if (dur === null) {
+        const sNum = Number(startTime);
+        const eNum = Number(endTime);
+        if (Number.isFinite(sNum) && Number.isFinite(eNum) && eNum > sNum) {
+          dur = Math.round((eNum > 1e11 ? eNum / 1000 : eNum) - (sNum > 1e11 ? sNum / 1000 : sNum));
+        }
+      }
+      return {
+        origIdx,
+        sortMs,
+        startLabel: formatTripShortLabel(startTime || endTime, origIdx),
+        shortDate: formatTripDateOnly(startTime || endTime, origIdx),
+        dist: dist !== null && dist >= 0 ? dist : null,
+        speed: speed !== null && speed >= 0 ? speed : null,
+        elec: elec !== null && elec >= 0 ? elec : null,
+        regen: regen !== null && regen >= 0 ? regen : null,
+        fuel: fuel !== null && fuel >= 0 ? fuel : null,
+        dur,
+        startAddr: String(trip.startAddress ?? trip.start_address ?? trip.startLocation ?? ""),
+        endAddr: String(trip.endAddress ?? trip.end_address ?? trip.endLocation ?? ""),
+      };
+    });
+    const allHaveTime = records.length > 1 && records.every((r) => r.sortMs > 0);
+    if (allHaveTime) {
+      records.sort((a, b) => a.sortMs - b.sortMs);
+    } else if (records.length > 1) {
+      records.reverse();
+    }
+    return records;
+  }
+
+  function svgEl(tag, attrs = {}) {
+    const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v !== undefined && v !== null && !String(v).includes("NaN")) {
+        el.setAttribute(k, String(v));
+      }
+    }
+    return el;
+  }
+
+  function updateTripsChartDetail(rec) {
+    const detail = document.getElementById("trips-chart-detail");
+    if (!detail) return;
+    if (!rec) {
+      detail.textContent = "点击或悬停图表中的数据点，查看该次行程能耗、速度与里程详情。";
+      return;
+    }
+    const parts = [
+      rec.startLabel,
+      rec.dist !== null ? `里程 ${rec.dist.toFixed(1)} km` : "",
+      rec.dur !== null ? `时长 ${formatDurationSec(rec.dur)}` : "",
+      rec.speed !== null ? `均速 ${rec.speed.toFixed(1)} km/h` : "",
+      rec.elec !== null ? `电耗 ${rec.elec.toFixed(1)}` : "",
+      rec.regen !== null ? `回收 ${rec.regen.toFixed(1)}` : "",
+      rec.fuel !== null && rec.fuel > 0 ? `油耗 ${rec.fuel.toFixed(1)}` : "",
+    ].filter(Boolean);
+    if (rec.startAddr || rec.endAddr) {
+      parts.push(`${rec.startAddr || "?"} → ${rec.endAddr || "?"}`);
+    }
+    detail.textContent = parts.join(" · ");
+  }
+
+  function highlightTripCardByOrigIdx(origIdx) {
+    document.querySelectorAll(".trip-card.is-highlighted").forEach((el) => el.classList.remove("is-highlighted"));
+    const target = document.querySelector(`.trip-card[data-trip-idx="${origIdx}"]`);
+    if (target) {
+      target.classList.add("is-highlighted");
+      try {
+        target.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      } catch {
+        target.scrollIntoView();
+      }
+      window.setTimeout(() => target.classList.remove("is-highlighted"), 2600);
+    }
+  }
+
+  function renderTripsLegend(items) {
+    const wrap = document.getElementById("trips-chart-legend");
+    if (!wrap) return;
+    wrap.replaceChildren();
+    for (const item of items) {
+      const span = document.createElement("span");
+      span.className = "legend-item";
+      const sw = document.createElement("span");
+      sw.className = `legend-swatch${item.kind === "line" ? " is-line" : item.kind === "dashed" ? " is-dashed" : ""}`;
+      if (item.kind === "dashed") sw.style.color = item.color;
+      else sw.style.backgroundColor = item.color;
+      const txt = document.createElement("span");
+      txt.textContent = item.label;
+      span.append(sw, txt);
+      wrap.append(span);
+    }
+  }
+
+  function buildTripsChartSvg(records, metric, chartType) {
+    const n = records.length;
+    const minPlotW = Math.max(520, n * 58);
+    const padL = 44;
+    const padR = metric === "combo" ? 44 : 18;
+    const padT = 20;
+    const padB = 34;
+    const H = 248;
+    const W = padL + minPlotW + padR;
+    const plotW = minPlotW;
+    const plotH = H - padT - padB;
+    const baseY = padT + plotH;
+
+    const svg = svgEl("svg", {
+      viewBox: `0 0 ${W} ${H}`,
+      class: "trips-chart-svg",
+      role: "img",
+      "aria-label": `行车统计${chartType === "bar" ? "柱状图" : "折线图"}`,
+      style: `min-width:${Math.min(W, Math.max(320, n * 44))}px`,
+    });
+
+    const COLORS = {
+      elec: "#319af6",
+      regen: "#1b7f52",
+      fuel: "#d97706",
+      speed: "#2563eb",
+      dist: "#0ea5e9",
+    };
+
+    const hasFuel = records.some((r) => r.fuel !== null && r.fuel > 0);
+    let series = [];
+    let leftUnit = "";
+    let rightSeries = null;
+    let avgInfo = null;
+
+    if (metric === "energy") {
+      series = [
+        { key: "elec", label: "电耗", color: COLORS.elec, values: records.map((r) => r.elec) },
+        { key: "regen", label: "能耗回收", color: COLORS.regen, values: records.map((r) => r.regen) },
+      ];
+      if (hasFuel) {
+        series.push({ key: "fuel", label: "油耗", color: COLORS.fuel, values: records.map((r) => r.fuel) });
+      }
+      renderTripsLegend(series.map((s) => ({ label: s.label, color: s.color, kind: chartType === "line" ? "line" : "bar" })));
+    } else if (metric === "speed") {
+      const vals = records.map((r) => r.speed);
+      const valid = vals.filter((v) => v !== null);
+      const avg = valid.length ? valid.reduce((a, b) => a + b, 0) / valid.length : null;
+      series = [{ key: "speed", label: "平均车速 (km/h)", color: COLORS.speed, values: vals }];
+      leftUnit = "km/h";
+      if (avg !== null) avgInfo = { val: avg, label: `均值 ${avg.toFixed(1)}` };
+      renderTripsLegend([
+        { label: "平均车速 (km/h)", color: COLORS.speed, kind: chartType === "line" ? "line" : "bar" },
+        ...(avgInfo ? [{ label: avgInfo.label, color: "var(--brand-text)", kind: "dashed" }] : []),
+      ]);
+    } else if (metric === "distance") {
+      const vals = records.map((r) => r.dist);
+      const valid = vals.filter((v) => v !== null);
+      const avg = valid.length ? valid.reduce((a, b) => a + b, 0) / valid.length : null;
+      series = [{ key: "dist", label: "行程里程 (km)", color: COLORS.dist, values: vals }];
+      leftUnit = "km";
+      if (avg !== null) avgInfo = { val: avg, label: `均值 ${avg.toFixed(1)}` };
+      renderTripsLegend([
+        { label: "行程里程 (km)", color: COLORS.dist, kind: chartType === "line" ? "line" : "bar" },
+        ...(avgInfo ? [{ label: avgInfo.label, color: "var(--brand-text)", kind: "dashed" }] : []),
+      ]);
+    } else {
+      series = [{ key: "elec", label: "电耗 (左轴)", color: COLORS.elec, values: records.map((r) => r.elec) }];
+      rightSeries = { key: "speed", label: "平均车速 (右轴)", color: COLORS.fuel, values: records.map((r) => r.speed) };
+      renderTripsLegend([
+        { label: "电耗 (左轴)", color: COLORS.elec, kind: "bar" },
+        { label: "平均车速 km/h (右轴)", color: COLORS.fuel, kind: "line" },
+      ]);
+    }
+
+    const leftVals = series.flatMap((s) => s.values.filter((v) => v !== null));
+    const maxLeftRaw = leftVals.length ? Math.max(...leftVals) : 0;
+    const maxLeft = maxLeftRaw > 0 ? maxLeftRaw * 1.18 : 1;
+
+    const rightVals = rightSeries ? rightSeries.values.filter((v) => v !== null) : [];
+    const maxRightRaw = rightVals.length ? Math.max(...rightVals) : 0;
+    const maxRight = maxRightRaw > 0 ? maxRightRaw * 1.18 : 1;
+
+    const yForLeft = (v) => padT + plotH - (Math.max(0, v) / maxLeft) * plotH;
+    const yForRight = (v) => padT + plotH - (Math.max(0, v) / maxRight) * plotH;
+    const slotW = plotW / Math.max(1, n);
+    const xCenter = (i) => padL + slotW * i + slotW / 2;
+
+    // Gridlines & Y-axis ticks (4 steps)
+    for (let t = 0; t <= 4; t++) {
+      const frac = t / 4;
+      const y = baseY - frac * plotH;
+      svg.append(svgEl("line", { x1: padL, y1: y.toFixed(1), x2: W - padR, y2: y.toFixed(1), class: t === 0 ? "chart-axis-line" : "chart-grid-line" }));
+      const tickVal = maxLeft * frac;
+      const lbl = svgEl("text", { x: padL - 7, y: (y + 4).toFixed(1), "text-anchor": "end", class: "chart-axis-label" });
+      lbl.textContent = maxLeftRaw > 0 ? (tickVal >= 10 ? tickVal.toFixed(0) : tickVal.toFixed(1)) : String(t === 0 ? 0 : "");
+      svg.append(lbl);
+      if (rightSeries && maxRightRaw > 0) {
+        const rv = maxRight * frac;
+        const rLbl = svgEl("text", { x: W - padR + 7, y: (y + 4).toFixed(1), "text-anchor": "start", class: "chart-axis-label" });
+        rLbl.textContent = rv >= 10 ? rv.toFixed(0) : rv.toFixed(1);
+        svg.append(rLbl);
+      }
+    }
+    if (leftUnit) {
+      const unitLbl = svgEl("text", { x: padL, y: padT - 7, "text-anchor": "start", class: "chart-axis-label" });
+      unitLbl.textContent = leftUnit;
+      svg.append(unitLbl);
+    }
+
+    // Draw interactive hover/click columns first (behind lines/bars visually or on top transparent)
+    const hitCols = [];
+    for (let i = 0; i < n; i++) {
+      const rec = records[i];
+      const rect = svgEl("rect", {
+        x: (padL + i * slotW).toFixed(1),
+        y: padT,
+        width: slotW.toFixed(1),
+        height: plotH,
+        rx: 4,
+        tabindex: 0,
+        role: "button",
+        class: `chart-hit-col${state.tripsChartActiveIdx === rec.origIdx ? " is-active" : ""}`,
+        "aria-label": `${rec.startLabel} 行程数据`,
+      });
+      const activatePoint = () => {
+        state.tripsChartActiveIdx = rec.origIdx;
+        hitCols.forEach((c) => c.classList.toggle("is-active", c === rect));
+        updateTripsChartDetail(rec);
+      };
+      rect.addEventListener("mouseenter", activatePoint);
+      rect.addEventListener("focus", activatePoint);
+      rect.addEventListener("click", () => {
+        activatePoint();
+        highlightTripCardByOrigIdx(rec.origIdx);
+      });
+      rect.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          activatePoint();
+          highlightTripCardByOrigIdx(rec.origIdx);
+        }
+      });
+      hitCols.push(rect);
+      svg.append(rect);
+    }
+
+    // Draw Bars (for bar mode, or always for combo's left series)
+    const drawBars = chartType === "bar" || metric === "combo";
+    if (drawBars) {
+      const sc = series.length;
+      const groupW = Math.min(slotW * 0.72, 42 * sc);
+      const barW = Math.max(6, (groupW - (sc - 1) * 3) / sc);
+      const totalUsed = barW * sc + (sc - 1) * 3;
+      series.forEach((s, si) => {
+        s.values.forEach((v, i) => {
+          if (v === null) return;
+          const x = xCenter(i) - totalUsed / 2 + si * (barW + 3);
+          const y = yForLeft(v);
+          const bh = Math.max(2, baseY - y);
+          svg.append(svgEl("rect", {
+            x: x.toFixed(1),
+            y: y.toFixed(1),
+            width: barW.toFixed(1),
+            height: bh.toFixed(1),
+            rx: 4,
+            fill: s.color,
+            opacity: metric === "combo" ? "0.78" : "0.9",
+            class: "chart-bar",
+          }));
+        });
+      });
+    }
+
+    // Draw Lines (for line mode, or combo's right series)
+    const drawLineSeries = (s, yFn) => {
+      let seg = [];
+      const flush = () => {
+        if (seg.length >= 2) {
+          svg.append(svgEl("polyline", {
+            fill: "none",
+            stroke: s.color,
+            "stroke-width": "2.6",
+            "stroke-linecap": "round",
+            "stroke-linejoin": "round",
+            points: seg.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" "),
+            style: "pointer-events:none",
+          }));
+        }
+        seg = [];
+      };
+      s.values.forEach((v, i) => {
+        if (v === null) {
+          flush();
+          return;
+        }
+        const pt = { x: xCenter(i), y: yFn(v) };
+        seg.push(pt);
+      });
+      flush();
+      s.values.forEach((v, i) => {
+        if (v === null) return;
+        svg.append(svgEl("circle", {
+          cx: xCenter(i).toFixed(1),
+          cy: yFn(v).toFixed(1),
+          r: n > 14 ? "3.6" : "4.4",
+          fill: s.color,
+          class: "chart-dot",
+        }));
+      });
+    };
+
+    if (chartType === "line" && metric !== "combo") {
+      series.forEach((s) => drawLineSeries(s, yForLeft));
+    }
+    if (rightSeries) {
+      drawLineSeries(rightSeries, yForRight);
+    }
+
+    // Average reference line
+    if (avgInfo && maxLeftRaw > 0) {
+      const ay = yForLeft(avgInfo.val);
+      svg.append(svgEl("line", { x1: padL, y1: ay.toFixed(1), x2: W - padR, y2: ay.toFixed(1), class: "chart-avg-line", style: "pointer-events:none" }));
+    }
+
+    // X-axis labels (thin out smoothly when crowded)
+    const labelStep = n > 14 ? 2 : 1;
+    records.forEach((rec, i) => {
+      if (i % labelStep !== 0 && i !== n - 1) return;
+      const xl = svgEl("text", { x: xCenter(i).toFixed(1), y: H - 10, "text-anchor": "middle", class: "chart-axis-label" });
+      xl.textContent = rec.shortDate;
+      svg.append(xl);
+    });
+
+    return svg;
+  }
+
+  function renderTripsAnalytics(trips) {
+    const card = document.getElementById("trips-analytics-card");
+    const kpiStrip = document.getElementById("trips-kpi-strip");
+    const metaEl = document.getElementById("trips-chart-meta");
+    const svgWrap = document.getElementById("trips-chart-svg-wrap");
+    if (!card || !kpiStrip || !svgWrap) return;
+
+    if (!Array.isArray(trips) || trips.length === 0) {
+      card.hidden = true;
+      svgWrap.replaceChildren();
+      kpiStrip.replaceChildren();
+      return;
+    }
+
+    const records = extractTripAnalyticsRecords(trips);
+    card.hidden = false;
+    if (metaEl) metaEl.textContent = `当前页 ${records.length} 条行程`;
+
+    const avgOf = (arr) => {
+      const valid = arr.filter((v) => v !== null);
+      return valid.length ? valid.reduce((a, b) => a + b, 0) / valid.length : null;
+    };
+    const sumOf = (arr) => arr.filter((v) => v !== null).reduce((a, b) => a + b, 0);
+
+    const totalDist = sumOf(records.map((r) => r.dist));
+    const avgElec = avgOf(records.map((r) => r.elec));
+    const avgSpeed = avgOf(records.map((r) => r.speed));
+    const avgRegen = avgOf(records.map((r) => r.regen));
+    const avgFuel = avgOf(records.map((r) => r.fuel));
+    const showFuelKpi = avgFuel !== null && avgFuel > 0 && (avgRegen === null || avgRegen === 0);
+
+    kpiStrip.replaceChildren();
+    const addKpi = (label, value, sub) => {
+      const cell = document.createElement("div");
+      cell.className = "trips-kpi-cell";
+      const k = document.createElement("span");
+      k.className = "trips-kpi-k";
+      k.textContent = label;
+      const v = document.createElement("span");
+      v.className = "trips-kpi-v";
+      v.textContent = value;
+      cell.append(k, v);
+      if (sub) {
+        const s = document.createElement("span");
+        s.className = "trips-kpi-sub tnum";
+        s.textContent = sub;
+        cell.append(s);
+      }
+      kpiStrip.append(cell);
+    };
+
+    const distVals = records.map((r) => r.dist).filter((v) => v !== null);
+    const maxSpeed = records.map((r) => r.speed).filter((v) => v !== null);
+    addKpi("本页总里程", `${totalDist.toFixed(1)} km`, distVals.length ? `单程均 ${(totalDist / distVals.length).toFixed(1)} km` : "");
+    addKpi("平均电耗", avgElec !== null ? avgElec.toFixed(1) : "--", records.some((r) => r.elec !== null) ? "当前页行程均值" : "接口未返回");
+    addKpi("平均车速", avgSpeed !== null ? `${avgSpeed.toFixed(1)} km/h` : "--", maxSpeed.length ? `最高均速 ${Math.max(...maxSpeed).toFixed(1)}` : "");
+    if (showFuelKpi) {
+      addKpi("平均油耗", avgFuel.toFixed(1), "当前页行程均值");
+    } else {
+      addKpi("平均能耗回收", avgRegen !== null ? avgRegen.toFixed(1) : "--", records.some((r) => r.regen !== null) ? "当前页行程均值" : "接口未返回");
+    }
+
+    svgWrap.replaceChildren(buildTripsChartSvg(records, state.tripsChartMetric, state.tripsChartType));
+    const activeRec = records.find((r) => r.origIdx === state.tripsChartActiveIdx) || records[records.length - 1] || null;
+    updateTripsChartDetail(activeRec);
+  }
+
+  function renderTrackSpeedSvg(points) {
+    const speeds = points.map((p) => {
+      const s = Number(p.speed);
+      return Number.isFinite(s) && s >= 0 ? s : null;
+    });
+    const valid = speeds.filter((v) => v !== null);
+    if (valid.length < 2) return null;
+
+    const W = 600;
+    const H = 132;
+    const padL = 38;
+    const padR = 14;
+    const padT = 14;
+    const padB = 22;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const maxS = Math.max(10, Math.max(...valid) * 1.15);
+
+    const svg = svgEl("svg", {
+      viewBox: `0 0 ${W} ${H}`,
+      class: "trackpoints-speed-svg",
+      role: "img",
+      "aria-label": `本次行程 GPS 车速曲线（最高 ${Math.max(...valid).toFixed(0)} km/h）`,
+    });
+
+    for (let t = 0; t <= 2; t++) {
+      const frac = t / 2;
+      const y = padT + plotH - frac * plotH;
+      svg.append(svgEl("line", { x1: padL, y1: y.toFixed(1), x2: W - padR, y2: y.toFixed(1), class: t === 0 ? "chart-axis-line" : "chart-grid-line" }));
+      const lbl = svgEl("text", { x: padL - 6, y: (y + 4).toFixed(1), "text-anchor": "end", class: "chart-axis-label" });
+      lbl.textContent = (maxS * frac).toFixed(0);
+      svg.append(lbl);
+    }
+
+    const pts = [];
+    speeds.forEach((s, i) => {
+      if (s === null) return;
+      const x = padL + (points.length <= 1 ? plotW / 2 : (i / (points.length - 1)) * plotW);
+      const y = padT + plotH - (s / maxS) * plotH;
+      pts.push([x, y]);
+    });
+    if (pts.length >= 2) {
+      const lineStr = pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+      const areaStr = `${pts[0][0].toFixed(1)},${(padT + plotH).toFixed(1)} ${lineStr} ${pts[pts.length - 1][0].toFixed(1)},${(padT + plotH).toFixed(1)}`;
+      svg.append(svgEl("polygon", { points: areaStr, fill: "rgba(49, 154, 246, 0.14)" }));
+      svg.append(svgEl("polyline", { points: lineStr, fill: "none", stroke: "#319af6", "stroke-width": "2.2", "stroke-linejoin": "round", "stroke-linecap": "round" }));
+    }
+    const startLbl = svgEl("text", { x: padL, y: H - 5, "text-anchor": "start", class: "chart-axis-label" });
+    startLbl.textContent = "起点";
+    const endLbl = svgEl("text", { x: W - padR, y: H - 5, "text-anchor": "end", class: "chart-axis-label" });
+    endLbl.textContent = "终点 (km/h)";
+    svg.append(startLbl, endLbl);
+    return svg;
+  }
+
   function renderTripsView(res) {
     const statusHint = document.getElementById("trips-status-hint");
     const rankingsWrap = document.getElementById("trips-rankings-wrap");
@@ -2410,6 +2950,8 @@
     if (!listWrap) return;
 
     const trips = extractTripsArray(res);
+    state.tripsLastData = trips;
+    state.tripsChartActiveIdx = -1;
     const total = Number(res.total ?? res.data?.total ?? trips.length);
     state.tripsTotal = Number.isFinite(total) ? total : trips.length;
     if (pageInfo) pageInfo.textContent = `第 ${state.tripsPage} 页${total > 0 ? ` · 共 ${total} 条` : ""}`;
@@ -2417,7 +2959,7 @@
     if (nextBtn) nextBtn.disabled = trips.length < state.tripsPageSize;
     if (statusHint) {
       if (trips.length > 0) {
-        statusHint.textContent = `已拉取 ${trips.length} 条行程记录。`;
+        statusHint.textContent = `已拉取 ${trips.length} 条行程记录。点击图表数据点可高亮对应行程卡片。`;
       } else if (res.ok === false) {
         statusHint.textContent = res.message || "行车日志查询失败";
       } else {
@@ -2429,11 +2971,13 @@
     const rankings = res.rankings || state.account?.vehicle_snapshot?.gric?.extended?.rankings || null;
     const epStatuses = state.account?.vehicle_snapshot?.endpoint_statuses || {};
     renderRankingsCard(rankingsWrap, rankings, epStatuses);
+    renderTripsAnalytics(trips);
 
     listWrap.replaceChildren();
-    for (const trip of trips) {
+    trips.forEach((trip, tripIdx) => {
       const card = document.createElement("article");
       card.className = "trip-card";
+      card.dataset.tripIdx = String(tripIdx);
       const tripId = String(trip.tripId ?? trip.trip_id ?? trip.id ?? "");
       const reportTime = String(trip.reportTime ?? trip.report_time ?? trip.endTime ?? "");
       const startTime = trip.startTime ?? trip.start_time ?? "--";
@@ -2543,7 +3087,7 @@
         card.append(row);
       }
       listWrap.append(card);
-    }
+    });
   }
 
   function renderTrackpointsSvg(points) {
@@ -2632,6 +3176,7 @@
     const panel = document.getElementById("trip-trackpoints-panel");
     const summaryEl = document.getElementById("trackpoints-summary");
     const svgWrap = document.getElementById("trackpoints-svg-wrap");
+    const speedWrap = document.getElementById("trackpoints-speed-wrap");
     const linksWrap = document.getElementById("trackpoints-links");
     try {
       const res = await apiFetch("/api/account/vehicle/trips/trackpoints", {
@@ -2655,6 +3200,10 @@
       }
       if (panel) panel.hidden = false;
       if (svgWrap) svgWrap.replaceChildren();
+      if (speedWrap) {
+        speedWrap.replaceChildren();
+        speedWrap.hidden = true;
+      }
       if (linksWrap) linksWrap.replaceChildren();
 
       if (validPts.length >= 2) {
@@ -2668,6 +3217,16 @@
           summaryEl.textContent = `行程 ${tripId} 共 ${validPts.length} 个有效 GPS 轨迹点${extraText}（绿点=起点，红点=终点）。`;
         }
         if (svgWrap) svgWrap.append(renderTrackpointsSvg(validPts));
+        if (speedWrap) {
+          const speedSvg = renderTrackSpeedSvg(validPts);
+          if (speedSvg) {
+            const st = document.createElement("div");
+            st.className = "trackpoints-speed-title";
+            st.textContent = `行程车速曲线（km/h · 最高 ${Math.max(...speeds).toFixed(0)}）`;
+            speedWrap.append(st, speedSvg);
+            speedWrap.hidden = false;
+          }
+        }
         if (linksWrap) {
           const first = validPts[0];
           const last = validPts[validPts.length - 1];
@@ -2903,9 +3462,146 @@
     }
   }
 
+  const RC_PAGES = ["quick", "climate", "departure"];
+
+  function activateRcPage(pageKey) {
+    const validKey = RC_PAGES.includes(pageKey) ? pageKey : "quick";
+    state.activeRcPage = validKey;
+    const idx = RC_PAGES.indexOf(validKey);
+    const tabs = Array.from(document.querySelectorAll(".rc-subtab"));
+    for (const tab of tabs) {
+      const selected = tab.dataset.rcPage === validKey;
+      tab.setAttribute("aria-selected", selected ? "true" : "false");
+      const panel = document.getElementById(tab.getAttribute("aria-controls") || "");
+      if (panel) panel.hidden = !selected;
+      if (selected && typeof tab.scrollIntoView === "function") {
+        try {
+          tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const ind = document.getElementById("rc-page-indicator");
+    if (ind) ind.textContent = `${idx + 1} / ${RC_PAGES.length}`;
+    const prevBtn = document.getElementById("btn-rc-page-prev");
+    const nextBtn = document.getElementById("btn-rc-page-next");
+    if (prevBtn) prevBtn.disabled = idx <= 0;
+    if (nextBtn) nextBtn.disabled = idx >= RC_PAGES.length - 1;
+  }
+
+  function makeRcIcon(actionKey) {
+    const svg = svgEl("svg", {
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.9",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      class: "rc-btn-icon",
+      "aria-hidden": "true",
+    });
+    const addPath = (d) => svg.append(svgEl("path", { d }));
+    if (actionKey === "lock_doors") {
+      svg.append(svgEl("rect", { x: 4, y: 11, width: 16, height: 10, rx: 2 }));
+      addPath("M8 11V7a4 4 0 0 1 8 0v4");
+    } else if (actionKey === "unlock_doors") {
+      svg.append(svgEl("rect", { x: 4, y: 11, width: 16, height: 10, rx: 2 }));
+      addPath("M8 11V7a4 4 0 0 1 7.6-1.6");
+    } else if (actionKey === "unlock_trunk" || actionKey === "lock_trunk") {
+      addPath("M3 16l2-5h10l3 2 3 1v4H3z");
+      addPath("M16 11l3-4");
+    } else if (actionKey === "find_car_horn_flash" || actionKey === "find_car_flash") {
+      addPath("M12 3v3M5.6 5.6l2.1 2.1M18.4 5.6l-2.1 2.1M3 13h3M18 13h3");
+      svg.append(svgEl("circle", { cx: 12, cy: 14, r: 4 }));
+    } else if (actionKey === "close_windows" || actionKey === "vent_windows" || actionKey === "open_windows") {
+      svg.append(svgEl("rect", { x: 4, y: 5, width: 16, height: 14, rx: 2 }));
+      addPath(actionKey === "close_windows" ? "M4 12h16M12 16V9M9 11l3-3 3 3" : "M4 12h16M12 8v7M9 13l3 3 3-3");
+    } else if (actionKey === "climate_start" || actionKey === "climate_stop") {
+      addPath("M12 12c0-3 2.5-5 4-5s2 1.5 1 3-3 2-5 2zm0 0c3 0 5 2.5 5 4s-1.5 2-3 1-2-3-2-5zm0 0c0 3-2.5 5-4 5s-2-1.5-1-3 3-2 5-2zm0 0c-3 0-5-2.5-5-4s1.5-2 3-1 2 3 2 5z");
+      if (actionKey === "climate_stop") addPath("M4 4l16 16");
+    } else if (actionKey === "seat_heat" || actionKey === "seat_ventilation") {
+      addPath("M7 19h10M8 15h8l1-5a2 2 0 0 0-2-2h-1l-1-4H9l1 4H9a2 2 0 0 0-2 2l1 5z");
+      addPath(actionKey === "seat_heat" ? "M11 4c.8.8.8 1.6 0 2.4M14 4c.8.8.8 1.6 0 2.4" : "M12 18v-3");
+    } else if (actionKey === "steering_heat") {
+      svg.append(svgEl("circle", { cx: 12, cy: 12, r: 8 }));
+      addPath("M5 11h14M12 11v9");
+    } else if (actionKey === "cabin_ventilation") {
+      addPath("M4 10h11a3 3 0 1 0-3-3M4 15h14a2.5 2.5 0 1 1-2.5 2.5");
+    } else if (actionKey === "defrost") {
+      addPath("M4 18h16M6 18l2-10h8l2 10");
+      addPath("M9 14c-.6-.8.6-1.6 0-2.4M12 14c-.6-.8.6-1.6 0-2.4M15 14c-.6-.8.6-1.6 0-2.4");
+    } else if (actionKey === "rapid_warm") {
+      svg.append(svgEl("circle", { cx: 12, cy: 12, r: 4 }));
+      addPath("M12 3v2M12 19v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M3 12h2M19 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4");
+    } else if (actionKey === "rapid_cool") {
+      addPath("M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4");
+    } else if (actionKey === "charge_start" || actionKey === "charge_stop") {
+      addPath("M13 2L4 14h7l-1 8 9-12h-7l1-8z");
+      if (actionKey === "charge_stop") addPath("M4 4l16 16");
+    } else {
+      svg.append(svgEl("circle", { cx: 12, cy: 12, r: 6 }));
+    }
+    return svg;
+  }
+
+  function renderRcLiveStrip(snapshot) {
+    const strip = document.getElementById("rc-live-strip");
+    if (!strip) return;
+    strip.replaceChildren();
+    const vs = snapshot?.gric?.vehicle_status;
+    if (!vs || typeof vs !== "object") {
+      strip.hidden = true;
+      return;
+    }
+    const cli = vs.climate || {};
+    const sec = vs.security || {};
+    const energy = vs.energy || {};
+    const chips = [];
+    if (cli.interior_temp_c !== null && cli.interior_temp_c !== undefined && cli.interior_temp_c !== "") {
+      chips.push(["车内温度", `${cli.interior_temp_c}°C`]);
+    }
+    if (cli.ac_on === true || cli.pre_climate_active === true) chips.push(["空调", "运行中"]);
+    else if (cli.ac_on === false) chips.push(["空调", "关闭"]);
+    if (sec.central_locked === true) chips.push(["门锁", "已锁车"]);
+    else if (sec.central_locked === false) chips.push(["门锁", "未锁车"]);
+    if (energy.soc_pct !== null && energy.soc_pct !== undefined && energy.soc_pct !== "") {
+      const rangeStr = energy.ev_range_km !== null && energy.ev_range_km !== undefined && energy.ev_range_km !== ""
+        ? ` · ${energy.ev_range_km}km`
+        : "";
+      chips.push(["电量", `${energy.soc_pct}%${rangeStr}`]);
+    }
+    if (cli.rapid_warm_active === true) chips.push(["极速升温", "开启"]);
+    if (cli.rapid_cool_active === true) chips.push(["极速降温", "开启"]);
+
+    if (chips.length === 0) {
+      strip.hidden = true;
+      return;
+    }
+    for (const [k, v] of chips) {
+      const chip = document.createElement("span");
+      chip.className = "rc-live-chip";
+      const ks = document.createElement("span");
+      ks.textContent = k;
+      const vsEl = document.createElement("strong");
+      vsEl.textContent = v;
+      chip.append(ks, vsEl);
+      strip.append(chip);
+    }
+    strip.hidden = false;
+  }
+
   function renderRemoteControlActions(actions) {
     const grid = document.getElementById("rc-actions-grid");
+    const climateDeck = document.getElementById("rc-climate-deck");
     if (!grid) return;
+    const list = Array.isArray(actions) ? actions : [];
+    const liveInteriorForKey = state.account?.vehicle_snapshot?.gric?.vehicle_status?.climate?.interior_temp_c ?? "";
+    const rcActionsKey = `${liveInteriorForKey}|${list.map((a) => `${a.action}:${a.label}:${a.risk_level}`).join(",")}`;
+    if (state.lastRcActionsKey === rcActionsKey && grid.childElementCount > 0) {
+      return;
+    }
+    state.lastRcActionsKey = rcActionsKey;
     // 在重建网格前保留用户已选择的空调/座椅/方向盘参数，避免 refreshSessionAndPublic() 重置输入
     const savedParamValues = {
       temp: document.getElementById("rc-param-temp")?.value ?? "22",
@@ -2915,13 +3611,13 @@
       steeringEnable: document.getElementById("rc-param-steering-enable")?.value ?? "true",
     };
     grid.replaceChildren();
-    const list = Array.isArray(actions) ? actions : [];
+    if (climateDeck) climateDeck.replaceChildren();
     const catMeta = {
       lock: "门锁与后备箱",
-      find: "寻车提醒",
       window: "车窗控制",
-      climate: "空调与舒适",
+      find: "寻车提醒",
       charge: "充电控制",
+      climate: "空调与舒适",
     };
     const grouped = new Map();
     for (const act of list) {
@@ -2930,81 +3626,196 @@
       grouped.get(cat).push(act);
     }
 
-    for (const [cat, items] of grouped.entries()) {
+    const createRcBtn = (act) => {
+      const [, , btnRiskCls] = riskBadgeMeta(act.risk_level);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `rc-action-btn ${btnRiskCls}`;
+      btn.append(makeRcIcon(act.action));
+      const span = document.createElement("span");
+      span.textContent = act.label || act.action;
+      btn.append(span);
+      btn.addEventListener("click", () => openRcConfirmDialog(act));
+      return btn;
+    };
+
+    // Page 1: Quick control Bento (lock / window / find / charge)
+    const quickOrder = ["lock", "window", "find", "charge"];
+    for (const cat of quickOrder) {
+      const items = grouped.get(cat);
+      if (!items || items.length === 0) continue;
       const card = document.createElement("article");
       card.className = "rc-category-card";
       const h = document.createElement("h4");
       h.textContent = catMeta[cat] || cat;
       card.append(h);
-
-      if (cat === "climate") {
-        const pBar = document.createElement("div");
-        pBar.className = "rc-inline-params";
-
-        const makeNumField = (id, label, min, max, step, val) => {
-          const f = document.createElement("div");
-          f.className = "field";
-          const lb = document.createElement("label");
-          lb.htmlFor = id;
-          lb.textContent = label;
-          const inp = document.createElement("input");
-          inp.type = "number";
-          inp.id = id;
-          inp.min = String(min);
-          inp.max = String(max);
-          inp.step = String(step);
-          inp.value = String(val);
-          f.append(lb, inp);
-          return f;
-        };
-
-        const makeSelField = (id, label, opts, val) => {
-          const f = document.createElement("div");
-          f.className = "field";
-          const lb = document.createElement("label");
-          lb.htmlFor = id;
-          lb.textContent = label;
-          const sel = document.createElement("select");
-          sel.id = id;
-          for (const [ov, ol] of opts) {
-            const o = document.createElement("option");
-            o.value = String(ov);
-            o.textContent = ol;
-            if (String(ov) === String(val)) o.selected = true;
-            sel.append(o);
-          }
-          f.append(lb, sel);
-          return f;
-        };
-
-        pBar.append(
-          makeNumField("rc-param-temp", "空调温度(°C)", 15.5, 30, 0.5, savedParamValues.temp),
-          makeNumField("rc-param-duration", "运行时长(分)", 5, 30, 1, savedParamValues.duration),
-          makeSelField("rc-param-seat", "目标座椅", [["driver", "主驾"], ["passenger", "副驾"]], savedParamValues.seat),
-          makeSelField("rc-param-seat-level", "座椅档位", [[0, "0档(关闭)"], [1, "1档"], [2, "2档"], [3, "3档"]], savedParamValues.seatLevel),
-          makeSelField("rc-param-steering-enable", "开关模式", [["true", "开启"], ["false", "关闭"]], savedParamValues.steeringEnable)
-        );
-        card.append(pBar);
-        const paramHint = document.createElement("p");
-        paramHint.className = "hint";
-        paramHint.style.margin = "0.2rem 0 0.55rem";
-        paramHint.textContent = "座椅档位选「0档(关闭)」可关闭对应座椅加热/通风；「开关模式」选「关闭」可关闭方向盘加热、座舱通风、除霜与极速升/降温。";
-        card.append(paramHint);
-      }
-
       const row = document.createElement("div");
-      row.className = "rc-action-btn-row";
-      for (const act of items) {
-        const [, , btnRiskCls] = riskBadgeMeta(act.risk_level);
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = `rc-action-btn ${btnRiskCls}`;
-        btn.textContent = act.label || act.action;
-        btn.addEventListener("click", () => openRcConfirmDialog(act));
-        row.append(btn);
-      }
+      row.className = "rc-action-btn-grid";
+      for (const act of items) row.append(createRcBtn(act));
       card.append(row);
       grid.append(card);
+    }
+    // Any extra unknown non-climate categories
+    for (const [cat, items] of grouped.entries()) {
+      if (cat === "climate" || quickOrder.includes(cat)) continue;
+      const card = document.createElement("article");
+      card.className = "rc-category-card";
+      const h = document.createElement("h4");
+      h.textContent = catMeta[cat] || cat;
+      card.append(h);
+      const row = document.createElement("div");
+      row.className = "rc-action-btn-grid";
+      for (const act of items) row.append(createRcBtn(act));
+      card.append(row);
+      grid.append(card);
+    }
+
+    // Page 2: Climate & Comfort Deck
+    const climateItems = grouped.get("climate") || [];
+    if (climateDeck && climateItems.length > 0) {
+      const card = document.createElement("article");
+      card.className = "rc-climate-card";
+      const top = document.createElement("div");
+      top.className = "rc-climate-top";
+
+      // Left: Tactile temperature stepper + presets
+      const tempPanel = document.createElement("div");
+      tempPanel.className = "rc-temp-panel";
+      const tempHead = document.createElement("div");
+      tempHead.className = "rc-temp-head";
+      const tempLbl = document.createElement("label");
+      tempLbl.htmlFor = "rc-param-temp";
+      tempLbl.textContent = "目标空调温度 (°C)";
+      const liveInterior = state.account?.vehicle_snapshot?.gric?.vehicle_status?.climate?.interior_temp_c;
+      tempHead.append(tempLbl);
+      if (liveInterior !== null && liveInterior !== undefined && liveInterior !== "") {
+        const liBadge = document.createElement("span");
+        liBadge.className = "pill tnum";
+        liBadge.textContent = `车内 ${liveInterior}°C`;
+        tempHead.append(liBadge);
+      }
+
+      const stepper = document.createElement("div");
+      stepper.className = "rc-temp-stepper";
+      const tempInp = document.createElement("input");
+      tempInp.type = "number";
+      tempInp.id = "rc-param-temp";
+      tempInp.min = "15.5";
+      tempInp.max = "30";
+      tempInp.step = "0.5";
+      tempInp.value = String(savedParamValues.temp);
+      const clampTemp = (val) => {
+        const n = Number(val);
+        if (!Number.isFinite(n)) return 22;
+        return Math.min(30, Math.max(15.5, Math.round(n * 2) / 2));
+      };
+      const minusBtn = document.createElement("button");
+      minusBtn.type = "button";
+      minusBtn.id = "btn-rc-temp-minus";
+      minusBtn.className = "rc-temp-step-btn btn-ghost";
+      minusBtn.setAttribute("aria-label", "降低 0.5°C");
+      minusBtn.textContent = "−";
+      minusBtn.addEventListener("click", () => {
+        tempInp.value = String(clampTemp(Number(tempInp.value || 22) - 0.5));
+      });
+      const plusBtn = document.createElement("button");
+      plusBtn.type = "button";
+      plusBtn.id = "btn-rc-temp-plus";
+      plusBtn.className = "rc-temp-step-btn btn-ghost";
+      plusBtn.setAttribute("aria-label", "升高 0.5°C");
+      plusBtn.textContent = "+";
+      plusBtn.addEventListener("click", () => {
+        tempInp.value = String(clampTemp(Number(tempInp.value || 22) + 0.5));
+      });
+      stepper.append(minusBtn, tempInp, plusBtn);
+
+      const presetRow = document.createElement("div");
+      presetRow.className = "rc-preset-row";
+      for (const pTemp of [18, 22, 26]) {
+        const pb = document.createElement("button");
+        pb.type = "button";
+        pb.className = "rc-preset-btn tnum";
+        pb.dataset.tempPreset = String(pTemp);
+        pb.textContent = `${pTemp}°C`;
+        pb.addEventListener("click", () => {
+          tempInp.value = String(pTemp);
+        });
+        presetRow.append(pb);
+      }
+      tempPanel.append(tempHead, stepper, presetRow);
+
+      // Right: Duration + presets + seat/level/mode selectors
+      const ctrlGrid = document.createElement("div");
+      ctrlGrid.className = "rc-climate-controls-grid";
+
+      const durField = document.createElement("div");
+      durField.className = "field rc-duration-field";
+      const durLb = document.createElement("label");
+      durLb.htmlFor = "rc-param-duration";
+      durLb.textContent = "运行时长 (5–30 分钟)";
+      const durRow = document.createElement("div");
+      durRow.className = "rc-duration-row";
+      const durInp = document.createElement("input");
+      durInp.type = "number";
+      durInp.id = "rc-param-duration";
+      durInp.min = "5";
+      durInp.max = "30";
+      durInp.step = "1";
+      durInp.value = String(savedParamValues.duration);
+      durRow.append(durInp);
+      for (const dMin of [10, 15, 30]) {
+        const db = document.createElement("button");
+        db.type = "button";
+        db.className = "rc-preset-btn tnum";
+        db.dataset.durationPreset = String(dMin);
+        db.textContent = `${dMin}分`;
+        db.addEventListener("click", () => {
+          durInp.value = String(dMin);
+        });
+        durRow.append(db);
+      }
+      durField.append(durLb, durRow);
+
+      const makeSelField = (id, label, opts, val) => {
+        const f = document.createElement("div");
+        f.className = "field";
+        const lb = document.createElement("label");
+        lb.htmlFor = id;
+        lb.textContent = label;
+        const sel = document.createElement("select");
+        sel.id = id;
+        for (const [ov, ol] of opts) {
+          const o = document.createElement("option");
+          o.value = String(ov);
+          o.textContent = ol;
+          if (String(ov) === String(val)) o.selected = true;
+          sel.append(o);
+        }
+        f.append(lb, sel);
+        return f;
+      };
+
+      ctrlGrid.append(
+        durField,
+        makeSelField("rc-param-seat", "目标座椅", [["driver", "主驾"], ["passenger", "副驾"]], savedParamValues.seat),
+        makeSelField("rc-param-seat-level", "座椅档位", [[0, "0档(关闭)"], [1, "1档"], [2, "2档"], [3, "3档"]], savedParamValues.seatLevel),
+        makeSelField("rc-param-steering-enable", "开关模式", [["true", "开启"], ["false", "关闭"]], savedParamValues.steeringEnable)
+      );
+
+      top.append(tempPanel, ctrlGrid);
+      card.append(top);
+
+      const paramHint = document.createElement("p");
+      paramHint.className = "hint";
+      paramHint.style.margin = "0";
+      paramHint.textContent = "座椅档位选「0档(关闭)」可关闭对应座椅加热/通风；「开关模式」选「关闭」可关闭方向盘加热、座舱通风、除霜与极速升/降温。";
+      card.append(paramHint);
+
+      const actionGrid = document.createElement("div");
+      actionGrid.className = "rc-climate-actions";
+      for (const act of climateItems) actionGrid.append(createRcBtn(act));
+      card.append(actionGrid);
+      climateDeck.append(card);
     }
   }
 
@@ -3048,6 +3859,8 @@
     const nativePill = document.getElementById("rc-dep-native-pill");
     const cloudPill = document.getElementById("rc-dep-cloud-pill");
     const statusText = document.getElementById("rc-dep-status-text");
+    const depTabDot = document.getElementById("rc-tab-dep-dot");
+    if (depTabDot) depTabDot.hidden = !Boolean(plan.enabled);
 
     const nStatus = String(plan.native_status || "idle");
     if (nativePill) {
@@ -3149,6 +3962,138 @@
     };
   }
 
+  function getFilteredRcLogs() {
+    const all = Array.isArray(state.rcLogsAll) ? state.rcLogsAll : [];
+    if (state.rcLogsFilter === "ok") return all.filter((it) => Boolean(it && it.ok));
+    if (state.rcLogsFilter === "fail") return all.filter((it) => Boolean(it && !it.ok));
+    return all;
+  }
+
+  function updateRcLogsShadows() {
+    const vp = document.getElementById("rc-logs-viewport");
+    if (!vp) return;
+    vp.classList.toggle("more-start", vp.scrollTop > 2);
+    vp.classList.toggle("more-end", vp.scrollTop + vp.clientHeight < vp.scrollHeight - 2);
+  }
+
+  function renderRcLogsView() {
+    const logsList = document.getElementById("rc-logs-list");
+    const countPill = document.getElementById("rc-logs-count-pill");
+    const summaryEl = document.getElementById("rc-logs-page-summary");
+    const prevBtn = document.getElementById("btn-rc-logs-prev");
+    const nextBtn = document.getElementById("btn-rc-logs-next");
+    const pageNumEl = document.getElementById("rc-logs-page-num");
+    const loadMoreBtn = document.getElementById("btn-rc-logs-load-more");
+    const sentinel = document.getElementById("rc-logs-scroll-sentinel");
+    const sizeSelect = document.getElementById("rc-logs-page-size");
+    const sizeLabel = document.querySelector(".rc-logs-size-label");
+    if (!logsList) return;
+
+    const all = Array.isArray(state.rcLogsAll) ? state.rcLogsAll : [];
+    const filtered = getFilteredRcLogs();
+    const isScroll = state.rcLogsMode === "scroll";
+    const pageSize = Math.max(1, Number(state.rcLogsPageSize || 5));
+
+    if (countPill) {
+      countPill.textContent = state.rcLogsFilter === "all"
+        ? `${all.length} 条`
+        : `${filtered.length} / ${all.length} 条`;
+    }
+
+    logsList.replaceChildren();
+    if (state.account?.vault_locked) {
+      const p = document.createElement("p");
+      p.className = "hint";
+      p.style.margin = "0.4rem 0.2rem";
+      p.textContent = "个人数据端到端加密已锁定，解锁后可查看历史控车记录。";
+      logsList.append(p);
+      if (summaryEl) summaryEl.textContent = "已锁定";
+      if (prevBtn) prevBtn.hidden = true;
+      if (nextBtn) nextBtn.hidden = true;
+      if (pageNumEl) pageNumEl.hidden = true;
+      if (sizeSelect) sizeSelect.hidden = true;
+      if (sizeLabel) sizeLabel.hidden = true;
+      if (loadMoreBtn) loadMoreBtn.hidden = true;
+      if (sentinel) sentinel.hidden = true;
+      return;
+    }
+
+    if (sizeSelect) sizeSelect.hidden = false;
+    if (sizeLabel) sizeLabel.hidden = false;
+
+    if (filtered.length === 0) {
+      const p = document.createElement("p");
+      p.className = "hint";
+      p.style.margin = "0.4rem 0.2rem";
+      p.textContent = all.length === 0 ? "暂无控车操作记录。" : "当前筛选条件下暂无控车记录。";
+      logsList.append(p);
+      if (summaryEl) summaryEl.textContent = all.length === 0 ? "共 0 条记录" : `筛选结果 0 / ${all.length} 条`;
+      if (prevBtn) { prevBtn.hidden = isScroll; prevBtn.disabled = true; }
+      if (nextBtn) { nextBtn.hidden = isScroll; nextBtn.disabled = true; }
+      if (pageNumEl) { pageNumEl.hidden = isScroll; pageNumEl.textContent = "1 / 1"; }
+      if (loadMoreBtn) loadMoreBtn.hidden = true;
+      if (sentinel) sentinel.hidden = true;
+      return;
+    }
+
+    let visible = [];
+    if (isScroll) {
+      const count = Math.min(filtered.length, Math.max(pageSize, state.rcLogsLoadedCount));
+      state.rcLogsLoadedCount = count;
+      visible = filtered.slice(0, count);
+      const hasMore = count < filtered.length;
+      if (summaryEl) summaryEl.textContent = `已加载 ${count} / ${filtered.length} 条${hasMore ? " · 向下滚动自动加载" : " · 已显示全部"}`;
+      if (prevBtn) prevBtn.hidden = true;
+      if (nextBtn) nextBtn.hidden = true;
+      if (pageNumEl) pageNumEl.hidden = true;
+      if (loadMoreBtn) {
+        loadMoreBtn.hidden = false;
+        loadMoreBtn.textContent = hasMore ? `加载更多（余 ${filtered.length - count}）` : "已全部加载";
+        loadMoreBtn.disabled = !hasMore;
+      }
+      if (sentinel) sentinel.hidden = !hasMore;
+    } else {
+      const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+      state.rcLogsPage = Math.min(totalPages, Math.max(1, state.rcLogsPage));
+      const start = (state.rcLogsPage - 1) * pageSize;
+      visible = filtered.slice(start, start + pageSize);
+      if (summaryEl) summaryEl.textContent = `第 ${start + 1}–${start + visible.length} 条 · 共 ${filtered.length} 条`;
+      if (prevBtn) { prevBtn.hidden = false; prevBtn.disabled = state.rcLogsPage <= 1; }
+      if (nextBtn) { nextBtn.hidden = false; nextBtn.disabled = state.rcLogsPage >= totalPages; }
+      if (pageNumEl) { pageNumEl.hidden = false; pageNumEl.textContent = `${state.rcLogsPage} / ${totalPages}`; }
+      if (loadMoreBtn) loadMoreBtn.hidden = true;
+      if (sentinel) sentinel.hidden = true;
+    }
+
+    for (const item of visible) {
+      const row = document.createElement("div");
+      row.className = "rc-log-item";
+      const main = document.createElement("div");
+      main.className = "rc-log-item-main";
+      const title = document.createElement("strong");
+      title.textContent = item.action_label || item.action || "控车指令";
+      const meta = document.createElement("span");
+      meta.className = "rc-log-item-meta mono";
+      meta.textContent = `${formatIsoShort(item.executed_at || item.created_at)} · ${item.message || item.command_status || ""}`;
+      main.append(title, meta);
+      const badge = document.createElement("span");
+      badge.className = `pill ${item.ok ? "pill-success" : "pill-danger"}`;
+      badge.textContent = item.command_status || (item.ok ? "成功" : "失败");
+      row.append(main, badge);
+      logsList.append(row);
+    }
+    window.requestAnimationFrame(updateRcLogsShadows);
+  }
+
+  function loadMoreRcLogs() {
+    if (state.rcLogsMode !== "scroll") return false;
+    const filtered = getFilteredRcLogs();
+    if (state.rcLogsLoadedCount >= filtered.length) return false;
+    state.rcLogsLoadedCount = Math.min(filtered.length, state.rcLogsLoadedCount + Math.max(1, Number(state.rcLogsPageSize || 5)));
+    renderRcLogsView();
+    return true;
+  }
+
   function renderRemoteControlPanel(acc) {
     const rc = acc.remote_control || {};
     const adminOffEl = document.getElementById("rc-state-admin-off");
@@ -3159,7 +4104,6 @@
     const acceptedMeta = document.getElementById("rc-accepted-meta");
     const disabledHint = document.getElementById("rc-controls-disabled-hint");
     const controlsArea = document.getElementById("rc-controls-area");
-    const logsList = document.getElementById("rc-logs-list");
 
     const adminEnabled = Boolean(rc.admin_enabled);
     const discAccepted = Boolean(rc.disclaimer_accepted);
@@ -3180,50 +4124,20 @@
           ? `免责确认于 ${formatIsoShort(rc.disclaimer_accepted_at)}`
           : "";
       }
+      renderRcLiveStrip(acc.vehicle_snapshot || null);
       if (disabledHint) disabledHint.hidden = userEnabled;
       if (controlsArea) controlsArea.hidden = !userEnabled;
       if (userEnabled) {
         renderRemoteControlActions(rc.actions || []);
         renderDeparturePlan(rc.departure_plan || null);
+        activateRcPage(state.activeRcPage || "quick");
       }
+    } else {
+      renderRcLiveStrip(null);
     }
 
-    // 个人端到端加密控车记录
-    if (logsList) {
-      logsList.replaceChildren();
-      const logs = Array.isArray(acc.remote_control_logs) ? acc.remote_control_logs : [];
-      if (acc.vault_locked) {
-        const p = document.createElement("p");
-        p.className = "hint";
-        p.style.margin = "0";
-        p.textContent = "个人数据端到端加密已锁定，解锁后可查看历史控车记录。";
-        logsList.append(p);
-      } else if (logs.length === 0) {
-        const p = document.createElement("p");
-        p.className = "hint";
-        p.style.margin = "0";
-        p.textContent = "暂无控车操作记录。";
-        logsList.append(p);
-      } else {
-        for (const item of logs) {
-          const row = document.createElement("div");
-          row.className = "rc-log-item";
-          const left = document.createElement("div");
-          const title = document.createElement("strong");
-          title.textContent = item.action_label || item.action || "控车指令";
-          const meta = document.createElement("span");
-          meta.className = "hint mono";
-          meta.style.marginInlineStart = "0.5rem";
-          meta.textContent = `${formatIsoShort(item.executed_at || item.created_at)} · ${item.message || item.command_status || ""}`;
-          left.append(title, meta);
-          const badge = document.createElement("span");
-          badge.className = `pill ${item.ok ? "pill-success" : "pill-danger"}`;
-          badge.textContent = item.command_status || (item.ok ? "成功" : "失败");
-          row.append(left, badge);
-          logsList.append(row);
-        }
-      }
-    }
+    state.rcLogsAll = Array.isArray(acc.remote_control_logs) ? acc.remote_control_logs : [];
+    renderRcLogsView();
   }
 
   function renderTelemetryConsole(payload) {
@@ -4415,6 +5329,19 @@
       if (el) el.value = "";
     }
     clearConfirmDialogSensitiveFields();
+    state.rcLogsAll = [];
+    state.rcLogsPage = 1;
+    state.rcLogsLoadedCount = Math.max(1, Number(state.rcLogsPageSize || 5));
+    state.tripsLastData = [];
+    state.tripsChartActiveIdx = -1;
+    state.lastVehicleRenderKey = "";
+    state.lastRcActionsKey = "";
+    const rcLogsListEl = document.getElementById("rc-logs-list");
+    if (rcLogsListEl) rcLogsListEl.replaceChildren();
+    const tripsCardEl = document.getElementById("trips-analytics-card");
+    if (tripsCardEl) tripsCardEl.hidden = true;
+    const tpSpeedEl = document.getElementById("trackpoints-speed-wrap");
+    if (tpSpeedEl) { tpSpeedEl.replaceChildren(); tpSpeedEl.hidden = true; }
     if (resetAuthForms) {
       document.getElementById("sms-complete-form").hidden = true;
       document.getElementById("captcha-box").replaceChildren();
@@ -4452,21 +5379,31 @@
     if (!dialog.open) dialog.showModal();
   }
 
+  async function refreshAccountOnly() {
+    const me = await apiFetch("/api/account/me");
+    renderAccountDashboard(me);
+    return me;
+  }
+
   async function refreshSessionAndPublic() {
-    const info = await apiFetch("/api/public/info");
-    applyPublicInfo(info);
-    try {
-      const me = await apiFetch("/api/account/me");
-      renderAccountDashboard(me);
-    } catch (err) {
-      if (err.status === 401) {
-        state.account = null;
-        document.getElementById("dashboard-section").hidden = true;
-        document.getElementById("auth-section").hidden = false;
-        applyInitialAuthParams();
-      } else {
-        showToast(err.message, "danger");
-      }
+    const [infoRes, meRes] = await Promise.allSettled([
+      apiFetch("/api/public/info"),
+      apiFetch("/api/account/me"),
+    ]);
+    if (infoRes.status === "fulfilled") {
+      applyPublicInfo(infoRes.value);
+    } else {
+      throw infoRes.reason;
+    }
+    if (meRes.status === "fulfilled") {
+      renderAccountDashboard(meRes.value);
+    } else if (meRes.reason && meRes.reason.status === 401) {
+      state.account = null;
+      document.getElementById("dashboard-section").hidden = true;
+      document.getElementById("auth-section").hidden = false;
+      applyInitialAuthParams();
+    } else if (meRes.reason) {
+      showToast(meRes.reason.message, "danger");
     }
   }
 
@@ -4712,6 +5649,175 @@
       });
     });
 
+    // Horizontal wheel convenience & scrollability fade fallback (Modern Web Guidance)
+    document.querySelectorAll(".workspace-tabs, .vehicle-subtabs, .rc-subtabs").forEach((strip) => {
+      strip.addEventListener("wheel", (e) => {
+        if (strip.scrollWidth <= strip.clientWidth + 2) return;
+        if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+          const atStart = strip.scrollLeft <= 0 && e.deltaY < 0;
+          const atEnd = strip.scrollLeft + strip.clientWidth >= strip.scrollWidth - 1 && e.deltaY > 0;
+          if (!atStart && !atEnd) {
+            e.preventDefault();
+            strip.scrollLeft += e.deltaY;
+          }
+        }
+      }, { passive: false });
+
+      if (!window.CSS || !CSS.supports("animation-timeline", "scroll()")) {
+        const updateFade = () => {
+          strip.classList.toggle("more-start", strip.scrollLeft > 2);
+          strip.classList.toggle("more-end", strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 2);
+        };
+        strip.addEventListener("scroll", updateFade, { passive: true });
+        window.addEventListener("resize", updateFade, { passive: true });
+        updateFade();
+      }
+    });
+
+    // Remote Control 3-page tabs + stepper buttons
+    const rcTabs = Array.from(document.querySelectorAll(".rc-subtab"));
+    rcTabs.forEach((tab, idx) => {
+      tab.addEventListener("click", () => activateRcPage(tab.dataset.rcPage || "quick"));
+      tab.addEventListener("keydown", (e) => {
+        let nextIdx = -1;
+        if (e.key === "ArrowRight") nextIdx = (idx + 1) % rcTabs.length;
+        else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + rcTabs.length) % rcTabs.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = rcTabs.length - 1;
+        if (nextIdx >= 0) {
+          e.preventDefault();
+          rcTabs[nextIdx].focus();
+          activateRcPage(rcTabs[nextIdx].dataset.rcPage || "quick");
+        }
+      });
+    });
+    const rcPrevPageBtn = document.getElementById("btn-rc-page-prev");
+    if (rcPrevPageBtn) {
+      rcPrevPageBtn.addEventListener("click", () => {
+        const curIdx = Math.max(0, RC_PAGES.indexOf(state.activeRcPage));
+        if (curIdx > 0) activateRcPage(RC_PAGES[curIdx - 1]);
+      });
+    }
+    const rcNextPageBtn = document.getElementById("btn-rc-page-next");
+    if (rcNextPageBtn) {
+      rcNextPageBtn.addEventListener("click", () => {
+        const curIdx = Math.max(0, RC_PAGES.indexOf(state.activeRcPage));
+        if (curIdx < RC_PAGES.length - 1) activateRcPage(RC_PAGES[curIdx + 1]);
+      });
+    }
+
+    // Remote Control live refresh & bounded logs pagination / wheel-scroll loading
+    const refreshRcState = async (triggerBtn, okMsg) => {
+      if (triggerBtn) triggerBtn.disabled = true;
+      try {
+        await refreshAccountOnly();
+        showToast(okMsg, "success");
+      } catch (err) {
+        showToast(err.message || "刷新失败", "danger");
+      } finally {
+        if (triggerBtn) triggerBtn.disabled = false;
+      }
+    };
+    const rcRefreshStateBtn = document.getElementById("btn-rc-refresh-state");
+    if (rcRefreshStateBtn) {
+      rcRefreshStateBtn.addEventListener("click", () => refreshRcState(rcRefreshStateBtn, "已刷新车控状态与实时车况"));
+    }
+    const rcLogsRefreshBtn = document.getElementById("btn-rc-logs-refresh");
+    if (rcLogsRefreshBtn) {
+      rcLogsRefreshBtn.addEventListener("click", () => {
+        state.rcLogsPage = 1;
+        state.rcLogsLoadedCount = Math.max(1, Number(state.rcLogsPageSize || 5));
+        refreshRcState(rcLogsRefreshBtn, "控车记录已刷新");
+      });
+    }
+    document.querySelectorAll(".rc-log-filter-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.rcLogsFilter = btn.dataset.rcLogFilter || "all";
+        state.rcLogsPage = 1;
+        state.rcLogsLoadedCount = Math.max(1, Number(state.rcLogsPageSize || 5));
+        document.querySelectorAll(".rc-log-filter-btn").forEach((b) => b.setAttribute("aria-pressed", b === btn ? "true" : "false"));
+        renderRcLogsView();
+      });
+    });
+    document.querySelectorAll(".rc-log-mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.rcLogsMode = btn.dataset.rcLogMode === "scroll" ? "scroll" : "page";
+        state.rcLogsPage = 1;
+        state.rcLogsLoadedCount = Math.max(1, Number(state.rcLogsPageSize || 5));
+        document.querySelectorAll(".rc-log-mode-btn").forEach((b) => b.setAttribute("aria-pressed", b === btn ? "true" : "false"));
+        const vp = document.getElementById("rc-logs-viewport");
+        if (vp) vp.scrollTop = 0;
+        renderRcLogsView();
+      });
+    });
+    const rcLogsSizeSel = document.getElementById("rc-logs-page-size");
+    if (rcLogsSizeSel) {
+      rcLogsSizeSel.addEventListener("change", () => {
+        const val = Number.parseInt(rcLogsSizeSel.value, 10);
+        state.rcLogsPageSize = val === 10 ? 10 : 5;
+        state.rcLogsPage = 1;
+        state.rcLogsLoadedCount = state.rcLogsPageSize;
+        renderRcLogsView();
+      });
+    }
+    const rcLogsPrevBtn = document.getElementById("btn-rc-logs-prev");
+    if (rcLogsPrevBtn) {
+      rcLogsPrevBtn.addEventListener("click", () => {
+        state.rcLogsPage = Math.max(1, state.rcLogsPage - 1);
+        const vp = document.getElementById("rc-logs-viewport");
+        if (vp) vp.scrollTop = 0;
+        renderRcLogsView();
+      });
+    }
+    const rcLogsNextBtn = document.getElementById("btn-rc-logs-next");
+    if (rcLogsNextBtn) {
+      rcLogsNextBtn.addEventListener("click", () => {
+        state.rcLogsPage += 1;
+        const vp = document.getElementById("rc-logs-viewport");
+        if (vp) vp.scrollTop = 0;
+        renderRcLogsView();
+      });
+    }
+    const rcLogsMoreBtn = document.getElementById("btn-rc-logs-load-more");
+    if (rcLogsMoreBtn) {
+      rcLogsMoreBtn.addEventListener("click", () => loadMoreRcLogs());
+    }
+    const rcLogsVp = document.getElementById("rc-logs-viewport");
+    const rcLogsSentinel = document.getElementById("rc-logs-scroll-sentinel");
+    if (rcLogsVp) {
+      rcLogsVp.addEventListener("scroll", () => {
+        updateRcLogsShadows();
+        if (state.rcLogsMode === "scroll" && rcLogsVp.scrollTop + rcLogsVp.clientHeight >= rcLogsVp.scrollHeight - 40) {
+          loadMoreRcLogs();
+        }
+      }, { passive: true });
+      if (rcLogsSentinel && "IntersectionObserver" in window) {
+        state.rcLogsScrollObserver = new IntersectionObserver((entries) => {
+          if (entries.some((e) => e.isIntersecting) && state.rcLogsMode === "scroll") {
+            loadMoreRcLogs();
+          }
+        }, { root: rcLogsVp, rootMargin: "48px" });
+        state.rcLogsScrollObserver.observe(rcLogsSentinel);
+      }
+      updateRcLogsShadows();
+    }
+
+    // Driving Trips chart type & metric switchers
+    document.querySelectorAll(".trips-chart-type-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.tripsChartType = btn.dataset.chartType === "line" ? "line" : "bar";
+        document.querySelectorAll(".trips-chart-type-btn").forEach((b) => b.setAttribute("aria-pressed", b === btn ? "true" : "false"));
+        if (state.tripsLastData.length > 0) renderTripsAnalytics(state.tripsLastData);
+      });
+    });
+    document.querySelectorAll(".trips-metric-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.tripsChartMetric = btn.dataset.tripMetric || "energy";
+        document.querySelectorAll(".trips-metric-btn").forEach((b) => b.setAttribute("aria-pressed", b === btn ? "true" : "false"));
+        if (state.tripsLastData.length > 0) renderTripsAnalytics(state.tripsLastData);
+      });
+    });
+
     // User-keyed E2EE Vault unlock form
     const vaultUnlockForm = document.getElementById("vault-unlock-form");
     if (vaultUnlockForm) {
@@ -4903,7 +6009,7 @@
               renderDeparturePlan(res.departure_plan);
             }
             showToast(res.message || res.summary || "操作已完成", res.ok ? "success" : "warning");
-            await refreshSessionAndPublic();
+            await refreshAccountOnly();
             return;
           }
           const res = await apiFetch("/api/account/vehicle/control/execute", {
@@ -4920,7 +6026,7 @@
           await closeDialogSmooth(rcConfirmDialog);
           renderRcFeedback(res);
           showToast(res.message || "车控指令已发送", res.ok ? "success" : "warning");
-          await refreshSessionAndPublic();
+          await refreshAccountOnly();
         } catch (err) {
           if (errEl) {
             errEl.textContent = err.message;
@@ -5308,7 +6414,7 @@
             : `执行提示：${res.summary}`,
           res.outcome_kind === "success" || res.outcome_kind === "already_done" ? "success" : "warning"
         );
-        await refreshSessionAndPublic();
+        await refreshAccountOnly();
       } catch (err) {
         if (err.status === 429 && err.detail?.retry_after) {
           if (err.detail.server_now_ts) syncServerClock(err.detail.server_now_ts);
@@ -5436,7 +6542,7 @@
         renderTelemetryConsole(res);
         const okLevel = res.outcome_kind === "claimed" ? "success" : (res.outcome_kind === "no_new" ? "info" : "warning");
         showToast(res.summary || "售后券领取完成", okLevel);
-        await refreshSessionAndPublic();
+        await refreshAccountOnly();
       } catch (err) {
         if (err.status === 429 && err.detail?.retry_after) {
           if (err.detail.server_now_ts) syncServerClock(err.detail.server_now_ts);
@@ -5471,6 +6577,7 @@
             setActionCooldown("vehicle_check", res.cooldown.retry_after_sec, res.cooldown.cooldown_sec);
           }
           if (state.account) state.account.vehicle_snapshot = res.snapshot || null;
+          state.lastVehicleRenderKey = "";
           renderVehicleCard(res.snapshot || null, Boolean(res.gric_configured));
           renderTelemetryConsole(res);
           showToast(res.summary || "车辆参数采集完成", "success");
@@ -5511,7 +6618,7 @@
       try {
         await apiFetch("/api/account/clear-today-lock", { method: "POST" });
         showToast("已清除今日完成锁，可手动重新执行", "success");
-        await refreshSessionAndPublic();
+        await refreshAccountOnly();
       } catch (err) {
         showToast(err.message, "danger");
       }

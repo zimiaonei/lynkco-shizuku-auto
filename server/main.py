@@ -22,6 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.gzip import GZipMiddleware
 
 from server.config import ServerConfig, load_server_config
 from server.crypto import CryptoBox
@@ -263,6 +264,7 @@ def create_app(
             yield
         finally:
             await scheduler.stop()
+            executor.close()
             gric_extract_svc.stop_background_poller()
             if log_sink_id is not None:
                 try:
@@ -295,7 +297,9 @@ def create_app(
     app_instance.state.clock = clock
 
     # 注意 Starlette 中间件按栈顺序包裹：后注册者位于最外层。
-    # 先注册 CSRF 中间件（内层），再注册安全响应头中间件（最外层），确保所有 403/4xx/5xx 均带安全头。
+    # 注册顺序（内->外）：GZip -> CSRF -> 安全响应头（确保所有 403/4xx/5xx 均带安全头，且 JSON/静态资源启用 gzip）。
+    app_instance.add_middleware(GZipMiddleware, minimum_size=512, compresslevel=5)
+
     @app_instance.middleware("http")
     async def csrf_middleware(request: Request, call_next: Callable[[Request], Any]):
         method = request.method.upper()

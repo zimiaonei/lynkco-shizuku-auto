@@ -271,6 +271,71 @@ def seal_user_vault_data(
     )
 
 
+class UserVaultUnsealer:
+    """复用单个请求周期内的 X25519 私钥对象与公钥字节，避免多字段解封重复解析密钥。"""
+
+    def __init__(self, priv_raw: bytes) -> None:
+        if not isinstance(priv_raw, (bytes, bytearray)) or len(priv_raw) != _X25519_KEY_BYTES:
+            raise ValueError("用户隐私库私钥必须为 32 字节")
+        try:
+            self._priv = X25519PrivateKey.from_private_bytes(bytes(priv_raw))
+            self._rec_pub_raw = self._priv.public_key().public_bytes(
+                encoding=Encoding.Raw,
+                format=PublicFormat.Raw,
+            )
+        except ValueError as exc:
+            raise ValueError("无法解析用户隐私库私钥") from exc
+
+    def unseal(
+        self,
+        sealed: str,
+        *,
+        account_id: str,
+        column: str,
+    ) -> str:
+        if not isinstance(sealed, str):
+            raise TypeError("unseal_user_vault_data 仅支持 str 类型密文")
+        if sealed == "":
+            return ""
+        if not isinstance(account_id, str) or not account_id:
+            raise ValueError("account_id 不能为空")
+        if not isinstance(column, str) or not column:
+            raise ValueError("column 不能为空")
+
+        parts = sealed.split(":")
+        if len(parts) != 4 or parts[0] != USER_VAULT_DATA_PREFIX:
+            raise ValueError("用户隐私库密文信封格式非法")
+
+        try:
+            eph_pub_raw = _b64u_decode(parts[1])
+            nonce = _b64u_decode(parts[2])
+            ct_tag = _b64u_decode(parts[3])
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError("用户隐私库密文编码非法") from exc
+
+        if (
+            len(eph_pub_raw) != _X25519_KEY_BYTES
+            or len(nonce) != _NONCE_BYTES
+            or len(ct_tag) < _GCM_TAG_BYTES
+        ):
+            raise ValueError("用户隐私库密文长度或 Nonce 长度非法")
+
+        try:
+            eph_pub = X25519PublicKey.from_public_bytes(eph_pub_raw)
+            shared_secret = self._priv.exchange(eph_pub)
+            aes_key = HKDF(
+                algorithm=hashes.SHA256(),
+                length=32,
+                salt=eph_pub_raw + self._rec_pub_raw,
+                info=_USER_VAULT_HKDF_INFO,
+            ).derive(shared_secret)
+            aad = f"user-vault:v1:{account_id}:{column}".encode("utf-8")
+            plain_bytes = AESGCM(aes_key).decrypt(nonce, ct_tag, aad)
+            return plain_bytes.decode("utf-8")
+        except (InvalidTag, UnicodeDecodeError, ValueError) as exc:
+            raise ValueError("无法解密用户隐私库数据（密钥错误、AAD 不匹配或密文被篡改）") from exc
+
+
 def unseal_user_vault_data(
     priv_raw: bytes,
     sealed: str,
@@ -283,50 +348,7 @@ def unseal_user_vault_data(
         raise TypeError("unseal_user_vault_data 仅支持 str 类型密文")
     if sealed == "":
         return ""
-    if not isinstance(priv_raw, (bytes, bytearray)) or len(priv_raw) != _X25519_KEY_BYTES:
-        raise ValueError("用户隐私库私钥必须为 32 字节")
-    if not isinstance(account_id, str) or not account_id:
-        raise ValueError("account_id 不能为空")
-    if not isinstance(column, str) or not column:
-        raise ValueError("column 不能为空")
-
-    parts = sealed.split(":")
-    if len(parts) != 4 or parts[0] != USER_VAULT_DATA_PREFIX:
-        raise ValueError("用户隐私库密文信封格式非法")
-
-    try:
-        eph_pub_raw = _b64u_decode(parts[1])
-        nonce = _b64u_decode(parts[2])
-        ct_tag = _b64u_decode(parts[3])
-    except (ValueError, binascii.Error) as exc:
-        raise ValueError("用户隐私库密文编码非法") from exc
-
-    if (
-        len(eph_pub_raw) != _X25519_KEY_BYTES
-        or len(nonce) != _NONCE_BYTES
-        or len(ct_tag) < _GCM_TAG_BYTES
-    ):
-        raise ValueError("用户隐私库密文长度或 Nonce 长度非法")
-
-    try:
-        priv = X25519PrivateKey.from_private_bytes(bytes(priv_raw))
-        rec_pub_raw = priv.public_key().public_bytes(
-            encoding=Encoding.Raw,
-            format=PublicFormat.Raw,
-        )
-        eph_pub = X25519PublicKey.from_public_bytes(eph_pub_raw)
-        shared_secret = priv.exchange(eph_pub)
-        aes_key = HKDF(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=eph_pub_raw + rec_pub_raw,
-            info=_USER_VAULT_HKDF_INFO,
-        ).derive(shared_secret)
-        aad = f"user-vault:v1:{account_id}:{column}".encode("utf-8")
-        plain_bytes = AESGCM(aes_key).decrypt(nonce, ct_tag, aad)
-        return plain_bytes.decode("utf-8")
-    except (InvalidTag, UnicodeDecodeError, ValueError) as exc:
-        raise ValueError("无法解密用户隐私库数据（密钥错误、AAD 不匹配或密文被篡改）") from exc
+    return UserVaultUnsealer(priv_raw).unseal(sealed, account_id=account_id, column=column)
 
 
 class CryptoBox:

@@ -12,7 +12,7 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import sqlite3
-from typing import Iterator, Mapping
+from typing import Iterable, Iterator, Mapping
 
 from server.config import now_shanghai
 
@@ -173,9 +173,12 @@ class Database:
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
+        self._dir_ensured = False
 
     def _open_connection(self, *, isolation_level: str | None) -> sqlite3.Connection:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self._dir_ensured:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._dir_ensured = True
         conn = sqlite3.connect(
             str(self.db_path),
             timeout=30.0,
@@ -185,6 +188,8 @@ class Database:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA cache_size = -8000")
+        conn.execute("PRAGMA temp_store = MEMORY")
         return conn
 
     def _tighten_permissions(self) -> None:
@@ -273,6 +278,45 @@ class Database:
             if column not in cols:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_ddl}")
                 cols.add(column)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_accounts_auto_coupon "
+            "ON accounts(status, auto_claim_aftersale_coupon) "
+            "WHERE auto_claim_aftersale_coupon = 1"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_accounts_auto_vehicle "
+            "ON accounts(status, auto_refresh_vehicle) "
+            "WHERE auto_refresh_vehicle = 1"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_accounts_rc_departure "
+            "ON accounts(status, remote_control_enabled_by_user) "
+            "WHERE remote_control_enabled_by_user = 1"
+        )
+        if {"enabled", "used_count", "max_uses"}.issubset(table_cols_cache.get("invite_codes", set())):
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_invite_codes_active "
+                "ON invite_codes(enabled, used_count, max_uses)"
+            )
+
+    def get_settings_map(
+        self,
+        keys: Iterable[str],
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, str]:
+        """单条 SQL 批量读取多个 `system_settings` 配置键。"""
+        unique_keys = [str(k) for k in dict.fromkeys(keys) if k]
+        if not unique_keys:
+            return {}
+        placeholders = ",".join("?" for _ in unique_keys)
+        sql = f"SELECT key, value FROM system_settings WHERE key IN ({placeholders})"
+        if conn is not None:
+            rows = conn.execute(sql, tuple(unique_keys)).fetchall()
+            return {str(r["key"]): str(r["value"]) for r in rows}
+        with self.connect() as c:
+            rows = c.execute(sql, tuple(unique_keys)).fetchall()
+            return {str(r["key"]): str(r["value"]) for r in rows}
 
     def get_setting(
         self,

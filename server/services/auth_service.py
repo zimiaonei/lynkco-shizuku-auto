@@ -201,11 +201,11 @@ class AuthService:
                 f"合规声明版本已更新，请刷新确认最新版本（{LEGAL_VERSION}）",
             )
 
-    def is_invite_required(self) -> bool:
+    def is_invite_required(self, *, conn: sqlite3.Connection | None = None) -> bool:
         """`public` 模式强制要求邀请码；`self_hosted` 读取系统设置或回退配置默认值。"""
         if self.config.run_mode == "public":
             return True
-        raw = self.db.get_setting("require_invite_code", "")
+        raw = self.db.get_setting("require_invite_code", "", conn=conn)
         if not raw:
             return bool(self.config.require_invite_code)
         return raw.strip().lower() in ("1", "true", "yes", "on")

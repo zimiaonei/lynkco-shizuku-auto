@@ -395,6 +395,13 @@ class TestVehicleServerIntegration(unittest.TestCase):
         adm_js = Path("server/static/admin.js").read_text(encoding="utf-8")
         self.assertIn("btn-vehicle-refresh", idx_html)
         self.assertIn("set-auto-vehicle", idx_html)
+        self.assertIn('id="tab-rc-quick"', idx_html)
+        self.assertIn('id="tab-rc-climate"', idx_html)
+        self.assertIn('id="tab-rc-departure"', idx_html)
+        self.assertIn('id="rc-logs-viewport"', idx_html)
+        self.assertIn('id="btn-rc-logs-refresh"', idx_html)
+        self.assertIn('id="trips-analytics-card"', idx_html)
+        self.assertIn('id="trips-chart-svg-wrap"', idx_html)
         self.assertIn("sec-gric-secret", adm_html)
         self.assertIn("btn-gric-auto-extract", adm_html)
         self.assertIn("gric-unseal-form", adm_html)
@@ -733,6 +740,50 @@ class TestVehicleServerIntegration(unittest.TestCase):
             self.assertNotIn(secret_bg, tray_events[0])
         finally:
             svc.stop_background_poller()
+
+    def test_gzip_static_assets_and_secrets_cache_and_vault_unsealer_parity(self) -> None:
+        from server.crypto import (
+            UserVaultUnsealer,
+            generate_user_vault_keypair,
+            seal_user_vault_data,
+            unseal_user_vault_data,
+        )
+
+        app = create_app(self.cfg, clock=self.clock, start_scheduler=False)
+        with TestClient(app, base_url="https://lynkco.example.com") as client:
+            resp = client.get("/static/app.js", headers={"Accept-Encoding": "gzip"})
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.headers.get("Content-Encoding"), "gzip")
+            self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(resp.headers.get("Cache-Control"), "no-cache")
+            self.assertIn("Content-Security-Policy", resp.headers)
+
+        # AppSecretsService cache invalidates immediately on direct DB overwrite
+        self.secrets_svc.save_manual({"nativeAppKey": "k_old", "nativeAppSecret": "s_old"})
+        self.assertEqual(self.secrets_svc.get_secrets()["nativeAppKey"], "k_old")
+        new_enc = self.crypto.encrypt_field(
+            json.dumps({"nativeAppKey": "k_new", "nativeAppSecret": "s_new"}),
+            table="system_secrets",
+            record_id="1",
+            column="secrets_enc",
+        )
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE system_secrets SET secrets_enc = ? WHERE id = 1", (new_enc,))
+        self.assertEqual(self.secrets_svc.get_secrets()["nativeAppKey"], "k_new")
+
+        # UserVaultUnsealer produces exact parity with unseal_user_vault_data
+        priv_raw, pub_b64 = generate_user_vault_keypair()
+        c1 = seal_user_vault_data(pub_b64, '{"snap":1}', account_id="acc-p", column="vehicle_snapshot_enc")
+        c2 = seal_user_vault_data(pub_b64, '[{"a":1}]', account_id="acc-p", column="remote_control_logs_enc")
+        unsealer = UserVaultUnsealer(priv_raw)
+        self.assertEqual(
+            unsealer.unseal(c1, account_id="acc-p", column="vehicle_snapshot_enc"),
+            unseal_user_vault_data(priv_raw, c1, account_id="acc-p", column="vehicle_snapshot_enc"),
+        )
+        self.assertEqual(
+            unsealer.unseal(c2, account_id="acc-p", column="remote_control_logs_enc"),
+            unseal_user_vault_data(priv_raw, c2, account_id="acc-p", column="remote_control_logs_enc"),
+        )
 
 
 if __name__ == "__main__":

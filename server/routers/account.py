@@ -190,7 +190,11 @@ def get_me(
     st = request.app.state
     account_id = str(account["id"])
     vault_priv_raw = get_user_vault_private_key(request, account)
-    summary = st.account_svc.get_account_summary(account_id, vault_priv_raw=vault_priv_raw)
+    summary = st.account_svc.get_account_summary(
+        account_id,
+        vault_priv_raw=vault_priv_raw,
+        preloaded_row=account,
+    )
     summary["cooldowns"] = _build_cooldowns(st, account_id)
     return summary
 

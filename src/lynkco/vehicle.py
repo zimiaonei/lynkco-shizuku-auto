@@ -1319,15 +1319,27 @@ class GricTelematicsClient:
             fallback_query=f"current={pn}&size={ps}",
         )
 
-    def get_trip_trackpoints(self, trip_id: str) -> dict[str, Any]:
+    def get_trip_trackpoints(
+        self,
+        trip_id: str,
+        *,
+        trip_report_time: str | int | None = None,
+    ) -> dict[str, Any]:
         cleaned = str(trip_id or "").strip()
         if not cleaned:
             raise ValueError("trip_id 不能为空")
+        rt = str(trip_report_time or "").strip()
+        if rt:
+            query = f"tripReportTime={quote(rt, safe='')}&tripId={quote(cleaned, safe='')}"
+            fb_body = json.dumps({"tripId": cleaned, "tripReportTime": rt}, separators=(",", ":"))
+        else:
+            query = f"tripId={quote(cleaned, safe='')}"
+            fb_body = json.dumps({"tripId": cleaned}, separators=(",", ":"))
         return self.request_read_flexible(
             EP_GRIC_TRACKPOINT_LIST,
             preferred_method="GET",
-            query=f"tripId={quote(cleaned, safe='')}",
-            fallback_body=json.dumps({"tripId": cleaned}, separators=(",", ":")),
+            query=query,
+            fallback_body=fb_body,
         )
 
     def get_rank_mileage(self) -> dict[str, Any]:
@@ -2976,6 +2988,7 @@ def fetch_gric_trip_trackpoints(
     secrets: Mapping[str, str] | None = None,
     gric_secret: str = "",
     trip_id: str,
+    trip_report_time: str | int | None = None,
     lynkco_appsecret: str = "",
     cached_gric_jwt: str = "",
     cached_gric_jwt_exp: int = 0,
@@ -3022,7 +3035,7 @@ def fetch_gric_trip_trackpoints(
                 "new_gric_jwt": new_jwt,
                 "new_gric_jwt_exp": new_exp,
             }
-        resp = veh_client.get_trip_trackpoints(cleaned_trip_id)
+        resp = veh_client.get_trip_trackpoints(cleaned_trip_id, trip_report_time=trip_report_time)
         if not is_api_ok(resp):
             ec, em = _extract_code_and_msg(resp)
             return {
@@ -3291,18 +3304,24 @@ def _build_remote_control_request(
     tsp_platform: str = "2",
     pin_code: str = "",
 ) -> tuple[str, str, dict[str, Any]]:
-    """根据动作与车辆 `tspPlatform`（2 vs 3）构造 `(endpoint, service_id, body_dict)`。"""
+    """根据动作与车辆 `tspPlatform`（2 vs 3）构造 `(endpoint, service_id, body_dict)`。
+
+    严格遵循 APK `RemoteControlReq(command, serviceId, setting)` / `EnergyBaseRequest` 契约：
+    顶层禁止携带 `operationScheduling`（否则 GRIC 返回 `1000N001: 内部错误`），
+    定时信息仅在 v2 需要时置于 `setting.operationScheduling`。
+    """
     is_v3 = str(tsp_platform or "2").strip() not in ("1", "2")
     endpoint = EP_GRIC_REMOTE_CONTROL
-    duration = 0
     command = "start"
+    setting_scheduling: dict[str, Any] | None = None
     service_params: list[dict[str, str]] = []
 
     if action == "lock_doors":
-        service_id = "RDL_2" if is_v3 else "RDL"
+        service_id = "RDL"
         service_params = [{"key": "door", "value": "all"}]
     elif action == "unlock_doors":
-        service_id = "RDU_2" if is_v3 else "RDU"
+        service_id = "RDU"
+        command = "stop"
         service_params = [{"key": "door", "value": "all"}]
     elif action == "find_car_horn_flash":
         service_id = "RHL"
@@ -3311,54 +3330,102 @@ def _build_remote_control_request(
         service_id = "RHL"
         service_params = [{"key": "rhl", "value": "light-flash"}]
     elif action == "close_windows":
-        service_id = "RWS_2" if is_v3 else "RWS"
+        service_id = "RWS"
         command = "stop"
         service_params = [{"key": "target", "value": "window"}]
     elif action == "vent_windows":
-        service_id = "RWS_2" if is_v3 else "RWS"
+        service_id = "RWS"
         command = "start"
-        service_params = [{"key": "target", "value": "window_ventilation"}]
+        service_params = [{"key": "target", "value": "ventilate"}]
     elif action == "unlock_trunk":
-        service_id = "RTU"
+        if is_v3:
+            service_id = "RDU"
+        else:
+            service_id = "RTU"
         service_params = [{"key": "target", "value": "trunk"}]
     elif action == "lock_trunk":
-        service_id = "RTL"
-        service_params = [{"key": "target", "value": "trunk"}]
+        if is_v3:
+            service_id = "RDL"
+            service_params = [{"key": "door", "value": "all"}]
+        else:
+            service_id = "RTL"
+            service_params = [{"key": "target", "value": "trunk"}]
     elif action == "climate_start":
-        service_id = "RCE_2" if is_v3 else "RCE"
         duration = int(normalized_params["duration_min"])
         temp = float(normalized_params["temperature"])
-        service_params = [
-            {"key": "rce.conditioner", "value": "1"},
-            {"key": "rce.temp", "value": f"{temp:.1f}"},
-        ]
+        if is_v3:
+            service_id = "ZAF"
+            service_params = [
+                {"key": "AC", "value": "true"},
+                {"key": "AC.temp", "value": f"{temp:.1f}"},
+                {"key": "AC.duration", "value": str(duration)},
+            ]
+        else:
+            service_id = "RCE"
+            setting_scheduling = {"duration": duration}
+            service_params = [
+                {"key": "rce.conditioner", "value": "1"},
+                {"key": "rce.temp", "value": f"{temp:.1f}"},
+            ]
     elif action == "climate_stop":
-        service_id = "RCE_2" if is_v3 else "RCE"
-        command = "stop"
-        service_params = [{"key": "rce.conditioner", "value": "0"}]
+        if is_v3:
+            service_id = "ZAF"
+            service_params = [{"key": "AC", "value": "false"}]
+        else:
+            service_id = "RCE"
+            command = "stop"
+            service_params = [{"key": "rce.conditioner", "value": "0"}]
     elif action == "seat_heat":
-        service_id = "RSH"
         level = int(normalized_params["level"])
         duration = int(normalized_params["duration_min"])
-        command = "start" if level > 0 else "stop"
-        service_params = [
-            {"key": "rsh.seat", "value": str(normalized_params["seat"])},
-            {"key": "rsh.level", "value": str(level)},
-        ]
+        seat = str(normalized_params["seat"])
+        if is_v3:
+            service_id = "ZAF"
+            code = "SH.11" if seat == "driver" else "SH.19"
+            if level > 0:
+                service_params = [
+                    {"key": code, "value": "true"},
+                    {"key": f"{code}.level", "value": str(level)},
+                    {"key": f"{code}.duration", "value": str(duration)},
+                ]
+            else:
+                service_params = [{"key": code, "value": "false"}]
+        else:
+            service_id = "RSH"
+            command = "start" if level > 0 else "stop"
+            if level > 0:
+                setting_scheduling = {"duration": duration}
+            service_params = [
+                {"key": "rsh.seat", "value": seat},
+                {"key": "rsh.level", "value": str(level)},
+            ]
     elif action == "steering_heat":
-        service_id = "RCC_STEERING" if is_v3 else "RCC"
         enable = bool(normalized_params["enable"])
         duration = int(normalized_params["duration_min"])
-        command = "start" if enable else "stop"
-        service_params = [
-            {"key": "rcc.target", "value": "steering"},
-            {"key": "rcc.heat", "value": "1" if enable else "0"},
-        ]
+        if is_v3:
+            service_id = "ZAF"
+            if enable:
+                service_params = [
+                    {"key": "SW", "value": "true"},
+                    {"key": "SW.duration", "value": str(duration)},
+                    {"key": "SW.level", "value": "3"},
+                ]
+            else:
+                service_params = [{"key": "SW", "value": "false"}]
+        else:
+            service_id = "RCC"
+            command = "start" if enable else "stop"
+            if enable:
+                setting_scheduling = {"duration": duration}
+            service_params = [
+                {"key": "rcc.target", "value": "steering"},
+                {"key": "rcc.heat", "value": "1" if enable else "0"},
+            ]
     elif action == "charge_start":
         endpoint = EP_GRIC_CHARGE_CONTROL
         service_id = "RCS"
         command = "start"
-        service_params = [{"key": "rcs.immediately", "value": "1"}]
+        service_params = [{"key": "rcs.restart", "value": "1"}]
     elif action == "charge_stop":
         endpoint = EP_GRIC_CHARGE_CONTROL
         service_id = "RCS"
@@ -3367,18 +3434,15 @@ def _build_remote_control_request(
     else:
         raise ValueError(f"不支持的远程车控动作: {action!r}")
 
+    setting: dict[str, Any] = {}
+    if setting_scheduling is not None:
+        setting["operationScheduling"] = setting_scheduling
+    setting["serviceParameters"] = service_params
+
     body: dict[str, Any] = {
         "command": command,
         "serviceId": service_id,
-        "operationScheduling": {
-            "duration": duration,
-            "interval": 0,
-            "occurs": 1,
-            "recurrentOperation": False,
-        },
-        "setting": {
-            "serviceParameters": service_params,
-        },
+        "setting": setting,
     }
     cleaned_pin = str(pin_code or "").strip()
     if cleaned_pin:

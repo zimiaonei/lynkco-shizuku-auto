@@ -1006,11 +1006,26 @@ class VehicleTripsRequest(BaseModel):
 
 class VehicleTrackpointsRequest(BaseModel):
     trip_id: str
+    trip_report_time: str = ""
 
     @field_validator("trip_id")
     @classmethod
     def _v_trip_id(cls, v: str) -> str:
         return _strip_required_str(v, field_name="trip_id", max_length=128)
+
+    @field_validator("trip_report_time", mode="before")
+    @classmethod
+    def _v_trip_report_time(cls, v: Any) -> str:
+        if v is None:
+            return ""
+        if isinstance(v, bool):
+            raise ValueError("trip_report_time 不能为布尔值")
+        s = str(v)
+        _ensure_no_control_chars(s, field_name="trip_report_time")
+        cleaned = s.strip()
+        if len(cleaned) > 64:
+            raise ValueError("trip_report_time 长度不能超过 64")
+        return cleaned
 
 
 class VehicleChargingRecordsRequest(BaseModel):

@@ -132,8 +132,22 @@
   }
 
   function formatIsoShort(iso) {
-    if (!iso) return "--";
-    return String(iso).replace("T", " ").slice(0, 19);
+    if (iso === null || iso === undefined || iso === "") return "--";
+    if (typeof iso === "number" && Number.isFinite(iso) && iso > 0) {
+      const ms = iso > 10_000_000_000 ? iso : iso * 1000;
+      if (ms > 0) {
+        return new Date(ms + 8 * 3600 * 1000).toISOString().replace("T", " ").slice(0, 19);
+      }
+    }
+    const raw = String(iso).trim();
+    if (!raw) return "--";
+    if (/^\d{10}$/.test(raw) || /^\d{13}$/.test(raw)) {
+      const ms = raw.length === 10 ? Number(raw) * 1000 : Number(raw);
+      if (Number.isFinite(ms) && ms > 0) {
+        return new Date(ms + 8 * 3600 * 1000).toISOString().replace("T", " ").slice(0, 19);
+      }
+    }
+    return raw.replace("T", " ").slice(0, 19);
   }
 
   async function apiFetch(url, options = {}) {
@@ -2206,6 +2220,20 @@
     return [];
   }
 
+  function formatDurationSec(raw) {
+    if (raw === null || raw === undefined || raw === "") return "--";
+    const s = String(raw).trim();
+    if (!s || !/^\d+(?:\.\d+)?$/.test(s)) return s || "--";
+    const sec = Math.max(0, Math.round(Number(s)));
+    if (!Number.isFinite(sec)) return s;
+    if (sec < 60) return `${sec} 秒`;
+    const hours = Math.floor(sec / 3600);
+    const mins = Math.floor((sec % 3600) / 60);
+    const remSec = sec % 60;
+    if (hours > 0) return mins > 0 ? `${hours} 小时 ${mins} 分` : `${hours} 小时`;
+    return remSec > 0 ? `${mins} 分 ${remSec} 秒` : `${mins} 分`;
+  }
+
   function renderTripsView(res) {
     const statusHint = document.getElementById("trips-status-hint");
     const rankingsWrap = document.getElementById("trips-rankings-wrap");
@@ -2235,6 +2263,7 @@
       const card = document.createElement("article");
       card.className = "trip-card";
       const tripId = String(trip.tripId ?? trip.trip_id ?? trip.id ?? "");
+      const reportTime = String(trip.reportTime ?? trip.report_time ?? trip.endTime ?? "");
       const startTime = trip.startTime ?? trip.start_time ?? "--";
       const endTime = trip.endTime ?? trip.end_time ?? "--";
       const dist = trip.distance ?? trip.mileage ?? trip.totalDistance;
@@ -2255,7 +2284,7 @@
         trackBtn.type = "button";
         trackBtn.className = "btn-sm btn-ghost";
         trackBtn.textContent = "查看 GPS 轨迹";
-        trackBtn.addEventListener("click", () => loadTripTrackpoints(tripId, trackBtn));
+        trackBtn.addEventListener("click", () => loadTripTrackpoints(tripId, reportTime, trackBtn));
         head.append(trackBtn);
       }
       card.append(head);
@@ -2274,7 +2303,7 @@
         dl.append(item);
       };
       addItem("行程里程", dist !== undefined && dist !== null ? `${dist} km` : "--");
-      addItem("行程时长", dur !== undefined && dur !== null ? `${dur}` : "--");
+      addItem("行程时长", formatDurationSec(dur));
       addItem("平均车速", avgSpeed !== undefined && avgSpeed !== null ? `${avgSpeed} km/h` : "--");
       addItem("能耗 / 油耗", energy !== undefined && energy !== null ? String(energy) : "--");
       if (startAddr) addItem("起点", startAddr);
@@ -2383,7 +2412,7 @@
       });
       state.tripsPage = pageNum;
       renderTripsView(res);
-      showToast("行车日志已更新", "success");
+      showToast(res.ok === false ? (res.message || "行车日志查询失败") : "行车日志已更新", res.ok === false ? "warning" : "success");
     } catch (err) {
       showToast(err.message, "danger");
     } finally {
@@ -2391,7 +2420,7 @@
     }
   }
 
-  async function loadTripTrackpoints(tripId, triggerBtn) {
+  async function loadTripTrackpoints(tripId, reportTime, triggerBtn) {
     if (triggerBtn) triggerBtn.disabled = true;
     const panel = document.getElementById("trip-trackpoints-panel");
     const summaryEl = document.getElementById("trackpoints-summary");
@@ -2400,7 +2429,7 @@
     try {
       const res = await apiFetch("/api/account/vehicle/trips/trackpoints", {
         method: "POST",
-        body: JSON.stringify({ trip_id: tripId }),
+        body: JSON.stringify({ trip_id: tripId, trip_report_time: reportTime || "" }),
       });
       const rawPts = res.trackpoints || res.points || res.data?.list || res.data || [];
       const validPts = [];
@@ -2426,7 +2455,7 @@
       } else {
         if (summaryEl) summaryEl.textContent = res.message || `行程 ${tripId} 未返回可用 GPS 轨迹点。`;
       }
-      showToast("GPS 轨迹已加载", "success");
+      showToast(res.ok === false ? (res.message || "GPS 轨迹查询失败") : "GPS 轨迹已加载", res.ok === false ? "warning" : "success");
     } catch (err) {
       showToast(err.message, "danger");
     } finally {
@@ -2479,7 +2508,7 @@
           wrap.append(item);
         }
       }
-      showToast("充电记录已更新", "success");
+      showToast(res.ok === false ? (res.message || "充电记录查询失败") : "充电记录已更新", res.ok === false ? "warning" : "success");
     } catch (err) {
       showToast(err.message, "danger");
     } finally {
@@ -2550,19 +2579,23 @@
     if (a === "seat_heat") {
       const seatEl = document.getElementById("rc-param-seat");
       const lvlEl = document.getElementById("rc-param-seat-level");
+      const durEl = document.getElementById("rc-param-duration");
       const seat = seatEl ? seatEl.value : "driver";
       const level = lvlEl ? Number(lvlEl.value) : 2;
+      const duration_min = durEl ? Number(durEl.value || 15) : 15;
       return {
-        params: { seat, level },
-        summary: `${seat === "passenger" ? "副驾座椅" : "主驾座椅"} · ${level} 档${level === 0 ? "（关闭）" : ""}`,
+        params: { seat, level, duration_min },
+        summary: `${seat === "passenger" ? "副驾座椅" : "主驾座椅"} · ${level} 档${level === 0 ? "（关闭）" : ` · 持续 ${duration_min} 分钟`}`,
       };
     }
     if (a === "steering_heat") {
       const stEl = document.getElementById("rc-param-steering-enable");
+      const durEl = document.getElementById("rc-param-duration");
       const enable = stEl ? stEl.value === "true" : true;
+      const duration_min = durEl ? Number(durEl.value || 15) : 15;
       return {
-        params: { enable },
-        summary: enable ? "开启方向盘加热" : "关闭方向盘加热",
+        params: { enable, duration_min },
+        summary: enable ? `开启方向盘加热 · 持续 ${duration_min} 分钟` : "关闭方向盘加热",
       };
     }
     return { params: {}, summary: "" };
@@ -2632,6 +2665,14 @@
   function renderRemoteControlActions(actions) {
     const grid = document.getElementById("rc-actions-grid");
     if (!grid) return;
+    // 在重建网格前保留用户已选择的空调/座椅/方向盘参数，避免 refreshSessionAndPublic() 重置输入
+    const savedParamValues = {
+      temp: document.getElementById("rc-param-temp")?.value ?? "22",
+      duration: document.getElementById("rc-param-duration")?.value ?? "15",
+      seat: document.getElementById("rc-param-seat")?.value ?? "driver",
+      seatLevel: document.getElementById("rc-param-seat-level")?.value ?? "2",
+      steeringEnable: document.getElementById("rc-param-steering-enable")?.value ?? "true",
+    };
     grid.replaceChildren();
     const list = Array.isArray(actions) ? actions : [];
     const catMeta = {
@@ -2696,11 +2737,11 @@
         };
 
         pBar.append(
-          makeNumField("rc-param-temp", "空调温度(°C)", 16, 30, 0.5, 22),
-          makeNumField("rc-param-duration", "运行时长(分)", 5, 30, 1, 15),
-          makeSelField("rc-param-seat", "加热座椅", [["driver", "主驾"], ["passenger", "副驾"]], "driver"),
-          makeSelField("rc-param-seat-level", "加热档位", [[0, "0(关)"], [1, "1档"], [2, "2档"], [3, "3档"]], 2),
-          makeSelField("rc-param-steering-enable", "方向盘加热", [["true", "开启"], ["false", "关闭"]], "true")
+          makeNumField("rc-param-temp", "空调温度(°C)", 16, 30, 0.5, savedParamValues.temp),
+          makeNumField("rc-param-duration", "运行时长(分)", 5, 30, 1, savedParamValues.duration),
+          makeSelField("rc-param-seat", "加热座椅", [["driver", "主驾"], ["passenger", "副驾"]], savedParamValues.seat),
+          makeSelField("rc-param-seat-level", "加热档位", [[0, "0(关)"], [1, "1档"], [2, "2档"], [3, "3档"]], savedParamValues.seatLevel),
+          makeSelField("rc-param-steering-enable", "方向盘加热", [["true", "开启"], ["false", "关闭"]], savedParamValues.steeringEnable)
         );
         card.append(pBar);
       }

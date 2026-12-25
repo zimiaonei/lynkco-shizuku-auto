@@ -714,6 +714,7 @@ async def fetch_vehicle_trip_trackpoints(
     res = await st.executor.run_vehicle_trip_trackpoints(
         account_id,
         trip_id=req.trip_id,
+        trip_report_time=req.trip_report_time,
     )
     cds = _build_cooldowns(st, account_id)
     res["cooldown"] = {

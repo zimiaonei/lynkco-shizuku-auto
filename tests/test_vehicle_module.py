@@ -746,6 +746,7 @@ class TestVehicleModule(unittest.TestCase):
             secrets=self.secrets,
             gric_secret=self.gric_secret,
             trip_id="TRIP_01",
+            trip_report_time="1798123456000",
             cached_gric_jwt=cached_jwt,
             cached_gric_jwt_exp=future_exp,
             session=session,
@@ -753,6 +754,8 @@ class TestVehicleModule(unittest.TestCase):
         self.assertTrue(tp_res["ok"])
         self.assertEqual(len(tp_res["trackpoints"]), 2)
         self.assertEqual(tp_res["trackpoints"][0]["lat"], 31.2301)
+        tp_urls = [c.args[1] for c in session.request.call_args_list if "trackpoint/list" in c.args[1]]
+        self.assertTrue(tp_urls and "tripReportTime=1798123456000" in tp_urls[-1] and "tripId=TRIP_01" in tp_urls[-1])
 
         with self.assertRaises(ValueError):
             vehicle.fetch_gric_trip_trackpoints(
@@ -805,21 +808,21 @@ class TestVehicleModule(unittest.TestCase):
         actions[0]["label"] = "MUTATED"
         self.assertNotEqual(vehicle.REMOTE_CONTROL_ACTIONS[actions[0]["action"]]["label"], "MUTATED")
 
-        expected_service_ids = {
-            "lock_doors": ("RDL", "RDL_2", vehicle.EP_GRIC_REMOTE_CONTROL),
-            "unlock_doors": ("RDU", "RDU_2", vehicle.EP_GRIC_REMOTE_CONTROL),
-            "find_car_horn_flash": ("RHL", "RHL", vehicle.EP_GRIC_REMOTE_CONTROL),
-            "find_car_flash": ("RHL", "RHL", vehicle.EP_GRIC_REMOTE_CONTROL),
-            "close_windows": ("RWS", "RWS_2", vehicle.EP_GRIC_REMOTE_CONTROL),
-            "vent_windows": ("RWS", "RWS_2", vehicle.EP_GRIC_REMOTE_CONTROL),
-            "unlock_trunk": ("RTU", "RTU", vehicle.EP_GRIC_REMOTE_CONTROL),
-            "lock_trunk": ("RTL", "RTL", vehicle.EP_GRIC_REMOTE_CONTROL),
-            "climate_start": ("RCE", "RCE_2", vehicle.EP_GRIC_REMOTE_CONTROL),
-            "climate_stop": ("RCE", "RCE_2", vehicle.EP_GRIC_REMOTE_CONTROL),
-            "seat_heat": ("RSH", "RSH", vehicle.EP_GRIC_REMOTE_CONTROL),
-            "steering_heat": ("RCC", "RCC_STEERING", vehicle.EP_GRIC_REMOTE_CONTROL),
-            "charge_start": ("RCS", "RCS", vehicle.EP_GRIC_CHARGE_CONTROL),
-            "charge_stop": ("RCS", "RCS", vehicle.EP_GRIC_CHARGE_CONTROL),
+        expected_specs = {
+            "lock_doors": (("RDL", "start"), ("RDL", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "unlock_doors": (("RDU", "stop"), ("RDU", "stop"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "find_car_horn_flash": (("RHL", "start"), ("RHL", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "find_car_flash": (("RHL", "start"), ("RHL", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "close_windows": (("RWS", "stop"), ("RWS", "stop"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "vent_windows": (("RWS", "start"), ("RWS", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "unlock_trunk": (("RTU", "start"), ("RDU", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "lock_trunk": (("RTL", "start"), ("RDL", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "climate_start": (("RCE", "start"), ("ZAF", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "climate_stop": (("RCE", "stop"), ("ZAF", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "seat_heat": (("RSH", "start"), ("ZAF", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "steering_heat": (("RCC", "start"), ("ZAF", "start"), vehicle.EP_GRIC_REMOTE_CONTROL),
+            "charge_start": (("RCS", "start"), ("RCS", "start"), vehicle.EP_GRIC_CHARGE_CONTROL),
+            "charge_stop": (("RCS", "stop"), ("RCS", "stop"), vehicle.EP_GRIC_CHARGE_CONTROL),
         }
 
         raw_vin = "L6T79999X9P777888"
@@ -827,8 +830,8 @@ class TestVehicleModule(unittest.TestCase):
         cached_jwt = _make_fake_jwt(future_exp)
 
         for tsp_platform in ("2", "3"):
-            for action_name, (sid_v2, sid_v3, expected_ep) in expected_service_ids.items():
-                expected_sid = sid_v3 if tsp_platform == "3" else sid_v2
+            for action_name, (v2_spec, v3_spec, expected_ep) in expected_specs.items():
+                expected_sid, expected_cmd = v3_spec if tsp_platform == "3" else v2_spec
                 sent_requests: list[tuple[str, str, dict]] = []
                 session = MagicMock()
 
@@ -866,24 +869,74 @@ class TestVehicleModule(unittest.TestCase):
                 self.assertEqual(req_method, "POST")
                 self.assertTrue(req_url.endswith(expected_ep))
                 self.assertEqual(req_body["serviceId"], expected_sid)
-                self.assertIn("operationScheduling", req_body)
+                self.assertEqual(req_body["command"], expected_cmd)
+                self.assertNotIn("operationScheduling", req_body)
                 self.assertIn("serviceParameters", req_body["setting"])
 
                 # 特定参数值校验
                 param_map = {p["key"]: p["value"] for p in req_body["setting"]["serviceParameters"]}
-                if action_name == "find_car_horn_flash":
-                    self.assertEqual(param_map["rhl"], "horn-light-flash")
+                if action_name == "lock_doors":
+                    self.assertEqual(param_map, {"door": "all"})
+                elif action_name == "unlock_doors":
+                    self.assertEqual(param_map, {"door": "all"})
+                elif action_name == "find_car_horn_flash":
+                    self.assertEqual(param_map, {"rhl": "horn-light-flash"})
                 elif action_name == "find_car_flash":
-                    self.assertEqual(param_map["rhl"], "light-flash")
+                    self.assertEqual(param_map, {"rhl": "light-flash"})
+                elif action_name == "close_windows":
+                    self.assertEqual(param_map, {"target": "window"})
                 elif action_name == "vent_windows":
-                    self.assertEqual(param_map["target"], "window_ventilation")
+                    self.assertEqual(param_map, {"target": "ventilate"})
+                elif action_name == "unlock_trunk":
+                    self.assertEqual(param_map, {"target": "trunk"})
+                elif action_name == "lock_trunk":
+                    self.assertEqual(param_map, {"door": "all"} if tsp_platform == "3" else {"target": "trunk"})
                 elif action_name == "climate_start":
-                    self.assertEqual(param_map["rce.temp"], "22.0")
-                    self.assertEqual(req_body["operationScheduling"]["duration"], 15)
+                    if tsp_platform == "3":
+                        self.assertEqual(param_map, {"AC": "true", "AC.temp": "22.0", "AC.duration": "15"})
+                        self.assertNotIn("operationScheduling", req_body["setting"])
+                    else:
+                        self.assertEqual(param_map, {"rce.conditioner": "1", "rce.temp": "22.0"})
+                        self.assertEqual(req_body["setting"]["operationScheduling"]["duration"], 15)
+                elif action_name == "climate_stop":
+                    self.assertEqual(param_map, {"AC": "false"} if tsp_platform == "3" else {"rce.conditioner": "0"})
+                elif action_name == "seat_heat":
+                    if tsp_platform == "3":
+                        self.assertEqual(param_map, {"SH.11": "true", "SH.11.level": "2", "SH.11.duration": "15"})
+                    else:
+                        self.assertEqual(param_map, {"rsh.seat": "driver", "rsh.level": "2"})
+                        self.assertEqual(req_body["setting"]["operationScheduling"]["duration"], 15)
+                elif action_name == "steering_heat":
+                    if tsp_platform == "3":
+                        self.assertEqual(param_map, {"SW": "true", "SW.duration": "15", "SW.level": "3"})
+                    else:
+                        self.assertEqual(param_map, {"rcc.target": "steering", "rcc.heat": "1"})
+                        self.assertEqual(req_body["setting"]["operationScheduling"]["duration"], 15)
                 elif action_name == "charge_start":
-                    self.assertEqual(param_map["rcs.immediately"], "1")
+                    self.assertEqual(param_map, {"rcs.restart": "1"})
                 elif action_name == "charge_stop":
-                    self.assertEqual(param_map["rcs.terminate"], "1")
+                    self.assertEqual(param_map, {"rcs.terminate": "1"})
+
+        # 额外校验 v3 副驾座椅加热、座椅加热关闭（level=0）与方向盘加热关闭
+        _, sid_p, body_p = vehicle._build_remote_control_request(
+            "seat_heat", {"seat": "passenger", "level": 3, "duration_min": 20}, tsp_platform="3"
+        )
+        self.assertEqual(sid_p, "ZAF")
+        self.assertNotIn("operationScheduling", body_p)
+        self.assertEqual(
+            {p["key"]: p["value"] for p in body_p["setting"]["serviceParameters"]},
+            {"SH.19": "true", "SH.19.level": "3", "SH.19.duration": "20"},
+        )
+        _, sid_off, body_off = vehicle._build_remote_control_request(
+            "seat_heat", {"seat": "driver", "level": 0, "duration_min": 15}, tsp_platform="3"
+        )
+        self.assertEqual(sid_off, "ZAF")
+        self.assertEqual(body_off["setting"]["serviceParameters"], [{"key": "SH.11", "value": "false"}])
+        _, sid_sw, body_sw = vehicle._build_remote_control_request(
+            "steering_heat", {"enable": False, "duration_min": 15}, tsp_platform="3"
+        )
+        self.assertEqual(sid_sw, "ZAF")
+        self.assertEqual(body_sw["setting"]["serviceParameters"], [{"key": "SW", "value": "false"}])
 
     def test_remote_control_param_validation_and_pin_code_redaction(self) -> None:
         session = MagicMock()

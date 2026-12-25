@@ -3747,6 +3747,7 @@ class TaskExecutor:
         account_id: str,
         *,
         trip_id: str,
+        trip_report_time: str = "",
     ) -> dict[str, Any]:
         """按需只读查询指定行程的完整 GPS 轨迹点列表。"""
         _, clean_res, _ = await self._run_gric_account_operation(
@@ -3758,6 +3759,7 @@ class TaskExecutor:
                 secrets=sec,
                 gric_secret=gs,
                 trip_id=trip_id,
+                trip_report_time=trip_report_time,
                 lynkco_appsecret=appsec,
                 cached_gric_jwt=jwt,
                 cached_gric_jwt_exp=exp,

@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tarfile
@@ -611,6 +612,300 @@ class TestOtaAdminApi(unittest.TestCase):
         # cancel 幂等返回 200
         canc = self.client.post("/api/admin/ota/cancel", headers=headers)
         self.assertEqual(canc.status_code, 200)
+
+    def test_docker_overlay_api_apply_allowed_when_enabled(self) -> None:
+        headers = self._admin_login()
+        tar_path = self.tmp / "docker-api-v1.9.1.tar.gz"
+        sha, sz = _make_tarball(
+            tar_path,
+            {
+                "src/__init__.py": b"",
+                "src/lynkco/common.py": b"VAL = '1.9.1'\n",
+                "server/main.py": b"VER = '1.9.1'\n",
+                "server/version.py": b'APP_VERSION = "1.9.1"\n',
+                "requirements-server.txt": b"fastapi==0.168.1\n",
+            },
+        )
+        baked_dir = self.tmp / "baked_app"
+        baked_dir.mkdir(parents=True, exist_ok=True)
+        (baked_dir / "requirements-server.txt").write_text("fastapi==0.168.1\n", encoding="utf-8")
+
+        self.app.state.ota_svc._import_checker = lambda _stage, _ver: None
+        self.app.state.ota_svc.set_restart_callback(lambda: None)
+        self.sess.get.side_effect = [
+            _FakeStreamResponse(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "target": "server",
+                        "version": "1.9.1",
+                        "tag": "server-v1.9.1",
+                        "releaseNotes": "Docker 热更新测试",
+                        "artifactFile": tar_path.name,
+                        "sha256": sha,
+                        "bytes": sz,
+                        "mirrors": [{"id": "cnb", "name": "CNB", "url": "https://cnb.example.test/p.tar.gz"}],
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                url="https://m1.example.test/manifest.json",
+            ),
+            _FakeStreamResponse(tar_path.read_bytes(), url="https://cnb.example.test/p.tar.gz"),
+        ]
+
+        with patch.dict(
+            os.environ,
+            {
+                "CLOUDCHECK_DOCKER_OTA_OVERLAY": "1",
+                "CLOUDCHECK_BAKED_APP_DIR": str(baked_dir),
+            },
+        ):
+            chk = self.client.post("/api/admin/ota/check", json={"channel": "auto"}, headers=headers)
+            self.assertEqual(chk.status_code, 200, chk.text)
+            self.assertTrue(chk.json()["can_self_apply"])
+            self.assertTrue(chk.json()["update_available"])
+
+            apply_res = self.client.post(
+                "/api/admin/ota/apply",
+                json={"auto_restart": True, "expected_version": "1.9.1"},
+                headers=headers,
+            )
+            self.assertEqual(apply_res.status_code, 200, apply_res.text)
+            worker = self.app.state.ota_svc._active_thread
+            if worker is not None:
+                worker.join(timeout=5.0)
+            st = self.client.get("/api/admin/ota/status").json()
+            self.assertEqual(st["task"]["phase"], "restarting", st)
+            self.assertTrue((self.cfg.data_dir / "ota_live" / "active.json").is_file())
+            self.assertTrue((self.cfg.data_dir / "ota_live" / ".restart_requested").is_file())
+
+
+class TestDockerBootAndOverlayOta(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmpdir.name)
+        self.cfg = _make_config(self.tmp)
+        self.db = Database(self.cfg.db_path)
+        self.db.init_schema()
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def _seed_app_tree(self, root: Path, version: str, req_text: str = "fastapi==0.168.1\n") -> None:
+        (root / "server").mkdir(parents=True, exist_ok=True)
+        (root / "src" / "lynkco").mkdir(parents=True, exist_ok=True)
+        (root / "server" / "main.py").write_text(f"VER = '{version}'\n", encoding="utf-8")
+        (root / "server" / "version.py").write_text(f'APP_VERSION = "{version}"\n', encoding="utf-8")
+        (root / "requirements-server.txt").write_text(req_text, encoding="utf-8")
+
+    def test_docker_boot_resolve_retire_traversal_rollback_and_env(self) -> None:
+        from scripts.server import docker_boot
+
+        baked = self.tmp / "baked"
+        data_dir = self.cfg.data_dir
+        releases = data_dir / "ota_live" / "releases"
+        active_file = data_dir / "ota_live" / "active.json"
+        self._seed_app_tree(baked, "1.1.5")
+
+        self.assertEqual(docker_boot.extract_app_version(baked), "1.1.5")
+        target, rel, ver = docker_boot.resolve_boot_target(baked_dir=baked, data_dir=data_dir)
+        self.assertEqual((target, rel, ver), (baked.resolve(), None, "1.1.5"))
+
+        # 合法新覆写层 -> 选中 overlay
+        self._seed_app_tree(releases / "v1.1.6_a", "1.1.6")
+        self._seed_app_tree(releases / "v1.1.7_b", "1.1.7")
+        active_file.write_text(
+            json.dumps({"active_release": "v1.1.7_b", "previous_release": "v1.1.6_a"}),
+            encoding="utf-8",
+        )
+        target, rel, ver = docker_boot.resolve_boot_target(baked_dir=baked, data_dir=data_dir)
+        self.assertEqual((target, rel, ver), ((releases / "v1.1.7_b").resolve(), "v1.1.7_b", "1.1.7"))
+
+        env = docker_boot.build_uvicorn_exec_env(
+            target,
+            baked_dir=baked,
+            active_release=rel,
+            base_env={"PYTHONPATH": "/existing/path"},
+        )
+        self.assertEqual(env["CLOUDCHECK_DOCKER_OTA_OVERLAY"], "1")
+        self.assertEqual(env["CLOUDCHECK_ACTIVE_OVERLAY_RELEASE"], "v1.1.7_b")
+        self.assertEqual(env["PYTHONDONTWRITEBYTECODE"], "1")
+        self.assertTrue(env["PYTHONPATH"].startswith(str(target.resolve())))
+
+        # 首次崩溃回滚 -> 退回 previous_release (1.1.6)
+        self.assertTrue(docker_boot.rollback_active_overlay(baked_dir=baked, data_dir=data_dir))
+        target, rel, ver = docker_boot.resolve_boot_target(baked_dir=baked, data_dir=data_dir)
+        self.assertEqual((target, rel, ver), ((releases / "v1.1.6_a").resolve(), "v1.1.6_a", "1.1.6"))
+
+        # 再次崩溃回滚 -> 删除 active.json 回落 baked (1.1.5)
+        self.assertTrue(docker_boot.rollback_active_overlay(baked_dir=baked, data_dir=data_dir))
+        self.assertFalse(active_file.exists())
+        target, rel, ver = docker_boot.resolve_boot_target(baked_dir=baked, data_dir=data_dir)
+        self.assertEqual((target, rel, ver), (baked.resolve(), None, "1.1.5"))
+        # 已在 baked 上再调回滚 -> 返回 False
+        self.assertFalse(docker_boot.rollback_active_overlay(baked_dir=baked, data_dir=data_dir))
+
+        # 路径穿越防护 -> 清理 active.json 并回落 baked
+        active_file.write_text(json.dumps({"active_release": "../baked"}), encoding="utf-8")
+        target, rel, ver = docker_boot.resolve_boot_target(baked_dir=baked, data_dir=data_dir)
+        self.assertEqual((target, rel, ver), (baked.resolve(), None, "1.1.5"))
+        self.assertFalse(active_file.exists())
+
+        # 镜像升级到 >= overlay 版本时自动退役旧 overlay
+        self._seed_app_tree(baked, "1.2.0")
+        active_file.write_text(json.dumps({"active_release": "v1.1.7_b"}), encoding="utf-8")
+        target, rel, ver = docker_boot.resolve_boot_target(baked_dir=baked, data_dir=data_dir)
+        self.assertEqual((target, rel, ver), (baked.resolve(), None, "1.2.0"))
+        self.assertFalse(active_file.exists())
+
+    def test_docker_entrypoint_sh_is_lf_posix_supervisor(self) -> None:
+        script_path = Path(__file__).resolve().parents[2] / "scripts" / "server" / "docker_entrypoint.sh"
+        raw = script_path.read_bytes()
+        self.assertNotIn(b"\r", raw, "docker_entrypoint.sh must use LF line endings only")
+        text = raw.decode("utf-8")
+        self.assertTrue(text.startswith("#!/bin/sh\n"))
+        for marker in ("RESTART_MARKER", "--rollback-on-crash", "MIN_STABLE_SEC", "STOP_REQUESTED", "trap handle_stop TERM INT"):
+            self.assertIn(marker, text)
+        self.assertNotIn("[[", text)
+
+    def test_apply_docker_overlay_happy_path_pruning_and_guards(self) -> None:
+        baked = self.tmp / "baked"
+        self._seed_app_tree(baked, "1.1.5", req_text="fastapi==0.168.1\n")
+        releases = self.cfg.data_dir / "ota_live" / "releases"
+        active_file = self.cfg.data_dir / "ota_live" / "active.json"
+
+        # 预置 4 个历史旧版本以验证裁剪
+        for idx in range(4):
+            old_dir = releases / f"v1.0.{idx}_old"
+            self._seed_app_tree(old_dir, f"1.0.{idx}")
+            ts = 1_700_000_000 + idx * 10
+            os.utime(old_dir, (ts, ts))
+        active_file.parent.mkdir(parents=True, exist_ok=True)
+        active_file.write_text(
+            json.dumps({"active_release": "v1.0.3_old", "previous_release": ""}),
+            encoding="utf-8",
+        )
+
+        tar_ok = self.tmp / "server-v1.1.6.tar.gz"
+        sha_ok, sz_ok = _make_tarball(
+            tar_ok,
+            {
+                "src/__init__.py": b"",
+                "src/lynkco/common.py": b"VAL = '1.1.6'\n",
+                "server/main.py": b"VER = '1.1.6'\n",
+                "server/version.py": b'APP_VERSION = "1.1.6"\n',
+                "requirements-server.txt": b"fastapi==0.168.1\n",
+            },
+        )
+        manifest_ok = {
+            "schemaVersion": 1,
+            "target": "server",
+            "version": "1.1.6",
+            "artifactFile": tar_ok.name,
+            "sha256": sha_ok,
+            "bytes": sz_ok,
+            "mirrors": [{"id": "cnb", "name": "CNB", "url": "https://cnb.example.test/ok.tar.gz"}],
+        }
+
+        restarted = threading.Event()
+        svc = OtaUpdateService(
+            self.cfg,
+            self.db,
+            install_root=baked,
+            runtime_mode="docker",
+            current_version="1.1.5",
+            on_request_restart=restarted.set,
+            import_checker=lambda _stage, _ver: None,
+        )
+        sess = MagicMock()
+        sess.get.return_value = _FakeStreamResponse(tar_ok.read_bytes(), url="https://cnb.example.test/ok.tar.gz")
+
+        with patch.dict(
+            os.environ,
+            {
+                "CLOUDCHECK_DOCKER_OTA_OVERLAY": "1",
+                "CLOUDCHECK_BAKED_APP_DIR": str(baked),
+            },
+        ):
+            caps = svc.get_capabilities()
+            self.assertTrue(caps["can_self_apply"])
+            self.assertTrue(caps["can_predownload"])
+
+            res = svc.apply_docker_overlay_update(manifest_ok, auto_restart=True, session=sess)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["mode"], "docker_overlay")
+            self.assertTrue(Path(res["backup_db_path"]).is_file())
+            self.assertTrue((self.cfg.data_dir / "ota_live" / ".restart_requested").is_file())
+            self.assertTrue(restarted.wait(timeout=3.0))
+
+            active_data = json.loads(active_file.read_text(encoding="utf-8"))
+            self.assertEqual(active_data["active_release"], res["release_id"])
+            self.assertEqual(active_data["previous_release"], "v1.0.3_old")
+            self.assertEqual(active_data["version"], "1.1.6")
+            remaining_dirs = {p.name for p in releases.iterdir() if p.is_dir()}
+            self.assertIn(res["release_id"], remaining_dirs)
+            self.assertIn("v1.0.3_old", remaining_dirs)
+            self.assertLessEqual(len(remaining_dirs), 4)
+
+            # 依赖不兼容 -> 拦截且不修改 active.json
+            tar_dep = self.tmp / "server-v1.1.7-dep.tar.gz"
+            sha_dep, sz_dep = _make_tarball(
+                tar_dep,
+                {
+                    "server/main.py": b"VER = '1.1.7'\n",
+                    "server/version.py": b'APP_VERSION = "1.1.7"\n',
+                    "requirements-server.txt": b"nonexistent-cloudcheck-pkg-xyz==9.9.9\n",
+                },
+            )
+            sess.get.return_value = _FakeStreamResponse(tar_dep.read_bytes(), url="https://cnb.example.test/dep.tar.gz")
+            with self.assertRaisesRegex(RuntimeError, "依赖变更"):
+                svc.apply_docker_overlay_update(
+                    {
+                        "schemaVersion": 1,
+                        "target": "server",
+                        "version": "1.1.7",
+                        "artifactFile": tar_dep.name,
+                        "sha256": sha_dep,
+                        "bytes": sz_dep,
+                        "mirrors": [{"id": "cnb", "name": "CNB", "url": "https://cnb.example.test/dep.tar.gz"}],
+                    },
+                    auto_restart=False,
+                    session=sess,
+                )
+            self.assertEqual(
+                json.loads(active_file.read_text(encoding="utf-8"))["active_release"],
+                res["release_id"],
+            )
+
+            # AST 语法错误 -> 拦截且不修改 active.json
+            tar_syn = self.tmp / "server-v1.1.8-syn.tar.gz"
+            sha_syn, sz_syn = _make_tarball(
+                tar_syn,
+                {
+                    "server/main.py": b"def broken(:\n",
+                    "server/version.py": b'APP_VERSION = "1.1.8"\n',
+                    "requirements-server.txt": b"fastapi==0.168.1\n",
+                },
+            )
+            sess.get.return_value = _FakeStreamResponse(tar_syn.read_bytes(), url="https://cnb.example.test/syn.tar.gz")
+            with self.assertRaisesRegex(RuntimeError, "语法预检失败"):
+                svc.apply_docker_overlay_update(
+                    {
+                        "schemaVersion": 1,
+                        "target": "server",
+                        "version": "1.1.8",
+                        "artifactFile": tar_syn.name,
+                        "sha256": sha_syn,
+                        "bytes": sz_syn,
+                        "mirrors": [{"id": "cnb", "name": "CNB", "url": "https://cnb.example.test/syn.tar.gz"}],
+                    },
+                    auto_restart=False,
+                    session=sess,
+                )
+            self.assertEqual(
+                json.loads(active_file.read_text(encoding="utf-8"))["active_release"],
+                res["release_id"],
+            )
 
 
 if __name__ == "__main__":

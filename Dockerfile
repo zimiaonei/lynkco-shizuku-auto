@@ -20,8 +20,12 @@ RUN pip install --no-cache-dir --default-timeout=120 -i "${PIP_INDEX_URL}" -r re
 COPY src/__init__.py ./src/__init__.py
 COPY src/lynkco/ ./src/lynkco/
 COPY server/ ./server/
+COPY scripts/server/docker_boot.py ./docker_boot.py
+COPY scripts/server/docker_entrypoint.sh ./docker_entrypoint.sh
 
 RUN rm -rf /app/server/tests \
+    && sed -i 's/\r$//' /app/docker_entrypoint.sh \
+    && chmod 755 /app/docker_entrypoint.sh /app/docker_boot.py \
     && chown -R appuser:appuser /app
 
 USER appuser
@@ -31,4 +35,4 @@ EXPOSE 8100
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD ["python", "-c", "import sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8100/api/health', timeout=5); sys.exit(0 if r.status == 200 else 1)"]
 
-CMD ["uvicorn", "server.main:app", "--host", "0.0.0.0", "--port", "8100", "--workers", "1", "--proxy-headers", "--forwarded-allow-ips=127.0.0.1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16", "--no-server-header"]
+CMD ["/app/docker_entrypoint.sh"]

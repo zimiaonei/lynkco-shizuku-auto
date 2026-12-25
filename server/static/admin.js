@@ -409,11 +409,21 @@
         const resp = await fetch("/api/health", { cache: "no-store" });
         if (resp.ok) {
           const data = await resp.json();
-          if (data && data.ok && (!expectedVersion || data.version === expectedVersion || attempts >= 4)) {
-            clearInterval(otaRestartTimer);
-            otaRestartTimer = null;
-            showToast(`服务已恢复（当前 v${data.version || ""}），正在刷新页面…`, "success");
-            setTimeout(() => window.location.reload(), 900);
+          if (data && data.ok) {
+            if (!expectedVersion || data.version === expectedVersion) {
+              clearInterval(otaRestartTimer);
+              otaRestartTimer = null;
+              showToast(`服务已恢复（当前 v${data.version || ""}），正在刷新页面…`, "success");
+              setTimeout(() => window.location.reload(), 900);
+            } else if (attempts >= 12) {
+              clearInterval(otaRestartTimer);
+              otaRestartTimer = null;
+              showToast(
+                `服务已恢复但仍运行在 v${data.version || "--"}（可能已自动回滚），正在刷新页面查看状态`,
+                "warning"
+              );
+              setTimeout(() => window.location.reload(), 1200);
+            }
           }
         }
       } catch {
@@ -487,7 +497,13 @@
     const phase = task.phase || "idle";
     const busy = Boolean(st.busy || ["downloading", "verified", "applying", "cancelling"].includes(phase));
 
-    modePill.textContent = modeLabels[st.runtime_mode] || st.runtime_mode || "--";
+    if (st.runtime_mode === "docker" && st.can_self_apply) {
+      modePill.textContent = st.docker_overlay_active
+        ? "Docker 容器 · 热更新运行中"
+        : "Docker 容器 · 支持一键更新";
+    } else {
+      modePill.textContent = modeLabels[st.runtime_mode] || st.runtime_mode || "--";
+    }
     metaLine.textContent = `当前版本：v${st.current_version || "--"} · 上次检查：${st.last_check_at ? st.last_check_at.replace("T", " ").slice(0, 19) : "尚未检查"}${srcMirror ? `（${srcMirror}）` : ""}`;
 
     if (st.releases_page_url && releasesLink) releasesLink.href = st.releases_page_url;

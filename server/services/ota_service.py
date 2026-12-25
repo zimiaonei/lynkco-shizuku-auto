@@ -12,10 +12,12 @@
 """
 from __future__ import annotations
 
+import ast
 import base64
 import compileall
 from datetime import datetime
 import hashlib
+from importlib import metadata as importlib_metadata
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -55,6 +57,7 @@ MAX_EXE_BYTES = 150 * 1024 * 1024
 MAX_SERVER_TAR_BYTES = 30 * 1024 * 1024
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]")
+_REQ_LINE_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(.*)$")
 _USER_AGENT = "CloudCheck-OTA/1.0"
 
 _ALLOWED_CHANNELS = ("auto", "windows_desktop", "server")
@@ -397,6 +400,139 @@ def _backup_and_swap_code(
         raise
 
 
+def _parse_loose_version_tuple(raw: str) -> tuple[int, ...] | None:
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return None
+    parts = cleaned.split(".")
+    nums: list[int] = []
+    for part in parts:
+        match = re.match(r"^(\d+)", part)
+        if not match:
+            return None
+        nums.append(int(match.group(1)))
+    return tuple(nums) if nums else None
+
+
+def _check_docker_overlay_requirements(staged_req: Path, baked_dir: Path) -> list[str]:
+    """
+    校验 Docker 覆写层 `requirements-server.txt` 是否与镜像内置环境兼容。
+    返回不兼容/缺失依赖的可读描述列表；空列表表示可安全热更新。
+    """
+    if not staged_req.is_file():
+        return []
+    staged_bytes = staged_req.read_bytes().replace(b"\r\n", b"\n").strip()
+    baked_req = baked_dir / "requirements-server.txt"
+    if baked_req.is_file():
+        baked_bytes = baked_req.read_bytes().replace(b"\r\n", b"\n").strip()
+        if staged_bytes == baked_bytes:
+            return []
+
+    mismatches: list[str] = []
+    for raw_line in staged_bytes.decode("utf-8", errors="replace").splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line or line.startswith("-"):
+            continue
+        # 剥离环境标记（如 ; python_version >= "3.12"）
+        spec_part = line.split(";", 1)[0].strip()
+        match = _REQ_LINE_RE.fullmatch(spec_part)
+        if not match:
+            mismatches.append(f"无法解析依赖声明：{spec_part}")
+            continue
+        pkg_name = match.group(1)
+        constraints = match.group(2).strip()
+        try:
+            installed_ver = importlib_metadata.version(pkg_name)
+        except importlib_metadata.PackageNotFoundError:
+            mismatches.append(f"缺少依赖包 {pkg_name}（需重建镜像）")
+            continue
+
+        if not constraints:
+            continue
+        for clause in (c.strip() for c in constraints.split(",") if c.strip()):
+            if clause.startswith("==="):
+                req_ver = clause[3:].strip()
+                if installed_ver != req_ver:
+                    mismatches.append(f"{pkg_name} 版本不匹配（镜像 {installed_ver} != 需要 {req_ver}）")
+            elif clause.startswith("=="):
+                req_ver = clause[2:].strip()
+                if installed_ver != req_ver:
+                    mismatches.append(f"{pkg_name} 版本不匹配（镜像 {installed_ver} != 需要 {req_ver}）")
+            elif clause.startswith(">="):
+                req_t = _parse_loose_version_tuple(clause[2:].strip())
+                ins_t = _parse_loose_version_tuple(installed_ver)
+                if req_t is not None and ins_t is not None and ins_t < req_t:
+                    mismatches.append(f"{pkg_name} 版本过低（镜像 {installed_ver} < 需要 {clause[2:].strip()}）")
+            elif clause.startswith(">"):
+                req_t = _parse_loose_version_tuple(clause[1:].strip())
+                ins_t = _parse_loose_version_tuple(installed_ver)
+                if req_t is not None and ins_t is not None and ins_t <= req_t:
+                    mismatches.append(f"{pkg_name} 版本不满足（镜像 {installed_ver} <= {clause[1:].strip()}）")
+    return mismatches
+
+
+def _validate_python_syntax_ast(staging_dir: Path) -> None:
+    """使用 `ast.parse` 预检全部 `.py` 语法（兼容 `PYTHONDONTWRITEBYTECODE=1`）。"""
+    for sub in ("src", "server"):
+        target_sub = staging_dir / sub
+        if not target_sub.is_dir():
+            continue
+        for py_file in sorted(target_sub.rglob("*.py")):
+            source = py_file.read_text(encoding="utf-8-sig")
+            try:
+                ast.parse(source, filename=str(py_file))
+            except SyntaxError as exc:
+                rel = py_file.relative_to(staging_dir).as_posix()
+                raise RuntimeError(f"新版代码语法预检失败（{rel}:{exc.lineno}）：{exc.msg}") from None
+
+
+def _run_overlay_import_check(staging_dir: Path, expected_version: str) -> None:
+    """在独立隔离子进程中预检新版代码可被正常导入且版本号一致。"""
+    env = dict(os.environ)
+    stage_str = str(staging_dir.resolve())
+    existing_pp = env.get("PYTHONPATH", "")
+    pp_parts = [p for p in existing_pp.split(os.pathsep) if p and p != stage_str]
+    env["PYTHONPATH"] = os.pathsep.join([stage_str, *pp_parts])
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    probe_code = (
+        "import sys, server.version, server.main; "
+        "v = str(server.version.APP_VERSION).strip(); "
+        "exp = sys.argv[1].strip(); "
+        "assert v == exp, f'version mismatch: {v} != {exp}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code, normalize_version_str(expected_version)],
+        cwd=stage_str,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if proc.returncode != 0:
+        err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        summary = err_tail[-1][:200] if err_tail else f"exit={proc.returncode}"
+        raise RuntimeError(f"新版代码导入预检失败，已中止切换：{redact_text(summary)}")
+
+
+def _prune_old_overlay_releases(
+    releases_dir: Path,
+    *,
+    keep_ids: set[str],
+    keep_recent: int = 3,
+) -> None:
+    """清理旧覆写层目录，保留最近 `keep_recent` 个以及 `active_release` / `previous_release`。"""
+    if not releases_dir.is_dir():
+        return
+    dirs = [p for p in releases_dir.iterdir() if p.is_dir()]
+    dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    preserved = set(keep_ids)
+    for item in dirs[: max(0, int(keep_recent))]:
+        preserved.add(item.name)
+    for item in dirs:
+        if item.name not in preserved:
+            shutil.rmtree(item, ignore_errors=True)
+
+
 def rollback_code_backup(install_root: Path, code_backup: Path) -> None:
     """从 `code_backup` 完整恢复代码目录与白名单单文件。"""
     if not code_backup.is_dir():
@@ -544,6 +680,7 @@ class OtaUpdateService:
         allow_insecure_for_test: bool = False,
         spawn_fn: Callable[..., Any] | None = None,
         pip_runner: Callable[..., Any] | None = None,
+        import_checker: Callable[[Path, str], None] | None = None,
     ) -> None:
         self.config = config
         self.db = db
@@ -572,6 +709,7 @@ class OtaUpdateService:
         self.allow_insecure_for_test = bool(allow_insecure_for_test)
         self._spawn_fn = spawn_fn
         self._pip_runner = pip_runner
+        self._import_checker = import_checker
 
         self.cache_dir = self.config.data_dir / "ota_cache"
         self.backup_dir = self.config.data_dir / "ota_backups"
@@ -698,13 +836,33 @@ class OtaUpdateService:
             }
 
         if mode == "docker":
+            overlay_enabled = _is_truthy(
+                os.environ.get("CLOUDCHECK_DOCKER_OTA_OVERLAY", "0"), default=False
+            ) and _is_dir_writable(self.config.data_dir)
+            if overlay_enabled:
+                return {
+                    "runtime_mode": mode,
+                    "channel": "server",
+                    "can_self_apply": True,
+                    "can_predownload": True,
+                    "apply_block_reason": "",
+                    "apply_guidance": (
+                        "支持在保持 read_only: true 只读加固与零 docker.sock 下直接一键更新："
+                        "校验 SHA-256、依赖兼容、语法与导入预检并热备 SQLite 后，原子切换 "
+                        "/app/data/ota_live 覆写层并自动平滑重启（启动 20 秒内异常自动回滚）。"
+                    ),
+                    "cli_upgrade_command": "bash scripts/server/docker_ota_upgrade.sh",
+                }
             return {
                 "runtime_mode": mode,
                 "channel": "server",
                 "can_self_apply": False,
                 "can_predownload": False,
                 "apply_block_reason": "docker_readonly",
-                "apply_guidance": "当前运行在只读加固 Docker 容器（read_only: true）中，为保障安全禁止容器内自改代码。请在宿主机执行下方一键升级脚本（自动先做 SQLite 热备）。",
+                "apply_guidance": (
+                    "当前运行在旧版只读 Docker 容器镜像中，暂未启用容器内安全热更新入口。"
+                    "请先在宿主机执行下方脚本升级一次镜像，后续即可直接在管理后台一键更新并重启。"
+                ),
                 "cli_upgrade_command": "bash scripts/server/docker_ota_upgrade.sh",
             }
 
@@ -794,6 +952,9 @@ class OtaUpdateService:
             "channel": caps["channel"],
             "can_self_apply": caps["can_self_apply"],
             "can_predownload": caps["can_predownload"],
+            "docker_overlay_active": bool(
+                str(os.environ.get("CLOUDCHECK_ACTIVE_OVERLAY_RELEASE") or "").strip()
+            ),
             "apply_block_reason": caps["apply_block_reason"],
             "apply_guidance": caps["apply_guidance"],
             "cli_upgrade_command": caps["cli_upgrade_command"],
@@ -819,6 +980,7 @@ class OtaUpdateService:
             "channel": full["channel"],
             "can_self_apply": full["can_self_apply"],
             "can_predownload": full["can_predownload"],
+            "docker_overlay_active": full["docker_overlay_active"],
             "apply_block_reason": full["apply_block_reason"],
             "apply_guidance": full["apply_guidance"],
             "cli_upgrade_command": full["cli_upgrade_command"],
@@ -1447,6 +1609,170 @@ class OtaUpdateService:
                 threading.Timer(1.0, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
         return result
 
+    def apply_docker_overlay_update(
+        self,
+        manifest: dict[str, Any],
+        *,
+        cancel_event: threading.Event | None = None,
+        download_only: bool = False,
+        auto_restart: bool = True,
+        session: Any | None = None,
+    ) -> dict[str, Any]:
+        """
+        Docker 只读加固容器专用热更新（零 docker.sock、不改 /app）：
+        下载校验 -> TarSlip 安全解压到 `/app/data/ota_live/staging/` -> 校验依赖兼容 ->
+        AST 语法与子进程导入预检 -> SQLite 在线热备 -> 原子切换 `active.json` ->
+        写入 `.restart_requested` 标记并优雅 `SIGTERM` 交给 `docker_entrypoint.sh` 拉起新版本。
+        """
+        tar_path, mirror_name, reused = self.download_verified_artifact(
+            manifest,
+            cancel_event=cancel_event,
+            on_progress=lambda info: self._update_state(**info, target_version=manifest["version"]),
+            session=session,
+        )
+        if download_only:
+            result = {
+                "ok": True,
+                "mode": "download_only",
+                "target_version": manifest["version"],
+                "mirror_name": mirror_name,
+                "reused_cache": reused,
+                "staged_path": str(tar_path),
+                "finished_at": self._now_iso(),
+            }
+            self.db.set_setting(_SETTING_LAST_APPLY_RESULT, json.dumps(result, ensure_ascii=False))
+            self._update_state(
+                phase="downloaded",
+                message=f"服务端升级包已预下载并校验通过：{tar_path.name}",
+                staged_path=str(tar_path),
+                progress_percent=100,
+                error="",
+            )
+            return result
+
+        target_ver = normalize_version_str(str(manifest["version"]))
+        safe_ver = _SAFE_FILENAME_RE.sub("_", target_ver) or "latest"
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        release_id = f"v{safe_ver}_{ts}"
+
+        ota_live_dir = self.config.data_dir / "ota_live"
+        releases_dir = ota_live_dir / "releases"
+        staging_root = ota_live_dir / "staging"
+        staging_dir = staging_root / f"stage_{os.getpid()}_{int(time.time() * 1000)}"
+        release_dir = releases_dir / release_id
+        baked_dir = Path(os.environ.get("CLOUDCHECK_BAKED_APP_DIR") or self.install_root)
+        active_file = ota_live_dir / "active.json"
+        restart_marker = ota_live_dir / ".restart_requested"
+
+        moved = False
+        try:
+            self._update_state(
+                phase="applying",
+                message="正在安全解压新版代码至临时区…",
+                staged_path=str(tar_path),
+            )
+            safe_extract_server_bundle(tar_path, staging_dir)
+
+            self._update_state(phase="applying", message="正在校验 Python 依赖兼容性…")
+            dep_mismatches = _check_docker_overlay_requirements(
+                staging_dir / "requirements-server.txt",
+                baked_dir,
+            )
+            if dep_mismatches:
+                detail = "；".join(dep_mismatches[:5])
+                raise RuntimeError(
+                    f"新版存在依赖变更，无法仅通过热更新应用，请在宿主机重建镜像：{detail}"
+                )
+
+            self._update_state(phase="applying", message="正在执行 AST 语法预检…")
+            _validate_python_syntax_ast(staging_dir)
+
+            self._update_state(phase="applying", message="正在执行新版代码导入预检…")
+            checker = (
+                self._import_checker
+                if self._import_checker is not None
+                else _run_overlay_import_check
+            )
+            checker(staging_dir, target_ver)
+
+            self._update_state(phase="applying", message="正在对 SQLite 主库执行在线热备份…")
+            db_bak = backup_sqlite_database(
+                self.config.db_path, self.backup_dir, tag=target_ver
+            )
+
+            self._update_state(
+                phase="applying",
+                message="正在原子切换热更新覆写层…",
+                backup_db_path=str(db_bak),
+            )
+            releases_dir.mkdir(parents=True, exist_ok=True)
+            if release_dir.exists():
+                release_id = f"v{safe_ver}_{ts}_{int(time.time() * 1000) % 1000}"
+                release_dir = releases_dir / release_id
+            os.replace(staging_dir, release_dir)
+            moved = True
+
+            previous_release = ""
+            if active_file.is_file():
+                try:
+                    prev_data = json.loads(active_file.read_text(encoding="utf-8"))
+                    if isinstance(prev_data, dict):
+                        previous_release = str(prev_data.get("active_release") or "").strip()
+                except (OSError, json.JSONDecodeError, ValueError):
+                    previous_release = ""
+
+            active_payload = {
+                "active_release": release_id,
+                "previous_release": previous_release if previous_release != release_id else "",
+                "version": target_ver,
+                "updated_at": self._now_iso(),
+            }
+            tmp_active = active_file.with_name(f".active.json.tmp_{os.getpid()}")
+            with tmp_active.open("w", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(active_payload, ensure_ascii=False, indent=2) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_active, active_file)
+
+            keep_ids = {release_id}
+            if active_payload["previous_release"]:
+                keep_ids.add(active_payload["previous_release"])
+            _prune_old_overlay_releases(releases_dir, keep_ids=keep_ids, keep_recent=3)
+        finally:
+            if not moved and staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+
+        result = {
+            "ok": True,
+            "mode": "docker_overlay",
+            "target_version": target_ver,
+            "release_id": release_id,
+            "mirror_name": mirror_name,
+            "reused_cache": reused,
+            "staged_path": str(tar_path),
+            "backup_db_path": str(db_bak),
+            "finished_at": self._now_iso(),
+        }
+        self.db.set_setting(_SETTING_LAST_APPLY_RESULT, json.dumps(result, ensure_ascii=False))
+        self._update_state(
+            phase="restarting" if auto_restart else "succeeded",
+            message=(
+                f"已切换至热更新版本 v{target_ver}，正在平滑重启容器服务…"
+                if auto_restart
+                else f"已切换至热更新版本 v{target_ver}（重启容器后生效）"
+            ),
+            backup_code_path=str(release_dir),
+            error="",
+        )
+        if auto_restart:
+            ota_live_dir.mkdir(parents=True, exist_ok=True)
+            restart_marker.write_text(f"{release_id}\n", encoding="utf-8", newline="\n")
+            if self._on_request_restart is not None:
+                threading.Timer(0.8, self._on_request_restart).start()
+            elif os.name != "nt":
+                threading.Timer(0.8, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+        return result
+
     def start_apply_async(
         self,
         *,
@@ -1507,6 +1833,13 @@ class OtaUpdateService:
                             snapshot_manifest,
                             cancel_event=cancel_event,
                             download_only=download_only,
+                        )
+                    elif self.runtime_mode == "docker":
+                        self.apply_docker_overlay_update(
+                            snapshot_manifest,
+                            cancel_event=cancel_event,
+                            download_only=download_only,
+                            auto_restart=auto_restart,
                         )
                     else:
                         self.apply_server_update(

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag name (e.g. server-v1.1.10)"
+        description: "Release tag name (e.g. server-v1.1.11)"
         required: true
         type: string
       release_notes:
@@ -69,7 +69,7 @@ jobs:
           set -euo pipefail
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           if [ -z "$TAG" ] || [ "$TAG" = "master" ]; then
-            TAG="server-v1.1.10"
+            TAG="server-v1.1.11"
           fi
           VER="${TAG#server-v}"
           python scripts/ota/package_server_bundle.py --tag "$TAG" --output-dir dist

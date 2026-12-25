@@ -1899,42 +1899,58 @@
     const sFiles = sentinel ? extractExtArray(sentinel.files, "files", "videos") : [];
     const sPairs = [];
     const sBodyNodes = [];
-    if (sParking.length > 0) sPairs.push(["驻车拍照", `${sParking.length} 张`, "tnum"]);
-    if (sEvents.length > 0) sPairs.push(["哨兵告警", `${sEvents.length} 条`, "tnum"]);
-    if (sPhotos.length > 0) sPairs.push(["哨兵照片", `${sPhotos.length} 张`, "tnum"]);
-    if (sFiles.length > 0) sPairs.push(["录像文件", `${sFiles.length} 个`, "tnum"]);
+    const isVideoUrl = (u) => /\.(?:mp4|mov|m3u8|webm|ts)(?:[?#]|$)/i.test(String(u || ""));
 
     const normalizedMedia = [];
-    const pushMediaGroup = (items, tag) => {
+    const pushMediaGroup = (items, defaultTag) => {
       for (const it of items) {
         if (normalizedMedia.length >= 24) return;
         if (typeof it === "string") {
-          const imgUrl = safeHttpsUrl(it);
-          if (imgUrl) {
-            normalizedMedia.push({ tag, title: tag, timeText: "", imgUrl, videoUrl: "", extraType: "" });
-          }
+          const safeU = safeHttpsUrl(it);
+          if (!safeU) continue;
+          const isVid = isVideoUrl(safeU) || defaultTag === "录像文件";
+          const tag = defaultTag === "哨兵照片" && /PARKING/i.test(safeU) ? "驻车拍照" : defaultTag;
+          normalizedMedia.push({
+            tag,
+            title: tag,
+            timeText: "",
+            imgUrl: isVid ? "" : safeU,
+            videoUrl: isVid ? safeU : "",
+            extraType: "",
+          });
           continue;
         }
         if (!it || typeof it !== "object") continue;
+        const rawName = String(it.picName || it.fileName || it.name || it.eventType || it.alarmType || "");
         const imgUrl = [
+          it.coverUrl,
+          it.thumbUrl,
+          it.thumbnailUrl,
           it.picUrl,
           it.alarmImageUrl,
-          it.thumbnailUrl,
           it.imageUrl,
           it.imgUrl,
-          it.url,
           it.fileUrl,
+          it.url,
           it.picPath,
           it.ossUrl,
         ]
           .map((cand) => safeHttpsUrl(cand))
-          .find(Boolean) || "";
-        const videoUrl = [it.alarmVideoUrl, it.videoUrl]
+          .find((u) => u && !isVideoUrl(u)) || "";
+        const videoUrl = [
+          it.alarmVideoUrl,
+          it.videoUrl,
+          ...(isVideoUrl(it.fileUrl) || defaultTag === "录像文件" ? [it.fileUrl] : []),
+          ...(isVideoUrl(it.url) || defaultTag === "录像文件" ? [it.url] : []),
+        ]
           .map((cand) => safeHttpsUrl(cand))
           .find(Boolean) || "";
+        const tag = defaultTag === "哨兵照片" && (/PARKING/i.test(imgUrl) || /PARKING/i.test(rawName))
+          ? "驻车拍照"
+          : defaultTag;
         normalizedMedia.push({
           tag,
-          title: it.picName || it.fileName || it.name || it.eventType || it.alarmType || tag,
+          title: rawName || tag,
           timeText: formatCompactDateTime(it.createTime || it.alarmTime || it.shootTime || it.eventTime || it.timestamp),
           imgUrl,
           videoUrl,
@@ -1946,6 +1962,15 @@
     pushMediaGroup(sEvents, "哨兵告警");
     pushMediaGroup(sPhotos, "哨兵照片");
     pushMediaGroup(sFiles, "录像文件");
+
+    const tagCounts = { 驻车拍照: 0, 哨兵告警: 0, 哨兵照片: 0, 录像文件: 0 };
+    for (const m of normalizedMedia) {
+      if (Object.prototype.hasOwnProperty.call(tagCounts, m.tag)) tagCounts[m.tag] += 1;
+    }
+    if (tagCounts.驻车拍照 > 0) sPairs.push(["驻车拍照", `${tagCounts.驻车拍照} 张`, "tnum"]);
+    if (tagCounts.哨兵告警 > 0) sPairs.push(["哨兵告警", `${tagCounts.哨兵告警} 条`, "tnum"]);
+    if (tagCounts.哨兵照片 > 0) sPairs.push(["哨兵照片", `${tagCounts.哨兵照片} 张`, "tnum"]);
+    if (tagCounts.录像文件 > 0) sPairs.push(["录像文件", `${tagCounts.录像文件} 个`, "tnum"]);
 
     const visualItems = normalizedMedia.filter((m) => m.imgUrl || m.videoUrl);
     const metaOnlyItems = normalizedMedia.filter((m) => !m.imgUrl && !m.videoUrl);
@@ -2009,6 +2034,13 @@
         thumbGrid.append(card);
       }
       sBodyNodes.push(thumbGrid);
+      if (tagCounts.哨兵告警 === 0 && tagCounts.录像文件 === 0) {
+        const videoNote = document.createElement("p");
+        videoNote.className = "hint";
+        videoNote.style.margin = "0.45rem 0 0";
+        videoNote.textContent = "当前未发现云端哨兵告警录像（哨兵视频仅在车端触发告警并上传云端后才会显示；部分车型需先在领克 App 中触发车端上传）。";
+        sBodyNodes.push(videoNote);
+      }
     }
     if (metaOnlyItems.length > 0) {
       const scroll = makeExtScrollList(metaOnlyItems, (m) => {
@@ -2374,7 +2406,13 @@
     if (prevBtn) prevBtn.disabled = state.tripsPage <= 1;
     if (nextBtn) nextBtn.disabled = trips.length < state.tripsPageSize;
     if (statusHint) {
-      statusHint.textContent = trips.length > 0 ? `已拉取 ${trips.length} 条行程记录。` : (res.message || "当前页暂无行程记录。");
+      if (trips.length > 0) {
+        statusHint.textContent = `已拉取 ${trips.length} 条行程记录。`;
+      } else if (res.ok === false) {
+        statusHint.textContent = res.message || "行车日志查询失败";
+      } else {
+        statusHint.textContent = "近 90 天内未查询到行程记录（接口返回正常；若领克 App 内可见，请确认车机行车日志云端同步已开启）。";
+      }
     }
 
     // Rankings (from snapshot or response)
@@ -2390,10 +2428,21 @@
       const reportTime = String(trip.reportTime ?? trip.report_time ?? trip.endTime ?? "");
       const startTime = trip.startTime ?? trip.start_time ?? "--";
       const endTime = trip.endTime ?? trip.end_time ?? "--";
-      const dist = trip.distance ?? trip.mileage ?? trip.totalDistance;
-      const dur = trip.duration ?? trip.drivingTime ?? trip.costTime;
+      const dist = trip.traveledDistance ?? trip.distance ?? trip.mileage ?? trip.totalDistance;
+      let dur = trip.duration ?? trip.drivingTime ?? trip.costTime;
+      if (dur === null || dur === undefined || dur === "") {
+        const sNum = Number(startTime);
+        const eNum = Number(endTime);
+        if (Number.isFinite(sNum) && Number.isFinite(eNum) && eNum > sNum) {
+          const sSec = sNum > 1e11 ? sNum / 1000 : sNum;
+          const eSec = eNum > 1e11 ? eNum / 1000 : eNum;
+          dur = Math.round(eSec - sSec);
+        }
+      }
       const avgSpeed = trip.avgSpeed ?? trip.averageSpeed ?? trip.avg_speed;
-      const energy = trip.electricityConsumption ?? trip.powerConsumption ?? trip.energy ?? trip.fuelConsumption;
+      const elec = trip.electricConsumption ?? trip.electricityConsumption ?? trip.powerConsumption ?? trip.energy;
+      const fuel = trip.fuelConsumption;
+      const regen = trip.electricRegeneration;
       const startAddr = trip.startAddress ?? trip.start_address ?? trip.startLocation ?? "";
       const endAddr = trip.endAddress ?? trip.end_address ?? trip.endLocation ?? "";
 
@@ -2429,13 +2478,28 @@
       addItem("行程里程", dist !== undefined && dist !== null ? `${dist} km` : "--");
       addItem("行程时长", formatDurationSec(dur));
       addItem("平均车速", avgSpeed !== undefined && avgSpeed !== null ? `${avgSpeed} km/h` : "--");
-      addItem("能耗 / 油耗", energy !== undefined && energy !== null ? String(energy) : "--");
+      if (elec !== undefined && elec !== null && elec !== "") addItem("电耗", String(elec));
+      if (regen !== undefined && regen !== null && regen !== "") addItem("能耗回收", String(regen));
+      if (fuel !== undefined && fuel !== null && fuel !== "") addItem("油耗", String(fuel));
+      if (trip.startOdometer !== undefined && trip.startOdometer !== null && trip.endOdometer !== undefined && trip.endOdometer !== null) {
+        addItem("起止里程", `${trip.startOdometer} → ${trip.endOdometer} km`);
+      }
       if (startAddr) addItem("起点", startAddr);
       if (endAddr) addItem("终点", endAddr);
       card.append(dl);
 
-      const sc = validateLatLng(trip.startLat ?? trip.startLatitude ?? trip.start_lat, trip.startLng ?? trip.startLongitude ?? trip.start_lng);
-      const ec = validateLatLng(trip.endLat ?? trip.endLatitude ?? trip.end_lat, trip.endLng ?? trip.endLongitude ?? trip.end_lng);
+      let sc = validateLatLng(trip.startLat ?? trip.startLatitude ?? trip.start_lat, trip.startLng ?? trip.startLongitude ?? trip.start_lng);
+      let ec = validateLatLng(trip.endLat ?? trip.endLatitude ?? trip.end_lat, trip.endLng ?? trip.endLongitude ?? trip.end_lng);
+      if ((!sc || !ec) && Array.isArray(trip.trackPoints) && trip.trackPoints.length > 0) {
+        const firstPt = trip.trackPoints[0];
+        const lastPt = trip.trackPoints[trip.trackPoints.length - 1];
+        if (!sc && firstPt && typeof firstPt === "object") {
+          sc = validateLatLng(firstPt.latitude ?? firstPt.lat, firstPt.longitude ?? firstPt.lng);
+        }
+        if (!ec && lastPt && typeof lastPt === "object") {
+          ec = validateLatLng(lastPt.latitude ?? lastPt.lat, lastPt.longitude ?? lastPt.lng);
+        }
+      }
       if (sc || ec) {
         const row = document.createElement("div");
         row.className = "map-links";

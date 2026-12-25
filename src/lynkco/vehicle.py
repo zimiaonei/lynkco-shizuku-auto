@@ -1313,14 +1313,32 @@ class GricTelematicsClient:
             fallback_query="",
         )
 
-    def get_driving_trips(self, *, page_num: int = 1, page_size: int = 20) -> dict[str, Any]:
+    def get_driving_trips(
+        self,
+        *,
+        page_num: int = 1,
+        page_size: int = 20,
+        now_ts: float | None = None,
+        days: int = 90,
+    ) -> dict[str, Any]:
         pn, ps = max(1, int(page_num)), max(1, int(page_size))
-        body = json.dumps({"current": pn, "pageSize": ps}, separators=(",", ":"))
+        end_ms = int((now_ts if now_ts is not None else time.time()) * 1000)
+        start_ms = end_ms - max(1, int(days)) * 86400 * 1000
+        body = json.dumps(
+            {
+                "current": pn,
+                "pageSize": ps,
+                "startTime": start_ms,
+                "endTime": end_ms,
+                "lastId": -1,
+            },
+            separators=(",", ":"),
+        )
         return self.request_read_flexible(
             EP_GRIC_TRIP_LIST,
             preferred_method="POST",
             body=body,
-            fallback_query=f"current={pn}&pageSize={ps}",
+            fallback_query=f"current={pn}&endTime={end_ms}&lastId=-1&pageSize={ps}&startTime={start_ms}",
         )
 
     def get_trip_trackpoints(
@@ -1519,13 +1537,32 @@ class GricTelematicsClient:
             fallback_query=f"current={pn}&pageSize={ps}",
         )
 
-    def get_sentinel_files(self, *, page_num: int = 1, page_size: int = 20) -> dict[str, Any]:
+    def get_sentinel_files(
+        self,
+        *,
+        page_num: int = 1,
+        page_size: int = 20,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
         pn, ps = max(1, int(page_num)), max(1, int(page_size))
+        end_ms = int((now_ts if now_ts is not None else time.time()) * 1000)
+        start_ms = end_ms - 30 * 86400 * 1000
         return self.request_read_flexible(
             EP_GRIC_SENTINEL_FILES,
             preferred_method="POST",
-            body=json.dumps({"current": pn, "size": ps, "pageNum": pn, "pageSize": ps}, separators=(",", ":")),
-            fallback_query=f"current={pn}&size={ps}",
+            body=json.dumps(
+                {
+                    "current": pn,
+                    "size": ps,
+                    "pageNo": pn,
+                    "pageNum": pn,
+                    "pageSize": ps,
+                    "startTime": start_ms,
+                    "endTime": end_ms,
+                },
+                separators=(",", ":"),
+            ),
+            fallback_query=f"current={pn}&endTime={end_ms}&pageNo={pn}&pageSize={ps}&startTime={start_ms}",
         )
 
     # ---- Section A.10 电子围栏 ----
@@ -2844,7 +2881,8 @@ def fetch_vehicle_and_profile_snapshot(
                                 "gric_sentinel_photos", veh_client.get_sentinel_photos
                             ),
                             "files": _safe_gric_ext(
-                                "gric_sentinel_files", veh_client.get_sentinel_files
+                                "gric_sentinel_files",
+                                lambda: veh_client.get_sentinel_files(now_ts=ref_ts),
                             ),
                         },
                         "fences": _safe_gric_ext("gric_fences", veh_client.get_fences),
@@ -2948,6 +2986,9 @@ def _extract_paged_items(data: Any, *list_keys: str) -> tuple[list[Any], int | N
             val = data.get(key)
             if isinstance(val, list):
                 return val, total if total is not None else len(val)
+        for val in data.values():
+            if isinstance(val, list):
+                return val, total if total is not None else len(val)
         return [], total
     return [], None
 
@@ -3006,7 +3047,7 @@ def fetch_gric_driving_trips(
                 "new_gric_jwt": new_jwt,
                 "new_gric_jwt_exp": new_exp,
             }
-        resp = veh_client.get_driving_trips(page_num=pn, page_size=ps)
+        resp = veh_client.get_driving_trips(page_num=pn, page_size=ps, now_ts=ref_ts)
         if not is_api_ok(resp):
             ec, em = _extract_code_and_msg(resp)
             return {
@@ -3366,7 +3407,11 @@ def _is_rc_sync_dispatch_error(resp: Mapping[str, Any] | None) -> bool:
         return False
     ec, _ = _extract_code_and_msg(resp)
     ec_up = ec.strip().upper()
-    return ec_up in ("1000N001", "00A01", "400", "404", "500") or ec_up.startswith("1051P")
+    return (
+        ec_up in ("1000N001", "00A01", "400", "404", "500")
+        or ec_up.startswith("1051P")
+        or ec_up.startswith("1000P")
+    )
 
 
 def _build_remote_control_candidates(
@@ -3499,65 +3544,193 @@ def _build_remote_control_candidates(
             EP_GRIC_REMOTE_CONTROL,
             "stop",
             rce_first,
-            [{"key": "rce.conditioner", "value": "0"}],
+            [{"key": "rce.conditioner", "value": "1"}],
+        )
+        rce_1_stop_full = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            "stop",
+            rce_first,
+            [{"key": "rce.conditioner", "value": "1"}, {"key": "rce.temp", "value": "22.0"}],
+            {"duration": 0},
         )
         rce_2_stop = _pack(
             EP_GRIC_REMOTE_CONTROL,
             "stop",
             rce_second,
-            [{"key": "rce.conditioner", "value": "0"}],
+            [{"key": "rce.conditioner", "value": "1"}],
+        )
+        rce_2_stop_full = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            "stop",
+            rce_second,
+            [{"key": "rce.conditioner", "value": "1"}, {"key": "rce.temp", "value": "22.0"}],
+            {"duration": 0},
         )
         rcc_stop = _pack(
             EP_GRIC_REMOTE_CONTROL,
             "stop",
             "RCC",
-            [{"key": "rcc.conditioner", "value": "0"}],
+            [{"key": "rcc.conditioner", "value": "1"}],
         )
         if is_v3:
-            return [zaf_stop, rce_1_stop, rce_2_stop, rcc_stop]
-        return [rce_1_stop, rce_2_stop, rcc_stop, zaf_stop]
+            return [zaf_stop, rce_1_stop, rce_1_stop_full, rce_2_stop, rce_2_stop_full, rcc_stop]
+        return [rce_1_stop, rce_1_stop_full, rce_2_stop, rce_2_stop_full, rcc_stop, zaf_stop]
     if action == "seat_heat":
         level = int(normalized_params["level"])
         duration = int(normalized_params["duration_min"])
         seat = str(normalized_params["seat"])
-        if is_v3:
-            code = "SH.11" if seat == "driver" else "SH.19"
-            if level > 0:
-                sp = [
-                    {"key": code, "value": "true"},
-                    {"key": f"{code}.level", "value": str(level)},
-                    {"key": f"{code}.duration", "value": str(duration)},
-                ]
-            else:
-                sp = [{"key": code, "value": "false"}]
-            return [_pack(EP_GRIC_REMOTE_CONTROL, "start", "ZAF", sp)]
+        seat_code = "11" if seat == "driver" else "19"
+        seat_pos = "front-left" if seat == "driver" else "front-right"
+        if level > 0:
+            zaf_sp = [
+                {"key": f"SH.{seat_code}", "value": "true"},
+                {"key": f"SH.{seat_code}.level", "value": str(level)},
+                {"key": f"SH.{seat_code}.duration", "value": str(duration)},
+            ]
+        else:
+            zaf_sp = [{"key": f"SH.{seat_code}", "value": "false"}]
+        zaf_seat = _pack(EP_GRIC_REMOTE_CONTROL, "start", "ZAF", zaf_sp)
+
         cmd = "start" if level > 0 else "stop"
         sched = {"duration": duration} if level > 0 else None
-        sp = [
-            {"key": "rsh.seat", "value": seat},
-            {"key": "rsh.level", "value": str(level)},
-        ]
-        return [_pack(EP_GRIC_REMOTE_CONTROL, cmd, "RSH", sp, sched)]
+        rce_1_pos = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_first,
+            [{"key": "rce.heat", "value": seat_pos}, {"key": "rce.level", "value": str(level)}],
+            sched,
+        )
+        rce_1_pos_stop0 = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            "stop",
+            rce_first,
+            [{"key": "rce.heat", "value": seat_pos}, {"key": "rce.level", "value": "0"}],
+            {"duration": 0},
+        )
+        rce_1_code = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_first,
+            [{"key": f"rce.heat.{seat_code}", "value": str(level)}],
+            sched,
+        )
+        rce_2_pos = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_second,
+            [{"key": "rce.heat", "value": seat_pos}, {"key": "rce.level", "value": str(level)}],
+            sched,
+        )
+        rce_2_code = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_second,
+            [{"key": f"rce.heat.{seat_code}", "value": str(level)}],
+            sched,
+        )
+        rcc_pos = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            "RCC",
+            [{"key": "rcc.heat", "value": seat_pos}, {"key": "rcc.level", "value": str(level)}],
+            sched,
+        )
+        rsh_legacy = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            "RSH",
+            [{"key": "rsh.seat", "value": seat}, {"key": "rsh.level", "value": str(level)}],
+            sched,
+        )
+        rce_fallbacks = (
+            [rce_1_pos]
+            + ([rce_1_pos_stop0] if level == 0 else [])
+            + [rce_1_code, rce_2_pos, rce_2_code, rcc_pos]
+        )
+        if is_v3:
+            return [zaf_seat, *rce_fallbacks, rsh_legacy]
+        return [rsh_legacy, *rce_fallbacks, zaf_seat]
     if action == "steering_heat":
         enable = bool(normalized_params["enable"])
         duration = int(normalized_params["duration_min"])
-        if is_v3:
-            if enable:
-                sp = [
-                    {"key": "SW", "value": "true"},
-                    {"key": "SW.duration", "value": str(duration)},
-                    {"key": "SW.level", "value": "3"},
-                ]
-            else:
-                sp = [{"key": "SW", "value": "false"}]
-            return [_pack(EP_GRIC_REMOTE_CONTROL, "start", "ZAF", sp)]
+        if enable:
+            zaf_sw_sp = [
+                {"key": "SW", "value": "true"},
+                {"key": "SW.duration", "value": str(duration)},
+                {"key": "SW.level", "value": "3"},
+            ]
+        else:
+            zaf_sw_sp = [{"key": "SW", "value": "false"}]
+        zaf_sw = _pack(EP_GRIC_REMOTE_CONTROL, "start", "ZAF", zaf_sw_sp)
+
         cmd = "start" if enable else "stop"
         sched = {"duration": duration} if enable else None
-        sp = [
-            {"key": "rcc.target", "value": "steering"},
-            {"key": "rcc.heat", "value": "1" if enable else "0"},
-        ]
-        return [_pack(EP_GRIC_REMOTE_CONTROL, cmd, "RCC", sp, sched)]
+        level_val = "3" if enable else "0"
+        heat_flag = "1" if enable else "0"
+        rce_1_lvl = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_first,
+            [{"key": "rce.heat", "value": "steering_wheel"}, {"key": "rce.level", "value": level_val}],
+            sched,
+        )
+        rce_1_simple = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_first,
+            [{"key": "rce.heat", "value": "steering_wheel"}],
+            sched,
+        )
+        rce_1_stop0 = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            "stop",
+            rce_first,
+            [{"key": "rce.heat", "value": "steering_wheel"}, {"key": "rce.level", "value": "0"}],
+            {"duration": 0},
+        )
+        rce_2_lvl = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_second,
+            [{"key": "rce.heat", "value": "steering_wheel"}, {"key": "rce.level", "value": level_val}],
+            sched,
+        )
+        rce_2_simple = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            rce_second,
+            [{"key": "rce.heat", "value": "steering_wheel"}],
+            sched,
+        )
+        rcc_sw_target = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            "RCC",
+            [{"key": "rcc.target", "value": "steering_wheel"}, {"key": "rcc.heat", "value": heat_flag}],
+            sched,
+        )
+        rcc_sw_heat = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            "RCC",
+            [{"key": "rcc.heat", "value": "steering_wheel"}, {"key": "rcc.level", "value": level_val}],
+            sched,
+        )
+        rcc_legacy = _pack(
+            EP_GRIC_REMOTE_CONTROL,
+            cmd,
+            "RCC",
+            [{"key": "rcc.target", "value": "steering"}, {"key": "rcc.heat", "value": heat_flag}],
+            sched,
+        )
+        sw_fallbacks = (
+            [rce_1_lvl, rce_1_simple]
+            + ([rce_1_stop0] if not enable else [])
+            + [rce_2_lvl, rce_2_simple, rcc_sw_target, rcc_sw_heat]
+        )
+        if is_v3:
+            return [zaf_sw, *sw_fallbacks]
+        return [rcc_legacy, *sw_fallbacks, zaf_sw]
     if action == "charge_start":
         return [_pack(EP_GRIC_CHARGE_CONTROL, "start", "RCS", [{"key": "rcs.restart", "value": "1"}])]
     if action == "charge_stop":

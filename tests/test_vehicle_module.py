@@ -704,8 +704,12 @@ class TestVehicleModule(unittest.TestCase):
 
     def test_on_demand_driving_trips_trackpoints_and_charging_records(self) -> None:
         raw_vin = "L6T79999X9P111222"
-        future_exp = int(time.time()) + 86400 * 4
+        ref_ts = 1798200000.0
+        end_ms = int(ref_ts * 1000)
+        start_ms = end_ms - 90 * 86400 * 1000
+        future_exp = int(ref_ts) + 86400 * 4
         cached_jwt = _make_fake_jwt(future_exp)
+        seen_trip_body: dict = {}
         session = MagicMock()
 
         def _req(method, url, **kwargs):
@@ -716,6 +720,7 @@ class TestVehicleModule(unittest.TestCase):
                 })
             if "/ms-vehicle-trail/api/v1.0/journalLog/trip/listForPage" in url:
                 if method == "POST":
+                    seen_trip_body.update(json.loads((kwargs.get("data") or b"{}").decode("utf-8")))
                     return _mock_resp("Method Not Allowed", status_code=405)
                 return _mock_resp({"code": "0", "data": {"total": 2, "list": [{"tripId": "TRIP_01", "distanceKm": 18.6}]}})
             if "/ms-vehicle-trail/api/v1.0/journalLog/trackpoint/list" in url:
@@ -745,12 +750,22 @@ class TestVehicleModule(unittest.TestCase):
             page_num=2,
             page_size=10,
             session=session,
+            now_ts=ref_ts,
         )
         self.assertTrue(trips_res["ok"])
         self.assertEqual(trips_res["vin"], raw_vin)
         self.assertEqual(trips_res["total"], 2)
         self.assertEqual(trips_res["trips"][0]["tripId"], "TRIP_01")
         self.assertFalse(trips_res["gric_jwt_updated"])
+        self.assertEqual(
+            seen_trip_body,
+            {"current": 2, "pageSize": 10, "startTime": start_ms, "endTime": end_ms, "lastId": -1},
+        )
+        custom_items, custom_total = vehicle._extract_paged_items(
+            {"total": 1, "customRows": [{"tripId": "T9"}]}
+        )
+        self.assertEqual(custom_total, 1)
+        self.assertEqual(custom_items, [{"tripId": "T9"}])
 
         tp_res = vehicle.fetch_gric_trip_trackpoints(
             token=self.token,
@@ -911,7 +926,7 @@ class TestVehicleModule(unittest.TestCase):
                         self.assertEqual(param_map, {"rce.conditioner": "1", "rce.temp": "22.0"})
                         self.assertEqual(req_body["setting"]["operationScheduling"]["duration"], 15)
                 elif action_name == "climate_stop":
-                    self.assertEqual(param_map, {"AC": "false"} if tsp_platform == "3" else {"rce.conditioner": "0"})
+                    self.assertEqual(param_map, {"AC": "false"} if tsp_platform == "3" else {"rce.conditioner": "1"})
                 elif action_name == "seat_heat":
                     if tsp_platform == "3":
                         self.assertEqual(param_map, {"SH.11": "true", "SH.11.level": "2", "SH.11.duration": "15"})
@@ -1565,10 +1580,14 @@ class TestVehicleModule(unittest.TestCase):
         )
         expected_dev = vehicle._normalize_gric_device_id(self.device_id)
 
+        ref_ts = 1798200000.0
+        end_ms = int(ref_ts * 1000)
+        start_90_ms = end_ms - 90 * 86400 * 1000
+        start_30_ms = end_ms - 30 * 86400 * 1000
         client.get_journal_log_on_off()
-        client.get_driving_trips(page_num=3, page_size=15)
+        client.get_driving_trips(page_num=3, page_size=15, now_ts=ref_ts)
         client.get_sentinel_photos(page_num=2, page_size=10)
-        client.get_sentinel_files(page_num=2, page_size=10)
+        client.get_sentinel_files(page_num=2, page_size=10, now_ts=ref_ts)
         client.get_fences(page_num=1, page_size=25)
         client.get_dkbs_key_list()
         client.get_dkbs_ccc_key_list()
@@ -1584,7 +1603,10 @@ class TestVehicleModule(unittest.TestCase):
 
         self.assertEqual(by_idx[1][0], "POST")
         self.assertTrue(by_idx[1][1].endswith(vehicle.EP_GRIC_TRIP_LIST))
-        self.assertEqual(by_idx[1][2], {"current": 3, "pageSize": 15})
+        self.assertEqual(
+            by_idx[1][2],
+            {"current": 3, "pageSize": 15, "startTime": start_90_ms, "endTime": end_ms, "lastId": -1},
+        )
 
         self.assertEqual(by_idx[2][0], "POST")
         self.assertTrue(by_idx[2][1].endswith(vehicle.EP_GRIC_SENTINEL_PHOTOS))
@@ -1595,7 +1617,18 @@ class TestVehicleModule(unittest.TestCase):
 
         self.assertEqual(by_idx[3][0], "POST")
         self.assertTrue(by_idx[3][1].endswith(vehicle.EP_GRIC_SENTINEL_FILES))
-        self.assertEqual(by_idx[3][2], {"current": 2, "size": 10, "pageNum": 2, "pageSize": 10})
+        self.assertEqual(
+            by_idx[3][2],
+            {
+                "current": 2,
+                "size": 10,
+                "pageNo": 2,
+                "pageNum": 2,
+                "pageSize": 10,
+                "startTime": start_30_ms,
+                "endTime": end_ms,
+            },
+        )
 
         self.assertEqual(by_idx[4][0], "POST")
         self.assertTrue(by_idx[4][1].endswith(vehicle.EP_GRIC_FENCE_PAGE))
@@ -1635,10 +1668,14 @@ class TestVehicleModule(unittest.TestCase):
             device_id=self.device_id,
             session=sess_fb,
         )
-        c_fb.get_driving_trips(page_num=2, page_size=7)
+        c_fb.get_driving_trips(page_num=2, page_size=7, now_ts=ref_ts)
         self.assertEqual(fallback_calls[0][0], "POST")
         self.assertEqual(fallback_calls[1][0], "GET")
-        self.assertTrue(fallback_calls[1][1].endswith("?current=2&pageSize=7"))
+        self.assertTrue(
+            fallback_calls[1][1].endswith(
+                f"?current=2&endTime={end_ms}&lastId=-1&pageSize=7&startTime={start_90_ms}"
+            )
+        )
 
     def test_fetch_charging_records_hub_fallback_and_clean_404(self) -> None:
         raw_vin = "L6T79999X9P222333"
@@ -1833,7 +1870,7 @@ class TestVehicleModule(unittest.TestCase):
         self.assertEqual(res_2["service_id"], "RCE")
         self.assertEqual([b["serviceId"] for b in sent_2], ["ZAF", "RCE"])
         self.assertEqual(sent_2[1]["command"], "stop")
-        self.assertEqual(sent_2[1]["setting"]["serviceParameters"], [{"key": "rce.conditioner", "value": "0"}])
+        self.assertEqual(sent_2[1]["setting"]["serviceParameters"], [{"key": "rce.conditioner", "value": "1"}])
 
         # Case 3: business rejection stops after 1 call
         rc_calls_3: list[dict] = []
@@ -1982,6 +2019,219 @@ class TestVehicleModule(unittest.TestCase):
         self.assertTrue(seen[2][1].endswith(f"{vehicle.EP_GRIC_SENTINEL_ALARM_EVENTS_V2}?{expected_q}"))
         self.assertEqual(seen[3][0], "GET")
         self.assertTrue(seen[3][1].endswith(f"{vehicle.EP_GRIC_SENTINEL_ALARM_EVENTS_V1}?{expected_q}"))
+
+    def test_climate_stop_1000p004_and_seat_steering_heat_rce_fallbacks(self) -> None:
+        raw_vin = "L6T79999X9P888999"
+        future_exp = int(time.time()) + 86400
+        cached_jwt = _make_fake_jwt(future_exp)
+
+        def _make_session(handler, *, tbox_platform: str = "1"):
+            sess = MagicMock()
+
+            def _req(method, url, **kwargs):
+                if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                    return _mock_resp({
+                        "code": "0",
+                        "data": [{
+                            "vin": raw_vin,
+                            "seriesCode": "L743",
+                            "tspPlatform": 3,
+                            "tboxPlatform": tbox_platform,
+                            "defaultCarFlag": True,
+                        }],
+                    })
+                if url.endswith(vehicle.EP_GRIC_REMOTE_CONTROL):
+                    return handler(json.loads((kwargs.get("data") or b"{}").decode("utf-8")))
+                raise AssertionError(f"Unexpected: {method} {url}")
+
+            sess.request.side_effect = _req
+            return sess
+
+        # Case A: climate_stop ZAF(1000N001) -> RCE minimal stop(1000P004) -> RCE full stop(duration=0) OK
+        seen_a: list[dict] = []
+
+        def _handler_a(body: dict):
+            seen_a.append(body)
+            if body["serviceId"] == "ZAF":
+                return _mock_resp({"code": "1000N001", "message": "内部错误"})
+            pm = {p["key"]: p["value"] for p in body["setting"]["serviceParameters"]}
+            if body["serviceId"] == "RCE" and "rce.temp" not in pm:
+                return _mock_resp({"code": "1000P004", "message": "参数不正确"})
+            return _mock_resp({"code": "0", "data": {"sessionId": "SID_STOP_FULL"}})
+
+        res_a = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="climate_stop",
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            poll_result=False,
+            session=_make_session(_handler_a),
+        )
+        self.assertTrue(res_a["ok"])
+        self.assertEqual(res_a["service_id"], "RCE")
+        self.assertEqual(len(seen_a), 3)
+        self.assertNotIn("operationScheduling", seen_a[2])
+        self.assertEqual(seen_a[2]["command"], "stop")
+        self.assertEqual(seen_a[2]["setting"]["operationScheduling"], {"duration": 0})
+        self.assertEqual(
+            {p["key"]: p["value"] for p in seen_a[2]["setting"]["serviceParameters"]},
+            {"rce.conditioner": "1", "rce.temp": "22.0"},
+        )
+
+        # Case B1: seat_heat ZAF(1000N001) -> RCE rce.heat=front-left OK
+        seen_b1: list[dict] = []
+
+        def _handler_b1(body: dict):
+            seen_b1.append(body)
+            if body["serviceId"] == "ZAF":
+                return _mock_resp({"code": "1000N001", "message": "内部错误"})
+            return _mock_resp({"code": "0", "data": {"sessionId": "SID_SEAT_POS"}})
+
+        res_b1 = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="seat_heat",
+            params={"seat": "driver", "level": 2, "duration_min": 15},
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            poll_result=False,
+            session=_make_session(_handler_b1),
+        )
+        self.assertTrue(res_b1["ok"])
+        self.assertEqual(res_b1["service_id"], "RCE")
+        self.assertEqual(len(seen_b1), 2)
+        self.assertNotIn("operationScheduling", seen_b1[1])
+        self.assertEqual(seen_b1[1]["setting"]["operationScheduling"], {"duration": 15})
+        self.assertEqual(
+            {p["key"]: p["value"] for p in seen_b1[1]["setting"]["serviceParameters"]},
+            {"rce.heat": "front-left", "rce.level": "2"},
+        )
+
+        # Case B2: seat_heat rce.heat=front-left(1000P004) -> rce.heat.11=2 OK
+        seen_b2: list[dict] = []
+
+        def _handler_b2(body: dict):
+            seen_b2.append(body)
+            if body["serviceId"] == "ZAF":
+                return _mock_resp({"code": "1000N001", "message": "内部错误"})
+            pm = {p["key"]: p["value"] for p in body["setting"]["serviceParameters"]}
+            if "rce.heat" in pm:
+                return _mock_resp({"code": "1000P004", "message": "参数不正确"})
+            return _mock_resp({"code": "0", "data": {"sessionId": "SID_SEAT_CODE"}})
+
+        res_b2 = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="seat_heat",
+            params={"seat": "driver", "level": 2, "duration_min": 15},
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            poll_result=False,
+            session=_make_session(_handler_b2),
+        )
+        self.assertTrue(res_b2["ok"])
+        self.assertEqual(res_b2["service_id"], "RCE")
+        self.assertEqual(len(seen_b2), 3)
+        self.assertEqual(
+            seen_b2[2]["setting"]["serviceParameters"],
+            [{"key": "rce.heat.11", "value": "2"}],
+        )
+
+        # Case C1: steering_heat ZAF(1000N001) -> RCE steering_wheel+level OK
+        seen_c1: list[dict] = []
+
+        def _handler_c1(body: dict):
+            seen_c1.append(body)
+            if body["serviceId"] == "ZAF":
+                return _mock_resp({"code": "1000N001", "message": "内部错误"})
+            return _mock_resp({"code": "0", "data": {"sessionId": "SID_SW_LVL"}})
+
+        res_c1 = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="steering_heat",
+            params={"enable": True, "duration_min": 15},
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            poll_result=False,
+            session=_make_session(_handler_c1),
+        )
+        self.assertTrue(res_c1["ok"])
+        self.assertEqual(res_c1["service_id"], "RCE")
+        self.assertEqual(len(seen_c1), 2)
+        self.assertEqual(seen_c1[1]["setting"]["operationScheduling"], {"duration": 15})
+        self.assertEqual(
+            {p["key"]: p["value"] for p in seen_c1[1]["setting"]["serviceParameters"]},
+            {"rce.heat": "steering_wheel", "rce.level": "3"},
+        )
+
+        # Case C2: steering_heat rce.level triggers 1000P004 -> falls back to rce.heat=steering_wheel only
+        seen_c2: list[dict] = []
+
+        def _handler_c2(body: dict):
+            seen_c2.append(body)
+            if body["serviceId"] == "ZAF":
+                return _mock_resp({"code": "1000N001", "message": "内部错误"})
+            pm = {p["key"]: p["value"] for p in body["setting"]["serviceParameters"]}
+            if "rce.level" in pm:
+                return _mock_resp({"code": "1000P004", "message": "参数不正确"})
+            return _mock_resp({"code": "0", "data": {"sessionId": "SID_SW_SIMPLE"}})
+
+        res_c2 = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="steering_heat",
+            params={"enable": True, "duration_min": 15},
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            poll_result=False,
+            session=_make_session(_handler_c2),
+        )
+        self.assertTrue(res_c2["ok"])
+        self.assertEqual(res_c2["service_id"], "RCE")
+        self.assertEqual(len(seen_c2), 3)
+        self.assertEqual(
+            seen_c2[2]["setting"]["serviceParameters"],
+            [{"key": "rce.heat", "value": "steering_wheel"}],
+        )
+
+        # Case D: real business rejection stops after 1 call for both seat_heat and steering_heat
+        for act, prm in (
+            ("seat_heat", {"seat": "driver", "level": 2, "duration_min": 15}),
+            ("steering_heat", {"enable": True, "duration_min": 15}),
+        ):
+            seen_d: list[dict] = []
+
+            def _handler_d(body: dict, _acc=seen_d):
+                _acc.append(body)
+                return _mock_resp({"code": "20001", "message": "车门未关"})
+
+            res_d = vehicle.execute_gric_remote_control(
+                token=self.token,
+                device_id=self.device_id,
+                secrets=self.secrets,
+                gric_secret=self.gric_secret,
+                action=act,
+                params=prm,
+                cached_gric_jwt=cached_jwt,
+                cached_gric_jwt_exp=future_exp,
+                poll_result=False,
+                session=_make_session(_handler_d),
+            )
+            self.assertFalse(res_d["ok"])
+            self.assertEqual(len(seen_d), 1)
+            self.assertIn("车门未关", res_d["message"])
 
 
 if __name__ == "__main__":

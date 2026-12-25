@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
   "target": "server",
-  "version": "1.1.8",
-  "tag": "server-v1.1.8",
-  "publishedAtIso": "2026-12-25T12:46:12Z",
-  "releaseNotes": "fix(v1.1.8): fix GRIC method-mismatch/pagination/hcharger fallback and overhaul extended vehicle UI",
-  "artifactFile": "cloudcheck-server-server-v1.1.8.tar.gz",
-  "sha256": "c6a9d67796ee35e9047a946f7cdd5ff67f54a8cbd8b60f5fbd87ec55b8ac92b3",
-  "bytes": 354313,
+  "version": "1.1.9",
+  "tag": "server-v1.1.9",
+  "publishedAtIso": "2026-12-25T13:00:51Z",
+  "releaseNotes": "fix(v1.1.9): fix GRIC remote control 1000N001 payload, tripReportTime, and frontend UX bugs",
+  "artifactFile": "cloudcheck-server-server-v1.1.9.tar.gz",
+  "sha256": "88adb6e3af43ed3832ad3d01b3090465e9c900a4c17c045e9f217aa25da34c0c",
+  "bytes": 355542,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.8/cloudcheck-server-server-v1.1.8.tar.gz"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.9/cloudcheck-server-server-v1.1.9.tar.gz"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.8/cloudcheck-server-server-v1.1.8.tar.gz"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.9/cloudcheck-server-server-v1.1.9.tar.gz"
     }
   ],
   "minPython": "3.12",
-  "packageFile": "cloudcheck-server-server-v1.1.8.tar.gz",
+  "packageFile": "cloudcheck-server-server-v1.1.9.tar.gz",
   "requirementsSha256": "89ef41593087776d7994548dc6f8bba8f275b9f1b2abe813a5dc82b42b2d1f52"
 }

@@ -25,7 +25,11 @@ tests/
 server/tests/
 docs/
 deploy/
-scripts/
+scripts/*
+!scripts/server/
+scripts/server/*
+!scripts/server/docker_boot.py
+!scripts/server/docker_entrypoint.sh
 data/
 
 # Large binaries, captures & signing material

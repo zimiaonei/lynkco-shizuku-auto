@@ -1,28 +1,28 @@
 {
   "schemaVersion": 1,
   "target": "server",
-  "version": "1.1.15",
-  "tag": "server-v1.1.15",
-  "publishedAtIso": "2026-12-25T23:04:49Z",
-  "releaseNotes": "轻云签 CloudCheck server-v1.1.15：重构行车能耗与速度原生 SVG 图表及远程车控 3 分区界面；启用 GZip 压缩、缓存脱敏正则、复用 X25519 解封与 HTTP 会话池并并行采集只读车辆快照。",
-  "artifactFile": "cloudcheck-server-server-v1.1.15.tar.gz",
-  "sha256": "e26354548375d04907ddf396404fcd76829f191e588b4a8ab5da4922e7a3ab07",
-  "bytes": 398484,
+  "version": "1.1.16",
+  "tag": "server-v1.1.16",
+  "publishedAtIso": "2026-12-26T00:22:14Z",
+  "releaseNotes": "fix(v1.1.16): trigger departure preconditioning ahead of departure with immediate window start, dual-insurance cloud backup, and 1000B081 busy retry",
+  "artifactFile": "cloudcheck-server-server-v1.1.16.tar.gz",
+  "sha256": "bc8c4111ca51008d0d832c3aee53f6114ed9f6f9deb2bbd6f187c89765ecaccf",
+  "bytes": 401417,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.15/cloudcheck-server-server-v1.1.15.tar.gz"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/server-v1.1.16/cloudcheck-server-server-v1.1.16.tar.gz"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.15/cloudcheck-server-server-v1.1.15.tar.gz"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/server-v1.1.16/cloudcheck-server-server-v1.1.16.tar.gz"
     }
   ],
   "minPython": "3.12",
-  "packageFile": "cloudcheck-server-server-v1.1.15.tar.gz",
+  "packageFile": "cloudcheck-server-server-v1.1.16.tar.gz",
   "requirementsSha256": "89ef41593087776d7994548dc6f8bba8f275b9f1b2abe813a5dc82b42b2d1f52"
 }

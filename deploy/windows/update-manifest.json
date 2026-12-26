@@ -1,27 +1,27 @@
 {
   "schemaVersion": 1,
   "target": "windows_desktop",
-  "version": "1.1.15",
-  "tag": "win-v1.1.15",
-  "publishedAtIso": "2026-12-25T23:06:51Z",
-  "releaseNotes": "轻云签 CloudCheck win-v1.1.15：重构行车能耗与速度原生 SVG 图表及远程车控 3 分区界面；启用 GZip 压缩、缓存脱敏正则、复用 X25519 解封与 HTTP 会话池并并行采集只读车辆快照。",
-  "artifactFile": "CloudCheck-win-v1.1.15-win64.exe",
-  "sha256": "8a5e446d41de73b526583e3db9dccfc2b56cce0c8ff844d46aea9f5a1ec91e4c",
-  "bytes": 32629685,
+  "version": "1.1.16",
+  "tag": "win-v1.1.16",
+  "publishedAtIso": "2026-12-26T00:24:39Z",
+  "releaseNotes": "fix(v1.1.16): trigger departure preconditioning ahead of departure with immediate window start, dual-insurance cloud backup, and 1000B081 busy retry",
+  "artifactFile": "CloudCheck-win-v1.1.16-win64.exe",
+  "sha256": "8fcf23d3068b73d9f4bc896365c83c93ee526999d35fadd34783addb8c671102",
+  "bytes": 32634102,
   "mirrors": [
     {
       "id": "cnb-release",
       "name": "腾讯 CNB Release（国内骨干直连）",
       "region": "cn",
-      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.15/CloudCheck-win-v1.1.15-win64.exe"
+      "url": "https://cnb.cool/zimiaonei/lynkco-shizuku-auto/-/releases/download/win-v1.1.16/CloudCheck-win-v1.1.16-win64.exe"
     },
     {
       "id": "github-release",
       "name": "GitHub Releases（全球官方源）",
       "region": "global",
-      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.15/CloudCheck-win-v1.1.15-win64.exe"
+      "url": "https://github.com/zimiaonei/lynkco-shizuku-auto/releases/download/win-v1.1.16/CloudCheck-win-v1.1.16-win64.exe"
     }
   ],
   "minOs": "Windows 10 x64",
-  "exeFile": "CloudCheck-win-v1.1.15-win64.exe"
+  "exeFile": "CloudCheck-win-v1.1.16-win64.exe"
 }

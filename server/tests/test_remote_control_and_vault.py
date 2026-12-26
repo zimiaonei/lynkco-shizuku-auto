@@ -1434,20 +1434,43 @@ class TestRemoteControlAndUserVault(unittest.TestCase):
         )
         self.assertEqual(r_no_ack.status_code, 400)
 
-        # 5. 原车 setTravelPlan 成功 -> synced 且 cloud_fallback_active=False（调度器不重复执行）
+        # 5. mode="native_only" 且原车 v1 成功 -> 不启用云端触发（cloud_fallback_active=False）
         cur_dt = self.clock()
-        hhmm_now = f"{cur_dt.hour:02d}:{cur_dt.minute:02d}"
-        weekday_now = cur_dt.isoweekday()
-        plan_now = {**valid_plan, "time": hhmm_now, "days": [weekday_now]}
+        future_dt = cur_dt + timedelta(minutes=25)
+        hhmm_future = f"{future_dt.hour:02d}:{future_dt.minute:02d}"
+        weekday_future = future_dt.isoweekday()
+        plan_ac_only = {
+            **valid_plan,
+            "mode": "native_only",
+            "time": hhmm_future,
+            "days": [weekday_future],
+            "seat_heat_driver_level": 0,
+            "seat_heat_passenger_level": 0,
+            "steering_heat": False,
+        }
         r_ok = client.post(
             "/api/account/vehicle/departure-plan",
             cookies=u_cookies,
             headers=u_csrf,
-            json=plan_now,
+            json=plan_ac_only,
         )
         self.assertEqual(r_ok.status_code, 200, r_ok.text)
         self.assertEqual(r_ok.json()["departure_plan"]["native_status"], "synced")
         self.assertFalse(r_ok.json()["cloud_fallback_active"])
+        self.assertFalse(r_ok.json()["immediate_triggered"])
+
+        # mode="native_fallback" 且原车 v1 成功 -> 启用原车同步 + 云端双保险（cloud_fallback_active=True）
+        self.clock.advance(4)
+        r_dual = client.post(
+            "/api/account/vehicle/departure-plan",
+            cookies=u_cookies,
+            headers=u_csrf,
+            json={**plan_ac_only, "mode": "native_fallback"},
+        )
+        self.assertEqual(r_dual.status_code, 200, r_dual.text)
+        self.assertEqual(r_dual.json()["departure_plan"]["native_status"], "synced")
+        self.assertTrue(r_dual.json()["cloud_fallback_active"])
+        self.assertFalse(r_dual.json()["immediate_triggered"])
 
         scheduler = StaggeredScheduler(
             app.state.config,
@@ -1477,11 +1500,12 @@ class TestRemoteControlAndUserVault(unittest.TestCase):
         self.assertTrue(logs_enc_before.startswith(f"{USER_VAULT_DATA_PREFIX}:"))
         seen_rc_bodies.clear()
 
-        # 6. 原车 setTravelPlan 返回 404 -> 自动激活 cloud_fallback_active=True
+        # 6. 原车 setTravelPlan 返回 404 -> 自动激活 cloud_fallback_active=True（设在 +25 分钟后，尚未进入提前 15 分钟窗口）
         travel_mode["fail"] = True
         self.clock.advance(11)
         cur_dt2 = self.clock()
-        plan_fb = {**valid_plan, "time": f"{cur_dt2.hour:02d}:{cur_dt2.minute:02d}", "days": [cur_dt2.isoweekday()]}
+        fb_dt = cur_dt2 + timedelta(minutes=25)
+        plan_fb = {**valid_plan, "time": f"{fb_dt.hour:02d}:{fb_dt.minute:02d}", "days": [fb_dt.isoweekday()]}
         r_fb = client.post(
             "/api/account/vehicle/departure-plan",
             cookies=u_cookies,
@@ -1492,6 +1516,7 @@ class TestRemoteControlAndUserVault(unittest.TestCase):
         self.assertTrue(r_fb.json()["ok"])
         self.assertEqual(r_fb.json()["departure_plan"]["native_status"], "failed")
         self.assertTrue(r_fb.json()["cloud_fallback_active"])
+        self.assertFalse(r_fb.json()["immediate_triggered"])
 
         # 6b. 保存后立即点击 run-now 不得触发 429，且手动试跑不得占用今日 last_cloud_run_date
         r_run_imm = client.post(
@@ -1550,12 +1575,19 @@ class TestRemoteControlAndUserVault(unittest.TestCase):
         self.assertEqual(r_fb.status_code, 200, r_fb.text)
         self.assertTrue(r_fb.json()["cloud_fallback_active"])
 
-        # 7. 手动试跑后，调度器在 [HH:MM, HH:MM+15] 内仍会自动执行 空调 + 座椅加热 + 方向盘加热，且同日幂等
+        # 7. 手动试跑后，未到出发前 15 分钟窗口不触发；推进到提前 10 分钟窗口内自动执行空调 + 座椅加热 + 方向盘加热，且同周期幂等
         # 将 daily_done 预置以防测试时钟误跑签到干扰，直接验证 departure_executed
         with self.db.transaction() as conn:
             conn.execute(
                 "UPDATE accounts SET last_success_date = ? WHERE id='dep-acc-1'",
                 (cur_dt2.strftime("%Y-%m-%d"),),
+            )
+        self.assertEqual(asyncio.run(scheduler.run_tick())["departure_due_count"], 0)
+        self.clock.advance(15 * 60)
+        with self.db.transaction() as conn:
+            conn.execute(
+                "UPDATE accounts SET last_success_date = ? WHERE id='dep-acc-1'",
+                (self.clock().strftime("%Y-%m-%d"),),
             )
         tick_1 = asyncio.run(scheduler.run_tick())
         self.assertEqual(tick_1["departure_due_count"], 1)
@@ -1574,7 +1606,7 @@ class TestRemoteControlAndUserVault(unittest.TestCase):
             ).fetchone()["remote_control_logs_enc"]
         self.assertEqual(logs_enc_before, logs_enc_after)
 
-        # 8. 超出 +15 分钟窗口 -> 不触发
+        # 8. 到达/超过出发时刻 -> 不再触发（预调窗口为 [departure - duration, departure)）
         with self.db.transaction() as conn:
             old_p = json.loads(
                 conn.execute("SELECT departure_plan_json FROM accounts WHERE id='dep-acc-1'").fetchone()[0]
@@ -1584,7 +1616,7 @@ class TestRemoteControlAndUserVault(unittest.TestCase):
                 "UPDATE accounts SET departure_plan_json = ? WHERE id='dep-acc-1'",
                 (json.dumps(old_p),),
             )
-        self.clock.advance(20 * 60)
+        self.clock.advance(15 * 60)
         self.assertEqual(asyncio.run(scheduler.run_tick())["departure_due_count"], 0)
 
         # 8b. 并发修改保护：执行期间更新 time/temperature，回写汇总不得覆盖新字段
@@ -1668,6 +1700,258 @@ class TestRemoteControlAndUserVault(unittest.TestCase):
                 "SELECT departure_plan_json FROM accounts WHERE id='dep-acc-1'"
             ).fetchone()["departure_plan_json"]
         self.assertEqual(dep_after, "")
+
+    def test_departure_preconditioning_window_immediate_midnight_and_busy_retry(self) -> None:
+        from server.services.scheduler import StaggeredScheduler
+
+        self.clock = _FakeClock(datetime(2026, 12, 26, 7, 15, 0, tzinfo=SHANGHAI_TZ))
+        priv_raw = _seed_account(self.db, self.crypto, self.clock, account_id="dep-win-1")
+        assert priv_raw is not None
+        http_sess, _ = _build_full_vehicle_mock_session(self.clock)
+        base_req = http_sess.request.side_effect
+        travel_mode = {"fail": False}
+        seat_busy_left = {"n": 0, "reject_zaf": False}
+        rc_events: list[tuple[str, str]] = []
+
+        def _req(method, url, **kwargs):
+            if "/charge/setTravelPlan" in url:
+                if travel_mode["fail"]:
+                    return _mock_resp({"code": "00A01", "message": "404 Not Found"}, status_code=404)
+                return _mock_resp({"code": "0", "data": {"ok": True}})
+            if "/remoteControl/control" in url:
+                body = json.loads((kwargs.get("data") or b"{}").decode("utf-8"))
+                sid = str(body.get("serviceId") or "")
+                sp = (body.get("setting") or {}).get("serviceParameters") or []
+                is_seat = any(
+                    str(p.get("key") or "").startswith(("SH.11", "SH.19", "rce.heat.11", "rce.heat.19", "rsh."))
+                    or (p.get("key") == "rce.heat" and p.get("value") in ("front-left", "front-right"))
+                    for p in sp
+                )
+                tag = "seat" if is_seat else "climate"
+                rc_events.append((tag, sid))
+                if seat_busy_left["reject_zaf"] and sid == "ZAF":
+                    return _mock_resp({"code": "1000N001", "message": "内部错误"})
+                if is_seat and seat_busy_left["n"] > 0:
+                    seat_busy_left["n"] -= 1
+                    return _mock_resp({"code": "1000B081", "message": "当前已有指令在执行，请稍后再试"})
+                return _mock_resp({"code": "0", "data": {"sessionId": f"WIN-SID-{len(rc_events)}"}})
+            return base_req(method, url, **kwargs)
+
+        http_sess.request.side_effect = _req
+        client, app = self._make_client(http_sess)
+        app.state.clock = self.clock
+        u_cookies, u_csrf = _user_cookies(self.crypto, self.clock, "dep-win-1", vault_priv_raw=priv_raw)
+        a_cookies, a_csrf = _admin_cookies(self.crypto, self.clock)
+
+        # 开启总开关与 50s 免责
+        self.assertEqual(
+            client.put("/api/admin/remote-control", cookies=a_cookies, headers=a_csrf, json={"enabled": True}).status_code,
+            200,
+        )
+        self.assertEqual(
+            client.post("/api/account/vehicle/control/disclaimer/start", cookies=u_cookies, headers=u_csrf).status_code,
+            200,
+        )
+        self.clock.advance(50)
+        self.assertEqual(
+            client.post(
+                "/api/account/vehicle/control/disclaimer/accept",
+                cookies=u_cookies,
+                headers=u_csrf,
+                json={"version": REMOTE_CONTROL_DISCLAIMER_VERSION, "accepted": True},
+            ).status_code,
+            200,
+        )
+        # 对齐到 07:15:00
+        self.clock._dt = datetime(2026, 12, 26, 7, 15, 0, tzinfo=SHANGHAI_TZ)
+        sat = self.clock().isoweekday()
+
+        scheduler = StaggeredScheduler(
+            app.state.config,
+            app.state.db,
+            app.state.executor,
+            app.state.admin_alert,
+            clock=self.clock,
+            sleep_fn=lambda _: None,
+        )
+
+        # 1. 07:15 设置 08:00（mode="native_only"，纯空调，v1 原车成功）-> 不启用云端触发
+        base_plan = {
+            "enabled": True,
+            "mode": "native_fallback",
+            "time": "08:00",
+            "days": [sat],
+            "ac_enabled": True,
+            "ac_mode": "normal",
+            "temperature": 22.0,
+            "duration_min": 15,
+            "seat_heat_driver_level": 0,
+            "steering_heat": False,
+            "notify_on_run": False,
+            "confirm_ack": True,
+        }
+        r1 = client.post(
+            "/api/account/vehicle/departure-plan",
+            cookies=u_cookies,
+            headers=u_csrf,
+            json={**base_plan, "mode": "native_only"},
+        )
+        self.assertEqual(r1.status_code, 200, r1.text)
+        self.assertEqual(r1.json()["trigger_time"], "07:45")
+        self.assertFalse(r1.json()["cloud_fallback_active"])
+        self.assertFalse(r1.json()["immediate_triggered"])
+
+        # 2. 07:15:10 设置 08:00（含座椅加热+方向盘加热，v1 原车成功）-> 启用云端双保险，07:44 不触发，07:45 触发，07:46 幂等跳过
+        self.clock._dt = datetime(2026, 12, 26, 7, 15, 10, tzinfo=SHANGHAI_TZ)
+        comfort_plan = {**base_plan, "seat_heat_driver_level": 1, "steering_heat": True}
+        r2 = client.post("/api/account/vehicle/departure-plan", cookies=u_cookies, headers=u_csrf, json=comfort_plan)
+        self.assertEqual(r2.status_code, 200, r2.text)
+        self.assertTrue(r2.json()["native_synced"])
+        self.assertTrue(r2.json()["cloud_fallback_active"])
+        self.assertFalse(r2.json()["immediate_triggered"])
+        self.assertEqual(len(rc_events), 0)
+
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE accounts SET last_success_date = '2026-12-26' WHERE id='dep-win-1'")
+        self.clock._dt = datetime(2026, 12, 26, 7, 44, 59, tzinfo=SHANGHAI_TZ)
+        self.assertEqual(asyncio.run(scheduler.run_tick())["departure_due_count"], 0)
+
+        # 2b. 确认 mode="native_only" 在 07:45 不会触发云端
+        self.clock._dt = datetime(2026, 12, 26, 7, 45, 0, tzinfo=SHANGHAI_TZ)
+        with self.db.transaction() as conn:
+            only_row = {**base_plan, "mode": "native_only", "native_status": "synced", "cloud_fallback_active": False}
+            conn.execute(
+                "UPDATE accounts SET departure_plan_json = ? WHERE id='dep-win-1'",
+                (json.dumps(only_row),),
+            )
+        self.assertEqual(asyncio.run(scheduler.run_tick())["departure_due_count"], 0)
+
+        # 2c. 兼容旧版 v1.1.15 SQLite 数据：native_fallback + native_status="synced" + cloud_fallback_active=false -> 无需重存，07:45 自动双保险触发
+        with self.db.transaction() as conn:
+            legacy_row = {
+                "enabled": True,
+                "mode": "native_fallback",
+                "time": "08:00",
+                "days": [sat],
+                "ac_enabled": True,
+                "duration_min": 15,
+                "native_status": "synced",
+                "cloud_fallback_active": False,
+                "notify_on_run": False,
+            }
+            conn.execute(
+                "UPDATE accounts SET departure_plan_json = ? WHERE id='dep-win-1'",
+                (json.dumps(legacy_row),),
+            )
+        t_legacy = asyncio.run(scheduler.run_tick())
+        self.assertEqual(t_legacy["departure_due_count"], 1)
+        self.assertEqual(t_legacy["departure_executed"], 1)
+        self.assertEqual(len(rc_events), 1)
+        rc_events.clear()
+
+        # 2d. 恢复完整舒适计划验证 07:45 触发与 07:46 幂等跳过
+        with self.db.transaction() as conn:
+            full_row = {
+                **comfort_plan,
+                "native_status": "synced",
+                "cloud_fallback_active": True,
+                "last_cloud_run_date": "",
+            }
+            conn.execute(
+                "UPDATE accounts SET departure_plan_json = ? WHERE id='dep-win-1'",
+                (json.dumps(full_row),),
+            )
+        t_745 = asyncio.run(scheduler.run_tick())
+        self.assertEqual(t_745["departure_due_count"], 1)
+        self.assertEqual(t_745["departure_executed"], 1)
+        self.assertEqual(len(rc_events), 3)
+
+        self.clock._dt = datetime(2026, 12, 26, 7, 46, 0, tzinfo=SHANGHAI_TZ)
+        self.assertEqual(asyncio.run(scheduler.run_tick())["departure_due_count"], 0)
+
+        # 3. 07:50 验证 native_only 保存不触发云端，随后 native_fallback 保存即刻启动，且 07:51 不重复触发
+        rc_events.clear()
+        travel_mode["fail"] = True
+        with self.db.transaction() as conn:
+            cur_p3 = json.loads(conn.execute("SELECT departure_plan_json FROM accounts WHERE id='dep-win-1'").fetchone()[0])
+            cur_p3["last_cloud_run_date"] = ""
+            conn.execute("UPDATE accounts SET departure_plan_json = ? WHERE id='dep-win-1'", (json.dumps(cur_p3),))
+        self.clock._dt = datetime(2026, 12, 26, 7, 50, 0, tzinfo=SHANGHAI_TZ)
+        r1_imm = client.post(
+            "/api/account/vehicle/departure-plan",
+            cookies=u_cookies,
+            headers=u_csrf,
+            json={**base_plan, "mode": "native_only"},
+        )
+        self.assertEqual(r1_imm.status_code, 200, r1_imm.text)
+        self.assertFalse(r1_imm.json()["immediate_triggered"])
+        self.assertEqual(len(rc_events), 0)
+
+        self.clock.advance(5)
+        r3 = client.post("/api/account/vehicle/departure-plan", cookies=u_cookies, headers=u_csrf, json={**comfort_plan, "time": "08:00"})
+        self.assertEqual(r3.status_code, 200, r3.text)
+        self.assertTrue(r3.json()["immediate_triggered"])
+        self.assertEqual(r3.json()["departure_plan"]["last_cloud_run_date"], "2026-12-26")
+        self.assertEqual(len(rc_events), 3)
+
+        self.clock._dt = datetime(2026, 12, 26, 7, 51, 0, tzinfo=SHANGHAI_TZ)
+        self.assertEqual(asyncio.run(scheduler.run_tick())["departure_due_count"], 0)
+
+        # 4. 到达 08:00 与 08:05 不在预调窗口内
+        with self.db.transaction() as conn:
+            cur_p = json.loads(conn.execute("SELECT departure_plan_json FROM accounts WHERE id='dep-win-1'").fetchone()[0])
+            cur_p["last_cloud_run_date"] = ""
+            conn.execute("UPDATE accounts SET departure_plan_json = ? WHERE id='dep-win-1'", (json.dumps(cur_p),))
+        for hh, mm in ((8, 0), (8, 5)):
+            self.clock._dt = datetime(2026, 12, 26, hh, mm, 0, tzinfo=SHANGHAI_TZ)
+            self.assertEqual(asyncio.run(scheduler.run_tick())["departure_due_count"], 0)
+
+        # 5. 跨午夜：周日 00:05（duration=15）在周六 23:50 触发一次，occurrence_date=2026-12-27，00:01 不重复
+        self.clock._dt = datetime(2026, 12, 26, 20, 0, 0, tzinfo=SHANGHAI_TZ)
+        u_cookies, u_csrf = _user_cookies(self.crypto, self.clock, "dep-win-1", vault_priv_raw=priv_raw)
+        sun = 7
+        r_mid = client.post(
+            "/api/account/vehicle/departure-plan",
+            cookies=u_cookies,
+            headers=u_csrf,
+            json={**comfort_plan, "time": "00:05", "days": [sun], "mode": "cloud_only"},
+        )
+        self.assertEqual(r_mid.status_code, 200, r_mid.text)
+        self.assertEqual(r_mid.json()["trigger_time"], "23:50")
+        self.assertFalse(r_mid.json()["immediate_triggered"])
+
+        rc_events.clear()
+        self.clock._dt = datetime(2026, 12, 26, 23, 50, 0, tzinfo=SHANGHAI_TZ)
+        t_mid = asyncio.run(scheduler.run_tick())
+        self.assertEqual(t_mid["departure_due_count"], 1)
+        self.assertEqual(t_mid["departure_executed"], 1)
+        with self.db.connect() as conn:
+            mid_p = json.loads(conn.execute("SELECT departure_plan_json FROM accounts WHERE id='dep-win-1'").fetchone()[0])
+        self.assertEqual(mid_p["last_cloud_run_date"], "2026-12-27")
+
+        self.clock._dt = datetime(2026, 12, 27, 0, 1, 0, tzinfo=SHANGHAI_TZ)
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE accounts SET last_success_date = '2026-12-27' WHERE id='dep-win-1'")
+        self.assertEqual(asyncio.run(scheduler.run_tick())["departure_due_count"], 0)
+
+        # 6. 连续执行时前序 ZAF 拒绝回落 RCE，座椅加热复用前序 RCE 协议并自动重试 1000B081 后全部成功
+        rc_events.clear()
+        seat_busy_left["reject_zaf"] = True
+        seat_busy_left["n"] = 2
+        res_retry = asyncio.run(
+            app.state.executor.run_vehicle_departure_plan(
+                "dep-win-1",
+                trigger_source="departure_manual",
+                inter_action_delay_sec=0.0,
+                busy_retries=3,
+                busy_retry_delay_sec=0.0,
+            )
+        )
+        self.assertTrue(res_retry["ok"])
+        self.assertEqual(res_retry["status"], "success")
+        self.assertTrue(all(item["ok"] for item in res_retry["results"]))
+        seat_sids = [sid for tag, sid in rc_events if tag == "seat"]
+        self.assertEqual(seat_sids, ["RCE", "RCE", "RCE"])
 
 
 if __name__ == "__main__":

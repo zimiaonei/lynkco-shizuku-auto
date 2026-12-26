@@ -26,7 +26,11 @@ from loguru import logger
 from server.config import SHANGHAI_TZ, ServerConfig, now_shanghai
 from server.db import Database
 from server.legal import REMOTE_CONTROL_DISCLAIMER_VERSION
-from server.models import load_departure_plan
+from server.models import (
+    compute_departure_schedule_window,
+    is_departure_cloud_enabled,
+    load_departure_plan,
+)
 from server.services.admin_alert import AdminAlertService
 from server.services.task_executor import ExecutionOutcome, TaskExecutor
 from src.lynkco.common import redact_text
@@ -373,7 +377,7 @@ class StaggeredScheduler:
         conn: sqlite3.Connection | None = None,
         rc_enabled: bool | None = None,
     ) -> list[str]:
-        """查询到达云端预约出行冗余执行窗口 [HH:MM, HH:MM+15min] 的活跃账号 ID 列表。"""
+        """查询到达云端预约出行出发前预调窗口 `[HH:MM - duration_min, HH:MM)` 的活跃账号 ID 列表。"""
         enabled_flag = (
             rc_enabled
             if rc_enabled is not None
@@ -398,8 +402,6 @@ class StaggeredScheduler:
 
         due_ids: list[str] = []
         enforce_sub = self.config.run_mode == "public"
-        now_weekday = now_dt.isoweekday()
-        now_min = now_dt.hour * 60 + now_dt.minute
         for row in rows:
             if (
                 str(row["remote_control_disclaimer_version"] or "").strip()
@@ -419,19 +421,14 @@ class StaggeredScheduler:
                         pass
 
             plan = load_departure_plan(row["departure_plan_json"])
-            if not plan["enabled"] or not plan["cloud_fallback_active"]:
+            if not is_departure_cloud_enabled(plan):
                 continue
-            if str(plan.get("last_cloud_run_date") or "") == today_cst:
+            win = compute_departure_schedule_window(plan, now_dt)
+            if not win["in_window"]:
                 continue
-            if now_weekday not in plan["days"]:
+            if str(plan.get("last_cloud_run_date") or "") == win["occurrence_date"]:
                 continue
-            try:
-                hh, mm = str(plan["time"]).split(":")
-                target_min = int(hh) * 60 + int(mm)
-            except (ValueError, AttributeError):
-                continue
-            if target_min <= now_min <= target_min + 15:
-                due_ids.append(str(row["id"]))
+            due_ids.append(str(row["id"]))
 
         return due_ids
 

@@ -3651,6 +3651,7 @@ def set_gric_travel_plan(
                 "message": "未查询到绑定车辆",
                 "vin": "",
                 "endpoint": EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V1,
+                "protocol_version": "",
                 "payload": payload_v1,
                 "raw_data": None,
                 "checked_at": checked_at,
@@ -3690,6 +3691,7 @@ def set_gric_travel_plan(
                     "message": "原车预约出行计划已同步" if enabled else "原车预约出行计划已关闭",
                     "vin": car_vin,
                     "endpoint": ep,
+                    "protocol_version": ver_tag,
                     "payload": body_obj,
                     "raw_data": last_raw,
                     "checked_at": checked_at,
@@ -3704,6 +3706,7 @@ def set_gric_travel_plan(
             "message": redact_text(" / ".join(err_notes) or "原车预约出行接口不可用")[:180],
             "vin": car_vin,
             "endpoint": last_ep,
+            "protocol_version": "",
             "payload": last_payload,
             "raw_data": last_raw,
             "checked_at": checked_at,
@@ -3717,6 +3720,7 @@ def set_gric_travel_plan(
             "message": redact_text(str(exc))[:180],
             "vin": car_vin,
             "endpoint": EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V1,
+            "protocol_version": "",
             "payload": payload_v1,
             "raw_data": None,
             "checked_at": checked_at,
@@ -4042,6 +4046,19 @@ def _is_rc_sync_dispatch_error(resp: Mapping[str, Any] | None) -> bool:
         or ec_up.startswith("1051P")
         or ec_up.startswith("1000P")
     )
+
+
+def _is_rc_busy_error(resp: Mapping[str, Any] | None) -> bool:
+    """判定网关是否因车辆仍有上一条指令执行中而同步拒绝（如 `1000B081`），此时应同协议重试而非切换候选。"""
+    if not isinstance(resp, Mapping) or is_api_ok(resp):
+        return False
+    data = resp.get("data")
+    if isinstance(data, Mapping) and _first_present(data, "sessionId", "eventId", "commandId", "taskId"):
+        return False
+    if isinstance(data, str) and data.strip():
+        return False
+    ec, em = _extract_code_and_msg(resp)
+    return ec.strip().upper() == "1000B081" or ("已有指令在执行" in em) or ("command in progress" in em.lower())
 
 
 def _build_remote_control_candidates(
@@ -4843,6 +4860,9 @@ def execute_gric_remote_control(
     poll_result: bool = True,
     poll_attempts: int = 3,
     poll_interval_sec: float = 2.0,
+    busy_retries: int = 0,
+    busy_retry_delay_sec: float = 3.0,
+    preferred_service_id: str = "",
     session: requests.Session | None = None,
     sleep_fn: Callable[[float], Any] | None = None,
     now_ts: float | None = None,
@@ -4912,6 +4932,13 @@ def execute_gric_remote_control(
             tbox_platform=tbox_platform,
             pin_code=cleaned_pin,
         )
+        pref_sid = str(preferred_service_id or "").strip().upper()
+        if pref_sid:
+            candidates = sorted(candidates, key=lambda item: 0 if item[1].upper() == pref_sid else 1)
+
+        sleeper = sleep_fn if sleep_fn is not None else time.sleep
+        max_busy_retries = max(0, int(busy_retries))
+        busy_delay = max(0.0, float(busy_retry_delay_sec))
         tried_sids: list[str] = []
         tried_pairs: list[str] = []
         send_resp: dict[str, Any] | None = None
@@ -4920,12 +4947,21 @@ def execute_gric_remote_control(
             if cand_sid not in tried_sids:
                 tried_sids.append(cand_sid)
             send_resp = veh_client.send_remote_control(cand_body, endpoint=cand_ep)
+            if not is_api_ok(send_resp) and _is_rc_busy_error(send_resp) and max_busy_retries > 0:
+                for _ in range(max_busy_retries):
+                    if busy_delay > 0:
+                        sleeper(busy_delay)
+                    send_resp = veh_client.send_remote_control(cand_body, endpoint=cand_ep)
+                    if is_api_ok(send_resp) or not _is_rc_busy_error(send_resp):
+                        break
             if is_api_ok(send_resp):
                 break
             cand_ec, _ = _extract_code_and_msg(send_resp)
             pair = f"{cand_sid}:{cand_ec or 'ERR'}"
             if pair not in tried_pairs:
                 tried_pairs.append(pair)
+            if _is_rc_busy_error(send_resp):
+                break
             if idx + 1 < len(candidates) and _is_rc_sync_dispatch_error(send_resp):
                 continue
             break
@@ -4965,7 +5001,6 @@ def execute_gric_remote_control(
 
         attempts = max(0, int(poll_attempts))
         interval = max(0.0, float(poll_interval_sec))
-        sleeper = sleep_fn if sleep_fn is not None else time.sleep
 
         if poll_result and session_id and attempts > 0:
             command_status = "processing"

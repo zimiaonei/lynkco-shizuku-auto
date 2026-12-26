@@ -3819,6 +3819,25 @@
     }
   }
 
+  function calcDepartureTriggerTime(timeStr, durationMin) {
+    const raw = String(timeStr || "07:30").trim();
+    const parts = raw.split(":");
+    const leadMin = Math.max(5, Math.min(30, Math.round(Number(durationMin || 15))));
+    if (parts.length !== 2 || !/^\d{2}$/.test(parts[0]) || !/^\d{2}$/.test(parts[1])) {
+      return { triggerTime: raw, leadMin, prevDay: false };
+    }
+    const total = Number(parts[0]) * 60 + Number(parts[1]);
+    if (!Number.isFinite(total) || total < 0 || total >= 1440) {
+      return { triggerTime: raw, leadMin, prevDay: false };
+    }
+    const shifted = total - leadMin;
+    const prevDay = shifted < 0;
+    const norm = ((shifted % 1440) + 1440) % 1440;
+    const hh = String(Math.floor(norm / 60)).padStart(2, "0");
+    const mm = String(norm % 60).padStart(2, "0");
+    return { triggerTime: `${hh}:${mm}`, leadMin, prevDay };
+  }
+
   function syncDepartureFormFieldStates() {
     const acEnabled = Boolean(document.getElementById("rc-dep-ac-enabled")?.checked);
     const acModeEl = document.getElementById("rc-dep-ac-mode");
@@ -3826,6 +3845,13 @@
     const acMode = acModeEl ? String(acModeEl.value || "normal") : "normal";
     if (acModeEl) acModeEl.disabled = !acEnabled;
     if (tempEl) tempEl.disabled = !acEnabled || acMode === "rapid_warm" || acMode === "rapid_cool";
+    const triggerHint = document.getElementById("rc-dep-trigger-hint");
+    if (triggerHint) {
+      const timeVal = document.getElementById("rc-dep-time")?.value || "07:30";
+      const durVal = document.getElementById("rc-dep-duration")?.value || 15;
+      const calc = calcDepartureTriggerTime(timeVal, durVal);
+      triggerHint.textContent = `预计提前 ${calc.leadMin} 分钟于 ${calc.prevDay ? "前一天 " : ""}${calc.triggerTime} 自动启动预调；若保存时已处于该预调窗口内将立即启动。`;
+    }
   }
 
   function summarizeDepartureCloudActions(plan) {
@@ -3883,8 +3909,9 @@
     }
     if (cloudPill) {
       if (plan.enabled && plan.cloud_fallback_active) {
+        const calc = calcDepartureTriggerTime(plan.time || "07:30", plan.duration_min ?? 15);
         cloudPill.className = "pill pill-brand";
-        cloudPill.textContent = `云端冗余生效 · ${plan.time || "07:30"}`;
+        cloudPill.textContent = `云端 ${calc.triggerTime} 启动（${plan.time || "07:30"} 出发）`;
       } else if (plan.enabled && !plan.cloud_fallback_active) {
         cloudPill.className = "pill";
         cloudPill.textContent = "云端待命";
@@ -6112,9 +6139,10 @@
             ? "仅云端定时启动"
             : body.mode === "native_only"
             ? "仅原车预约接口"
-            : "优先原车，不可用自动云端兜底";
+            : "原车同步 + 云端双保险定时启动";
         const actionSummary = cloudItems.length ? cloudItems.join("、") : (body.battery_warm ? "仅原车电池预热" : "无");
-        const summary = `${body.enabled ? "启用" : "关闭"} · ${body.time} · ${modeLabel} · 星期 ${body.days.join(",") || "无"} · 动作：${actionSummary}`;
+        const calc = calcDepartureTriggerTime(body.time, body.duration_min);
+        const summary = `${body.enabled ? "启用" : "关闭"} · 出发 ${body.time}（提前 ${calc.leadMin} 分钟于 ${calc.prevDay ? "前一天 " : ""}${calc.triggerTime} 启动） · ${modeLabel} · 星期 ${body.days.join(",") || "无"} · 动作：${actionSummary}`;
         state.rcPendingAction = {
           customEndpoint: "/api/account/vehicle/departure-plan",
           customBody: body,
@@ -6128,7 +6156,7 @@
         const submitBtn = document.getElementById("btn-rc-confirm-submit");
         if (riskBadge) { riskBadge.className = "pill rc-risk-medium"; riskBadge.textContent = "中风险"; }
         if (labelEl) labelEl.textContent = "保存并同步预约出行计划";
-        if (warnEl) warnEl.textContent = "将向原车同步预约出行计划；若原车接口不可用且处于兜底模式，服务端将在设定时刻自动启动所选空调/加热/通风/除霜功能。";
+        if (warnEl) warnEl.textContent = "将向原车同步预约出行计划；若为「仅云端」或「原车+云端双保险」模式，服务端会在出发前设定时长自动启动所选空调/加热/通风/除霜功能（保存时已处于该预调窗口内则立即启动）。";
         if (paramsEl) { paramsEl.hidden = false; paramsEl.textContent = `计划参数：${summary}`; }
         if (submitBtn) submitBtn.textContent = "确认保存并同步";
         if (errEl) errEl.hidden = true;

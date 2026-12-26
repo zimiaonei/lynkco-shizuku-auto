@@ -6,12 +6,13 @@
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 import ipaddress
 import json
 import math
 import re
 import socket
-from typing import Any, Literal
+from typing import Any, Literal, Mapping
 from urllib.parse import parse_qs, unquote, urlparse
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -1112,6 +1113,29 @@ def default_departure_plan() -> dict[str, Any]:
     }
 
 
+def has_departure_cloud_actions(plan: Mapping[str, Any]) -> bool:
+    """判定预约出行计划是否包含至少一项云端可执行的空调/加热/通风/除霜动作。"""
+    return bool(
+        plan.get("ac_enabled")
+        or int(plan.get("seat_heat_driver_level") or 0) > 0
+        or int(plan.get("seat_heat_passenger_level") or 0) > 0
+        or int(plan.get("seat_vent_driver_level") or 0) > 0
+        or int(plan.get("seat_vent_passenger_level") or 0) > 0
+        or plan.get("steering_heat")
+        or plan.get("defrost")
+        or plan.get("cabin_ventilation")
+    )
+
+
+def is_departure_cloud_enabled(plan: Mapping[str, Any]) -> bool:
+    """判定计划是否应由云端调度器在出发前预调窗口内触发（`cloud_only` 或 `native_fallback` 双保险）。"""
+    return (
+        bool(plan.get("enabled"))
+        and str(plan.get("mode") or "") in ("cloud_only", "native_fallback")
+        and has_departure_cloud_actions(plan)
+    )
+
+
 def load_departure_plan(raw_json: str | None) -> dict[str, Any]:
     """安全反序列化 accounts.departure_plan_json 并与默认值合并。"""
     plan = default_departure_plan()
@@ -1136,7 +1160,82 @@ def load_departure_plan(raw_json: str | None) -> dict[str, Any]:
         plan["mode"] = "native_fallback"
     if plan["ac_mode"] not in VALID_DEPARTURE_AC_MODES:
         plan["ac_mode"] = "normal"
+    plan["cloud_fallback_active"] = is_departure_cloud_enabled(plan)
     return plan
+
+
+def compute_departure_schedule_window(
+    plan: Mapping[str, Any],
+    now_dt: datetime,
+) -> dict[str, Any]:
+    """计算出发前预调窗口 `[HH:MM - duration_min, HH:MM)`（支持跨午夜，如 00:05 提前 15 分钟于前一天 23:50 启动）。"""
+    try:
+        lead_min = max(5, min(30, int(plan.get("duration_min") or 15)))
+    except (TypeError, ValueError):
+        lead_min = 15
+
+    raw_time = str(plan.get("time") or "").strip()
+    parts = raw_time.split(":")
+    if (
+        len(parts) != 2
+        or not (len(parts[0]) == 2 and len(parts[1]) == 2 and parts[0].isdigit() and parts[1].isdigit())
+    ):
+        return {
+            "in_window": False,
+            "lead_minutes": lead_min,
+            "trigger_time": "",
+            "departure_dt": None,
+            "trigger_dt": None,
+            "occurrence_date": "",
+        }
+    hh, mm = int(parts[0]), int(parts[1])
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return {
+            "in_window": False,
+            "lead_minutes": lead_min,
+            "trigger_time": "",
+            "departure_dt": None,
+            "trigger_dt": None,
+            "occurrence_date": "",
+        }
+
+    trigger_total_min = (hh * 60 + mm - lead_min) % 1440
+    trigger_time = f"{trigger_total_min // 60:02d}:{trigger_total_min % 60:02d}"
+    days = {
+        int(d)
+        for d in (plan.get("days") or [])
+        if isinstance(d, int) and not isinstance(d, bool) and 1 <= d <= 7
+    }
+    for day_offset in (0, 1):
+        cand_date = now_dt.date() + timedelta(days=day_offset)
+        if cand_date.isoweekday() not in days:
+            continue
+        departure_dt = datetime(
+            cand_date.year,
+            cand_date.month,
+            cand_date.day,
+            hh,
+            mm,
+            tzinfo=now_dt.tzinfo,
+        )
+        trigger_dt = departure_dt - timedelta(minutes=lead_min)
+        if trigger_dt <= now_dt < departure_dt:
+            return {
+                "in_window": True,
+                "lead_minutes": lead_min,
+                "trigger_time": trigger_time,
+                "departure_dt": departure_dt,
+                "trigger_dt": trigger_dt,
+                "occurrence_date": cand_date.strftime("%Y-%m-%d"),
+            }
+    return {
+        "in_window": False,
+        "lead_minutes": lead_min,
+        "trigger_time": trigger_time,
+        "departure_dt": None,
+        "trigger_dt": None,
+        "occurrence_date": "",
+    }
 
 
 class DeparturePlanSaveRequest(BaseModel):

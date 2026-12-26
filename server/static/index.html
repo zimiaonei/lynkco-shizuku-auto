@@ -785,7 +785,7 @@
                       </div>
                     </div>
                     <p class="hint" style="margin: 0;">
-                      默认优先写入原车「预约出行」接口；若当前车型或网关接口不可用，自动切换为服务端按时启动空调、座椅加热/通风、方向盘加热与除霜作为冗余。
+                      同步原车「预约出行」接口（支持电池预热），同时由云端按出发前设定时长自动启动空调、座椅加热/通风、方向盘加热与除霜作为双保险；若仅需原车接口可切换「仅原车预约接口」。
                     </p>
 
                     <div class="rc-dep-sections">
@@ -801,7 +801,7 @@
                           <div class="field">
                             <label for="rc-dep-mode">执行策略</label>
                             <select id="rc-dep-mode">
-                              <option value="native_fallback">优先原车，失败自动云端兜底</option>
+                              <option value="native_fallback">原车同步 + 云端双保险定时启动（推荐）</option>
                               <option value="cloud_only">仅云端定时启动</option>
                               <option value="native_only">仅原车预约接口</option>
                             </select>
@@ -824,6 +824,7 @@
                           <label class="rc-dep-day-chip"><input type="checkbox" value="6"><span>周六</span></label>
                           <label class="rc-dep-day-chip"><input type="checkbox" value="7"><span>周日</span></label>
                         </div>
+                        <p id="rc-dep-trigger-hint" class="hint tnum" style="margin: 0.45rem 0 0;"></p>
                       </section>
 
                       <section class="rc-dep-section" aria-label="空调与预热">

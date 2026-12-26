@@ -2818,6 +2818,7 @@ class TestVehicleModule(unittest.TestCase):
         self.assertEqual(calls_fb[1][1]["setting"]["heatSettings"][0]["location"], "11")
         self.assertEqual(calls_fb[1][1]["setting"]["whlSetting"]["sts"], 1)
         self.assertEqual(res_fb["endpoint"], vehicle.EP_GRIC_CHARGE_SET_TRAVEL_PLAN_V2)
+        self.assertEqual(res_fb["protocol_version"], "v2")
 
         # 3. v1/v2 双失败时返回清晰合并错误摘要
         sess_fail = MagicMock()
@@ -2874,8 +2875,85 @@ class TestVehicleModule(unittest.TestCase):
             session=sess_off,
         )
         self.assertTrue(res_off["ok"])
+        self.assertEqual(res_off["protocol_version"], "v1")
         self.assertEqual(calls_off[0]["command"], "stop")
         self.assertTrue(all(it["timerActivation"] == "0" for it in calls_off[0]["scheduleList"]))
+
+    def test_remote_control_busy_retry_and_preferred_service_id(self) -> None:
+        future_exp = int(time.time()) + 86400
+        cached_jwt = _make_fake_jwt(future_exp)
+        raw_vin = "L6T79999X9P123456"
+
+        # 1. preferred_service_id="RCE" skips ZAF first, retries 1000B081 twice on RCE, then succeeds
+        attempts: list[str] = []
+        sleeps: list[float] = []
+        sess_ok = MagicMock()
+
+        def _req_busy_then_ok(method, url, **kwargs):
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({"code": "0", "data": [{"vin": raw_vin, "seriesCode": "L743", "defaultCarFlag": True}]})
+            if vehicle.EP_GRIC_REMOTE_CONTROL in url:
+                body = json.loads((kwargs.get("data") or b"{}").decode("utf-8"))
+                attempts.append(str(body.get("serviceId") or ""))
+                if len(attempts) <= 2:
+                    return _mock_resp({"code": "1000B081", "message": "当前已有指令在执行，请稍后再试"})
+                return _mock_resp({"code": "0", "data": {"sessionId": "SID-BUSY-OK"}})
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        sess_ok.request.side_effect = _req_busy_then_ok
+        res_ok = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="seat_heat",
+            params={"seat": "driver", "level": 1, "duration_min": 15},
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            poll_result=False,
+            busy_retries=3,
+            busy_retry_delay_sec=0.5,
+            preferred_service_id="RCE",
+            sleep_fn=sleeps.append,
+            session=sess_ok,
+        )
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(attempts, ["RCE", "RCE", "RCE"])
+        self.assertEqual(sleeps, [0.5, 0.5])
+        self.assertEqual(res_ok["session_id"], "SID-BUSY-OK")
+
+        # 2. Retries exhausted on 1000B081 -> stops without falling through to unrelated protocols
+        exhaust_attempts: list[str] = []
+        sess_ex = MagicMock()
+
+        def _req_always_busy(method, url, **kwargs):
+            if url.endswith("/ms-vehicle-core/api/v1.0/vehicle/favorite-vehicles"):
+                return _mock_resp({"code": "0", "data": [{"vin": raw_vin, "seriesCode": "L743", "defaultCarFlag": True}]})
+            if vehicle.EP_GRIC_REMOTE_CONTROL in url:
+                body = json.loads((kwargs.get("data") or b"{}").decode("utf-8"))
+                exhaust_attempts.append(str(body.get("serviceId") or ""))
+                return _mock_resp({"code": "1000B081", "message": "当前已有指令在执行，请稍后再试"})
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+        sess_ex.request.side_effect = _req_always_busy
+        res_ex = vehicle.execute_gric_remote_control(
+            token=self.token,
+            device_id=self.device_id,
+            secrets=self.secrets,
+            gric_secret=self.gric_secret,
+            action="seat_heat",
+            params={"seat": "driver", "level": 1, "duration_min": 15},
+            cached_gric_jwt=cached_jwt,
+            cached_gric_jwt_exp=future_exp,
+            poll_result=False,
+            busy_retries=2,
+            busy_retry_delay_sec=0.0,
+            preferred_service_id="RCE",
+            session=sess_ex,
+        )
+        self.assertFalse(res_ex["ok"])
+        self.assertEqual(exhaust_attempts, ["RCE", "RCE", "RCE"])
+        self.assertIn("1000B081", res_ex["message"])
 
     def test_fetch_vehicle_snapshot_parallel_matches_serial_and_fail_fast(self) -> None:
         import threading

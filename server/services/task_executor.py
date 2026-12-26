@@ -33,7 +33,14 @@ from server.crypto import (
 )
 from server.db import Database
 from server.legal import REMOTE_CONTROL_DISCLAIMER_VERSION
-from server.models import DeparturePlanSaveRequest, default_departure_plan, load_departure_plan
+from server.models import (
+    DeparturePlanSaveRequest,
+    compute_departure_schedule_window,
+    default_departure_plan,
+    has_departure_cloud_actions,
+    is_departure_cloud_enabled,
+    load_departure_plan,
+)
 from server.services.app_secrets import AppSecretsService
 from server.services.errors import (
     NOTIFY_CONFIG_COLUMN,
@@ -4052,9 +4059,10 @@ class TaskExecutor:
             "cabin_ventilation": bool(plan_req.cabin_ventilation),
             "notify_on_run": bool(plan_req.notify_on_run),
         }
-        if prev_plan.get("time") != plan["time"]:
+        if prev_plan.get("time") != plan["time"] or (not prev_plan.get("enabled") and plan["enabled"]):
             plan["last_cloud_run_date"] = ""
 
+        win = compute_departure_schedule_window(plan, now_dt)
         native_synced = False
         try_native_write = (
             (plan["enabled"] and plan["mode"] in ("native_fallback", "native_only"))
@@ -4111,7 +4119,10 @@ class TaskExecutor:
             plan["native_message"] = "已选择云端定时模式，由服务端按时启动空调/加热/通风"
             plan["native_synced_at"] = ""
             plan["cloud_fallback_active"] = True
-            summary_msg = f"已启用云端定时出发准备（{plan['time']}），不调用原车预约接口"
+            summary_msg = (
+                f"已启用云端定时出发准备（出发 {plan['time']}，提前 {win['lead_minutes']} 分钟于 {win['trigger_time']} 启动），"
+                "不调用原车预约接口"
+            )
         else:
             try:
                 _, n_res, _ = await self._run_gric_account_operation(
@@ -4146,8 +4157,15 @@ class TaskExecutor:
                     native_synced = True
                     plan["native_status"] = "synced"
                     plan["native_message"] = redact_text(str(n_res.get("message") or "原车预约出行已同步"))[:180]
-                    plan["cloud_fallback_active"] = False
-                    summary_msg = f"原车预约出行已同步（{plan['time']}），无需云端冗余"
+                    if plan["mode"] == "native_fallback" and has_departure_cloud_actions(plan):
+                        plan["cloud_fallback_active"] = True
+                        summary_msg = (
+                            f"原车预约已同步（出发 {plan['time']}），同时已启用云端双保险于 {win['trigger_time']}"
+                            f"（出发前 {win['lead_minutes']} 分钟）定时启动预调"
+                        )
+                    else:
+                        plan["cloud_fallback_active"] = False
+                        summary_msg = f"原车预约出行已同步（出发 {plan['time']}），未启用云端触发"
                 else:
                     err_txt = redact_text(str(n_res.get("message") or "原车预约出行接口不可用"))[:180]
                     plan["native_status"] = "failed"
@@ -4155,7 +4173,10 @@ class TaskExecutor:
                     if plan["mode"] == "native_fallback":
                         if _build_departure_cloud_actions(plan):
                             plan["cloud_fallback_active"] = True
-                            summary_msg = f"原车接口不可用（{err_txt}），已自动切换为云端定时启动空调/加热/通风冗余"
+                            summary_msg = (
+                                f"原车接口不可用（{err_txt}），已自动切换为云端于 {win['trigger_time']}"
+                                f"（出发前 {win['lead_minutes']} 分钟）定时启动空调/加热/通风冗余"
+                            )
                         else:
                             plan["cloud_fallback_active"] = False
                             summary_msg = (
@@ -4173,7 +4194,10 @@ class TaskExecutor:
                 if plan["mode"] == "native_fallback":
                     if _build_departure_cloud_actions(plan):
                         plan["cloud_fallback_active"] = True
-                        summary_msg = f"原车接口不可用（{err_txt}），已自动切换为云端定时启动空调/加热/通风冗余"
+                        summary_msg = (
+                            f"原车接口不可用（{err_txt}），已自动切换为云端于 {win['trigger_time']}"
+                            f"（出发前 {win['lead_minutes']} 分钟）定时启动空调/加热/通风冗余"
+                        )
                     else:
                         plan["cloud_fallback_active"] = False
                         summary_msg = (
@@ -4195,11 +4219,36 @@ class TaskExecutor:
                 """,
                 (serialized, now_iso, account_id),
             )
+
+        immediate_triggered = False
+        immediate_result: dict[str, Any] | None = None
+        if (
+            is_departure_cloud_enabled(plan)
+            and win["in_window"]
+            and str(plan.get("last_cloud_run_date") or "") != win["occurrence_date"]
+        ):
+            immediate_result = await self.run_vehicle_departure_plan(
+                account_id,
+                trigger_source="departure_immediate",
+                occurrence_date=win["occurrence_date"],
+            )
+            immediate_triggered = True
+            if isinstance(immediate_result, dict) and immediate_result.get("departure_plan"):
+                plan = immediate_result["departure_plan"]
+            summary_msg = (
+                f"{summary_msg}；当前已处于出发前 {win['lead_minutes']} 分钟窗口"
+                f"（{win['trigger_time']}–{plan['time']}），已立即启动："
+                f"{(immediate_result or {}).get('summary') or ''}"
+            )
+
         return {
             "ok": True if (not plan["enabled"] or native_synced or plan["cloud_fallback_active"]) else False,
             "departure_plan": plan,
             "native_synced": native_synced,
             "cloud_fallback_active": bool(plan["cloud_fallback_active"]),
+            "trigger_time": win["trigger_time"],
+            "immediate_triggered": immediate_triggered,
+            "immediate_result": immediate_result,
             "message": summary_msg,
         }
 
@@ -4208,13 +4257,19 @@ class TaskExecutor:
         account_id: str,
         *,
         trigger_source: str = "departure_scheduled",
+        occurrence_date: str | None = None,
         inter_action_delay_sec: float = 2.0,
+        busy_retries: int = 4,
+        busy_retry_delay_sec: float | None = None,
     ) -> dict[str, Any]:
         """执行云端预约出行出发准备舒适控制组合（受全站开关、50s 免责与个人开关实时保护）。"""
         now_dt = self._now_dt()
         now_iso = now_dt.isoformat()
         today_cst = now_dt.strftime("%Y-%m-%d")
         is_scheduled = trigger_source == "departure_scheduled"
+        is_immediate = trigger_source == "departure_immediate"
+        occupies_slot = is_scheduled or is_immediate
+        slot_date = today_cst
 
         def _skip(msg: str) -> dict[str, Any]:
             return {
@@ -4249,13 +4304,17 @@ class TaskExecutor:
             if int(row.get("remote_control_enabled_by_user") or 0) != 1:
                 return _skip("用户已关闭本账号远程车控开关，跳过预约出行执行")
             plan = load_departure_plan(row.get("departure_plan_json"))
-            if is_scheduled:
-                if not plan["enabled"] or not plan["cloud_fallback_active"]:
+            win = compute_departure_schedule_window(plan, now_dt)
+            if occupies_slot:
+                slot_date = str(occurrence_date or win["occurrence_date"] or today_cst)
+                if is_scheduled and not is_departure_cloud_enabled(plan):
                     return _skip("未启用云端预约出行冗余，跳过执行")
-                if str(plan.get("last_cloud_run_date") or "") == today_cst:
-                    return _skip("今日云端预约出行已执行，幂等跳过")
-                # 原子占位当日标记，防止并发重复下发物理控车指令
-                plan["last_cloud_run_date"] = today_cst
+                if is_immediate and not is_departure_cloud_enabled(plan):
+                    return _skip("未启用云端预约出行冗余，跳过立即启动")
+                if str(plan.get("last_cloud_run_date") or "") == slot_date:
+                    return _skip("本周期云端预约出行已执行，幂等跳过")
+                # 原子占位本周期标记，防止并发重复下发物理控车指令
+                plan["last_cloud_run_date"] = slot_date
                 plan["last_cloud_run_at"] = now_iso
                 plan["last_cloud_run_status"] = "running"
                 conn.execute(
@@ -4288,6 +4347,13 @@ class TaskExecutor:
         fail_count = 0
         auth_failed = False
         gateway_failed = False
+        last_ok_service_id = ""
+        prev_session_id = ""
+        eff_busy_delay = (
+            max(0.0, float(busy_retry_delay_sec))
+            if busy_retry_delay_sec is not None
+            else (3.0 if inter_action_delay_sec > 0 else 0.0)
+        )
         for idx, (act_name, act_params, act_label) in enumerate(actions):
             if idx > 0:
                 mid_admin_rc = str(self.db.get_setting("remote_control_enabled", "0") or "").strip().lower()
@@ -4302,13 +4368,39 @@ class TaskExecutor:
                         "message": "管理员已关闭全站远程车控，中止后续动作",
                     })
                     break
-                if inter_action_delay_sec > 0:
+                if prev_session_id and inter_action_delay_sec > 0:
+                    for poll_idx in range(4):
+                        try:
+                            _, poll_res, _ = await self._run_gric_account_operation(
+                                account_id,
+                                action_label=f"等待前序指令完成({act_label})",
+                                invoke_fn=lambda sess, tok, dev, sec, gs, appsec, jwt, exp, ts, _sid=prev_session_id: poll_gric_remote_control_result(
+                                    token=tok,
+                                    device_id=dev,
+                                    secrets=sec,
+                                    gric_secret=gs,
+                                    session_id=_sid,
+                                    lynkco_appsecret=appsec,
+                                    cached_gric_jwt=jwt,
+                                    cached_gric_jwt_exp=exp,
+                                    session=sess,
+                                    now_ts=ts,
+                                ),
+                            )
+                            if str(poll_res.get("command_status") or "") in ("success", "failed", "timeout"):
+                                break
+                        except Exception:
+                            break
+                        if poll_idx < 3:
+                            await asyncio.sleep(2.0)
+                    await asyncio.sleep(min(1.5, inter_action_delay_sec))
+                elif inter_action_delay_sec > 0:
                     await asyncio.sleep(inter_action_delay_sec)
             try:
                 _, clean_res, _ = await self._run_gric_account_operation(
                     account_id,
                     action_label=f"预约出行·{act_label}",
-                    invoke_fn=lambda sess, tok, dev, sec, gs, appsec, jwt, exp, ts, _a=act_name, _p=act_params: execute_gric_remote_control(
+                    invoke_fn=lambda sess, tok, dev, sec, gs, appsec, jwt, exp, ts, _a=act_name, _p=act_params, _pref=last_ok_service_id: execute_gric_remote_control(
                         token=tok,
                         device_id=dev,
                         secrets=sec,
@@ -4319,6 +4411,9 @@ class TaskExecutor:
                         cached_gric_jwt=jwt,
                         cached_gric_jwt_exp=exp,
                         poll_result=False,
+                        busy_retries=busy_retries,
+                        busy_retry_delay_sec=eff_busy_delay,
+                        preferred_service_id=_pref,
                         session=sess,
                         now_ts=ts,
                     ),
@@ -4327,8 +4422,12 @@ class TaskExecutor:
                 act_msg = redact_text(str(clean_res.get("message") or ("已下发" if act_ok else "失败")))[:120]
                 if act_ok:
                     ok_count += 1
+                    if clean_res.get("service_id"):
+                        last_ok_service_id = str(clean_res["service_id"])
+                    prev_session_id = str(clean_res.get("session_id") or "")
                 else:
                     fail_count += 1
+                    prev_session_id = ""
                 results.append({
                     "action": act_name,
                     "label": act_label,
@@ -4393,8 +4492,8 @@ class TaskExecutor:
             ).fetchone()
             if latest_row is not None:
                 merged_plan = load_departure_plan(latest_row["departure_plan_json"])
-                if is_scheduled:
-                    merged_plan["last_cloud_run_date"] = today_cst
+                if occupies_slot:
+                    merged_plan["last_cloud_run_date"] = slot_date
                 merged_plan["last_cloud_run_at"] = now_iso
                 merged_plan["last_cloud_run_status"] = run_status
                 merged_plan["last_cloud_run_summary"] = summary_text
@@ -4413,9 +4512,14 @@ class TaskExecutor:
                 _, _, _, notify_cfg = self._decrypt_account_fields(account_id, row)
                 if notify_cfg:
                     tag = "完成" if run_status == "success" else ("部分完成" if run_status == "partial" else "未成功")
+                    trigger_label = (
+                        "定时冗余"
+                        if is_scheduled
+                        else ("窗口内立即启动" if is_immediate else "手动试跑")
+                    )
                     await self._send_account_notify(
                         f"轻云签 · 预约出行云端准备{tag}",
-                        f"- 触发方式：{'定时冗余' if is_scheduled else '手动试跑'}\n"
+                        f"- 触发方式：{trigger_label}\n"
                         f"- 计划时刻：{merged_plan['time']}\n"
                         f"- 执行汇总：{summary_text}",
                         notify_cfg,
